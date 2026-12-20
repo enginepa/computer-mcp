@@ -15,7 +15,7 @@ public enum UpstreamState
     Offline,
 }
 
-public sealed class StdioUpstreamHost : IDisposable
+public sealed class StdioUpstreamHost : IMcpUpstream
 {
     private const int MaxResponseChars = 24_000;
 
@@ -39,6 +39,7 @@ public sealed class StdioUpstreamHost : IDisposable
 
     public string Id => _config.Id;
     public string RoutePath => _config.Path;
+    public string Mode => "stdio-child";
     public UpstreamState State { get; private set; } = UpstreamState.Stopped;
     public string? LastError => _lastError;
     public DateTimeOffset? LastActivityUtc => _lastActivityUtc;

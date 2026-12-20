@@ -6,6 +6,9 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using ComputerMcp.Gateway;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Xunit;
 
 namespace ComputerMcp.Tests;
@@ -383,6 +386,82 @@ public sealed class Phase2GatewayTests : IDisposable
         finally
         {
             await app.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task HttpUpstreamRouteForwardsBearerFromJsonFileAndParsesSse()
+    {
+        int upstreamPort = GetFreePort();
+        int gatewayPort = GetFreePort();
+        string tokenFile = Path.Combine(_tempDir, "profiles.json");
+        const string upstreamSecret = "local-upstream-secret-xyz";
+        File.WriteAllText(tokenFile, "{\"profiles\":{\"bot\":{\"token\":\"" + upstreamSecret + "\"}}}", Encoding.UTF8);
+
+        // Minimal local HTTP MCP upstream returning SSE data: payload and verifying Bearer token
+        var upBuilder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder();
+        upBuilder.WebHost.UseUrls($"http://127.0.0.1:{upstreamPort}");
+        var upApp = upBuilder.Build();
+        upApp.MapPost("/mcp", async (Microsoft.AspNetCore.Http.HttpContext ctx) =>
+        {
+            string? auth = ctx.Request.Headers.Authorization.FirstOrDefault();
+            if (auth != $"Bearer {upstreamSecret}")
+            {
+                ctx.Response.StatusCode = 401;
+                return;
+            }
+            ctx.Response.Headers["Mcp-Session-Id"] = "up-sess-1";
+            ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+            await ctx.Response.WriteAsync("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"qq_bot_get_status\"}]}}\n\n");
+        });
+        await upApp.StartAsync();
+
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{gatewayPort}",
+            ExternalUrl = $"http://127.0.0.1:{gatewayPort}",
+            DataDir = Path.Combine(_tempDir, "data-http"),
+            AuditLogPath = Path.Combine(_tempDir, "audit-http.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes =
+            [
+                new ExternalRouteConfig
+                {
+                    Path = "/qq",
+                    Id = "qq-bot",
+                    Type = "http",
+                    Url = $"http://127.0.0.1:{upstreamPort}/mcp",
+                    BearerTokenFile = tokenFile,
+                    BearerTokenJsonPath = "profiles.bot.token",
+                    Enabled = true,
+                }
+            ],
+        };
+
+        const string staticToken = "gw-http-test-token";
+        var host = new McpGatewayHost(cfg, password: "pw", staticBearerToken: staticToken);
+        var gwApp = host.BuildWebApplication();
+        await gwApp.StartAsync();
+
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+
+            var resp = await client.PostAsync("/qq", new StringContent(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            string body = await resp.Content.ReadAsStringAsync();
+            Assert.Contains("qq_bot_get_status", body);
+
+            string health = await client.GetStringAsync("/health");
+            Assert.Contains("\"/qq\"", health);
+            Assert.Contains("\"http-upstream\"", health);
+        }
+        finally
+        {
+            await gwApp.StopAsync();
+            await upApp.StopAsync();
         }
     }
 }

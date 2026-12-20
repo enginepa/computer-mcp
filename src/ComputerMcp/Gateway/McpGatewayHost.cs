@@ -24,7 +24,7 @@ public sealed class McpGatewayHost
     private readonly OAuthStore _oauth;
     private readonly AuditLogger _auditLogger;
     private readonly McpServer _computerServer;
-    private readonly Dictionary<string, StdioUpstreamHost> _upstreams = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IMcpUpstream> _upstreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _rateWindows = new(StringComparer.Ordinal);
     private readonly object _lockoutGate = new();
@@ -44,7 +44,11 @@ public sealed class McpGatewayHost
         foreach (var route in config.Routes.Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Path)))
         {
             var upAudit = new AuditLogger(config.AuditLogPath, serverId: route.Id, origin: "remote");
-            _upstreams[route.Path] = new StdioUpstreamHost(route, upAudit);
+            bool isHttp = string.Equals(route.Type, "http", StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrWhiteSpace(route.Url);
+            _upstreams[route.Path] = isHttp
+                ? new HttpUpstreamHost(route, upAudit)
+                : new StdioUpstreamHost(route, upAudit);
         }
     }
 
@@ -86,7 +90,7 @@ public sealed class McpGatewayHost
                 routeStates[kv.Key] = new
                 {
                     id = kv.Value.Id,
-                    mode = "stdio-child",
+                    mode = kv.Value.Mode,
                     state = kv.Value.State.ToString().ToLowerInvariant(),
                     lastError = kv.Value.LastError,
                 };
@@ -371,7 +375,7 @@ public sealed class McpGatewayHost
         return app;
     }
 
-    private void MapMcpEndpoint(WebApplication app, string routePath, bool isInProcessComputer, StdioUpstreamHost? upstream)
+    private void MapMcpEndpoint(WebApplication app, string routePath, bool isInProcessComputer, IMcpUpstream? upstream)
     {
         app.MapPost(routePath, async (HttpContext ctx) =>
         {

@@ -11,6 +11,21 @@ public sealed class ExternalRouteConfig
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;
 
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = "stdio";
+
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
+
+    [JsonPropertyName("bearerTokenEnv")]
+    public string? BearerTokenEnv { get; set; }
+
+    [JsonPropertyName("bearerTokenFile")]
+    public string? BearerTokenFile { get; set; }
+
+    [JsonPropertyName("bearerTokenJsonPath")]
+    public string? BearerTokenJsonPath { get; set; }
+
     [JsonPropertyName("command")]
     public string Command { get; set; } = string.Empty;
 
