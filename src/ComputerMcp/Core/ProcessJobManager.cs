@@ -89,6 +89,8 @@ public sealed class ProcessJobManager
                     Path.Combine(gitDir, "bash.exe"),
                     Path.GetFullPath(Path.Combine(gitDir, "..", "bin", "bash.exe")),
                     Path.GetFullPath(Path.Combine(gitDir, "..", "usr", "bin", "bash.exe")),
+                    Path.GetFullPath(Path.Combine(gitDir, "..", "..", "bin", "bash.exe")),
+                    Path.GetFullPath(Path.Combine(gitDir, "..", "..", "usr", "bin", "bash.exe")),
                 ];
                 foreach (string c in candidates)
                 {

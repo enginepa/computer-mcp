@@ -466,7 +466,7 @@ public sealed class McpGatewayHost
     private static void ApplyOAuthSecurityHeaders(HttpContext ctx)
     {
         ctx.Response.Headers["X-Frame-Options"] = "DENY";
-        ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+        ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
         ctx.Response.Headers["Cache-Control"] = "no-store";
         ctx.Response.Headers["Pragma"] = "no-cache";
     }
