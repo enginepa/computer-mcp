@@ -15,11 +15,17 @@ public sealed record AuthCodeRecord(
     string Code,
     string ClientId,
     string RedirectUri,
-    string? CodeChallenge,
-    string? CodeChallengeMethod,
+    string CodeChallenge,
     DateTimeOffset ExpiresAt);
 
-public sealed record TokenRecord(
+public sealed record StoredTokenRecord(
+    string AccessTokenHash,
+    string RefreshTokenHash,
+    string ClientId,
+    DateTimeOffset AccessExpiresAt,
+    DateTimeOffset RefreshExpiresAt);
+
+public sealed record IssuedTokenPair(
     string AccessToken,
     string RefreshToken,
     string ClientId,
@@ -29,12 +35,13 @@ public sealed record TokenRecord(
 internal sealed class PersistedOAuthState
 {
     public Dictionary<string, OAuthClientRecord> Clients { get; set; } = new(StringComparer.Ordinal);
-    public Dictionary<string, TokenRecord> TokensByAccess { get; set; } = new(StringComparer.Ordinal);
-    public Dictionary<string, string> RefreshToAccess { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, StoredTokenRecord> TokensByAccessHash { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> RefreshHashToAccessHash { get; set; } = new(StringComparer.Ordinal);
 }
 
 public sealed class OAuthStore
 {
+    public const int MaxRegisteredClients = 50;
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
@@ -45,8 +52,8 @@ public sealed class OAuthStore
 
     private readonly ConcurrentDictionary<string, OAuthClientRecord> _clients = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AuthCodeRecord> _codes = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, TokenRecord> _tokensByAccess = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _refreshToAccess = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, StoredTokenRecord> _tokensByAccessHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _refreshHashToAccessHash = new(StringComparer.Ordinal);
 
     public OAuthStore(string dataDir, string? password, string? staticBearerToken = null)
     {
@@ -59,7 +66,7 @@ public sealed class OAuthStore
     }
 
     public int RegisteredClientCount => _clients.Count;
-    public int ActiveTokenCount => _tokensByAccess.Values.Count(t => t.AccessExpiresAt > DateTimeOffset.UtcNow);
+    public int ActiveTokenCount => _tokensByAccessHash.Values.Count(t => t.AccessExpiresAt > DateTimeOffset.UtcNow);
     public bool PasswordConfigured => !string.IsNullOrWhiteSpace(_password);
 
     public bool VerifyPassword(string? input)
@@ -70,36 +77,71 @@ public sealed class OAuthStore
         return CryptographicOperations.FixedTimeEquals(expected, actual);
     }
 
-    public OAuthClientRecord RegisterClient(string? clientName, List<string> redirectUris)
+    public static bool IsValidRedirectUri(string? rawUri)
     {
+        if (string.IsNullOrWhiteSpace(rawUri)) return false;
+        if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? uri)) return false;
+        if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) return true;
+        if (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+             uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+             uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public (OAuthClientRecord? Client, string? Error) RegisterClient(string? clientName, List<string> redirectUris)
+    {
+        if (_clients.Count >= MaxRegisteredClients)
+        {
+            return (null, "client_registration_limit_reached");
+        }
+
+        if (redirectUris.Count == 0 || redirectUris.Any(u => !IsValidRedirectUri(u)))
+        {
+            return (null, "invalid_redirect_uri");
+        }
+
         string clientId = "mcp_" + GenerateRandomUrlToken(18);
         var record = new OAuthClientRecord(
             ClientId: clientId,
             ClientName: string.IsNullOrWhiteSpace(clientName) ? "MCP Client" : clientName.Trim(),
-            RedirectUris: redirectUris,
+            RedirectUris: redirectUris.Distinct(StringComparer.Ordinal).ToList(),
             CreatedAt: DateTimeOffset.UtcNow);
         _clients[clientId] = record;
         SaveToDisk();
-        return record;
+        return (record, null);
     }
 
-    public bool TryGetClient(string clientId, out OAuthClientRecord? client) =>
-        _clients.TryGetValue(clientId, out client);
-
-    public string IssueAuthorizationCode(string clientId, string redirectUri, string? codeChallenge, string? codeChallengeMethod)
+    public bool ValidateClientRedirect(string? clientId, string? redirectUri)
     {
+        if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(redirectUri)) return false;
+        if (!_clients.TryGetValue(clientId, out var client)) return false;
+        return client.RedirectUris.Contains(redirectUri, StringComparer.Ordinal);
+    }
+
+    public static bool IsValidPkceChallenge(string? challenge, string? method)
+    {
+        if (string.IsNullOrWhiteSpace(challenge) || challenge.Length < 43 || challenge.Length > 128) return false;
+        return string.Equals(method, "S256", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public string IssueAuthorizationCode(string clientId, string redirectUri, string codeChallenge)
+    {
+        PruneExpiredCodes();
         string code = GenerateRandomUrlToken(24);
         _codes[code] = new AuthCodeRecord(
             Code: code,
             ClientId: clientId,
             RedirectUri: redirectUri,
             CodeChallenge: codeChallenge,
-            CodeChallengeMethod: codeChallengeMethod,
             ExpiresAt: DateTimeOffset.UtcNow.AddMinutes(5));
         return code;
     }
 
-    public (TokenRecord? Token, string? Error) ExchangeAuthorizationCode(
+    public (IssuedTokenPair? Token, string? Error) ExchangeAuthorizationCode(
         string code,
         string? clientId,
         string? redirectUri,
@@ -111,52 +153,49 @@ public sealed class OAuthStore
         if (record.ExpiresAt < DateTimeOffset.UtcNow)
             return (null, "invalid_grant");
 
-        if (!string.IsNullOrWhiteSpace(clientId) && !string.Equals(record.ClientId, clientId, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(clientId) || !string.Equals(record.ClientId, clientId, StringComparison.Ordinal))
             return (null, "invalid_client");
 
-        if (!string.IsNullOrWhiteSpace(redirectUri) && !string.Equals(record.RedirectUri, redirectUri, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(redirectUri) || !string.Equals(record.RedirectUri, redirectUri, StringComparison.Ordinal))
             return (null, "invalid_grant");
 
-        if (!string.IsNullOrWhiteSpace(record.CodeChallenge))
+        // Mandatory OAuth 2.1 PKCE S256 verification
+        if (string.IsNullOrWhiteSpace(codeVerifier))
+            return (null, "invalid_grant");
+
+        string computed = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier)));
+        if (!CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(record.CodeChallenge),
+                Encoding.ASCII.GetBytes(computed)))
         {
-            if (string.IsNullOrWhiteSpace(codeVerifier))
-                return (null, "invalid_grant");
-
-            string method = (record.CodeChallengeMethod ?? "S256").ToUpperInvariant();
-            string computed = method == "PLAIN"
-                ? codeVerifier
-                : Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier)));
-
-            if (!CryptographicOperations.FixedTimeEquals(
-                    Encoding.ASCII.GetBytes(record.CodeChallenge),
-                    Encoding.ASCII.GetBytes(computed)))
-            {
-                return (null, "invalid_grant");
-            }
+            return (null, "invalid_grant");
         }
 
         var token = CreateAndStoreToken(record.ClientId);
         return (token, null);
     }
 
-    public (TokenRecord? Token, string? Error) RefreshAccessToken(string refreshToken)
+    public (IssuedTokenPair? Token, string? Error) RefreshAccessToken(string refreshToken)
     {
-        if (!_refreshToAccess.TryGetValue(refreshToken, out string? oldAccess))
+        if (string.IsNullOrWhiteSpace(refreshToken)) return (null, "invalid_grant");
+
+        string refreshHash = HashToken(refreshToken);
+        if (!_refreshHashToAccessHash.TryGetValue(refreshHash, out string? oldAccessHash))
             return (null, "invalid_grant");
 
-        if (!_tokensByAccess.TryGetValue(oldAccess, out var existing))
+        if (!_tokensByAccessHash.TryGetValue(oldAccessHash, out var existing))
             return (null, "invalid_grant");
 
         if (existing.RefreshExpiresAt < DateTimeOffset.UtcNow)
         {
-            _tokensByAccess.TryRemove(oldAccess, out _);
-            _refreshToAccess.TryRemove(refreshToken, out _);
+            _tokensByAccessHash.TryRemove(oldAccessHash, out _);
+            _refreshHashToAccessHash.TryRemove(refreshHash, out _);
             SaveToDisk();
             return (null, "invalid_grant");
         }
 
-        _tokensByAccess.TryRemove(oldAccess, out _);
-        _refreshToAccess.TryRemove(refreshToken, out _);
+        _tokensByAccessHash.TryRemove(oldAccessHash, out _);
+        _refreshHashToAccessHash.TryRemove(refreshHash, out _);
         var fresh = CreateAndStoreToken(existing.ClientId);
         return (fresh, null);
     }
@@ -177,7 +216,8 @@ public sealed class OAuthStore
             if (CryptographicOperations.FixedTimeEquals(a, b)) return true;
         }
 
-        if (_tokensByAccess.TryGetValue(token, out var record))
+        string accessHash = HashToken(token);
+        if (_tokensByAccessHash.TryGetValue(accessHash, out var record))
         {
             return record.AccessExpiresAt > DateTimeOffset.UtcNow;
         }
@@ -185,20 +225,35 @@ public sealed class OAuthStore
         return false;
     }
 
-    private TokenRecord CreateAndStoreToken(string clientId)
+    private IssuedTokenPair CreateAndStoreToken(string clientId)
     {
         var now = DateTimeOffset.UtcNow;
-        var token = new TokenRecord(
-            AccessToken: "at_" + GenerateRandomUrlToken(32),
-            RefreshToken: "rt_" + GenerateRandomUrlToken(32),
+        string rawAccess = "at_" + GenerateRandomUrlToken(32);
+        string rawRefresh = "rt_" + GenerateRandomUrlToken(32);
+        string accessHash = HashToken(rawAccess);
+        string refreshHash = HashToken(rawRefresh);
+
+        var stored = new StoredTokenRecord(
+            AccessTokenHash: accessHash,
+            RefreshTokenHash: refreshHash,
             ClientId: clientId,
             AccessExpiresAt: now.AddHours(24),
             RefreshExpiresAt: now.AddDays(90));
 
-        _tokensByAccess[token.AccessToken] = token;
-        _refreshToAccess[token.RefreshToken] = token.AccessToken;
+        _tokensByAccessHash[accessHash] = stored;
+        _refreshHashToAccessHash[refreshHash] = accessHash;
         SaveToDisk();
-        return token;
+
+        return new IssuedTokenPair(rawAccess, rawRefresh, clientId, stored.AccessExpiresAt, stored.RefreshExpiresAt);
+    }
+
+    private void PruneExpiredCodes()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var kv in _codes)
+        {
+            if (kv.Value.ExpiresAt < now) _codes.TryRemove(kv.Key, out _);
+        }
     }
 
     private void LoadFromDisk()
@@ -212,12 +267,12 @@ public sealed class OAuthStore
 
             var now = DateTimeOffset.UtcNow;
             foreach (var kv in state.Clients) _clients[kv.Key] = kv.Value;
-            foreach (var kv in state.TokensByAccess)
+            foreach (var kv in state.TokensByAccessHash)
             {
                 if (kv.Value.RefreshExpiresAt > now)
                 {
-                    _tokensByAccess[kv.Key] = kv.Value;
-                    _refreshToAccess[kv.Value.RefreshToken] = kv.Key;
+                    _tokensByAccessHash[kv.Key] = kv.Value;
+                    _refreshHashToAccessHash[kv.Value.RefreshTokenHash] = kv.Key;
                 }
             }
         }
@@ -234,8 +289,8 @@ public sealed class OAuthStore
             var snapshot = new PersistedOAuthState
             {
                 Clients = new Dictionary<string, OAuthClientRecord>(_clients, StringComparer.Ordinal),
-                TokensByAccess = new Dictionary<string, TokenRecord>(_tokensByAccess, StringComparer.Ordinal),
-                RefreshToAccess = new Dictionary<string, string>(_refreshToAccess, StringComparer.Ordinal),
+                TokensByAccessHash = new Dictionary<string, StoredTokenRecord>(_tokensByAccessHash, StringComparer.Ordinal),
+                RefreshHashToAccessHash = new Dictionary<string, string>(_refreshHashToAccessHash, StringComparer.Ordinal),
             };
             string json = JsonSerializer.Serialize(snapshot, JsonOpts);
             lock (_persistLock)
@@ -251,7 +306,10 @@ public sealed class OAuthStore
         }
     }
 
-    private static string GenerateRandomUrlToken(int numBytes)
+    public static string HashToken(string rawToken) =>
+        Convert.ToHexString(SHA256.HashData(Utf8NoBom.GetBytes(rawToken)));
+
+    public static string GenerateRandomUrlToken(int numBytes)
     {
         byte[] bytes = RandomNumberGenerator.GetBytes(numBytes);
         return Base64UrlEncode(bytes);

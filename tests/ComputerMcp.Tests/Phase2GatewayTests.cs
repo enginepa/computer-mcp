@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using ComputerMcp.Gateway;
 using Xunit;
 
@@ -35,18 +36,26 @@ public sealed class Phase2GatewayTests : IDisposable
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
+    private static string ExtractCsrfToken(string html)
+    {
+        var m = Regex.Match(html, @"name=""csrf_token""\s+value=""([^""]+)""");
+        Assert.True(m.Success, "Expected csrf_token hidden input in /authorize HTML.");
+        return WebUtility.HtmlDecode(m.Groups[1].Value);
+    }
+
     [Fact]
     public async Task UnifiedOAuthPkceMultiPathGatewayEndToEnd()
     {
         int port = GetFreePort();
         string baseUrl = $"http://127.0.0.1:{port}";
         string auditLog = Path.Combine(_tempDir, "gateway-audit.jsonl");
+        string dataDir = Path.Combine(_tempDir, "data");
 
         var cfg = new GatewayConfig
         {
             Listen = $"127.0.0.1:{port}",
             ExternalUrl = baseUrl,
-            DataDir = Path.Combine(_tempDir, "data"),
+            DataDir = dataDir,
             AuditLogPath = auditLog,
             ComputerRoutePath = "/computer",
             Routes = [],
@@ -59,18 +68,23 @@ public sealed class Phase2GatewayTests : IDisposable
 
         try
         {
-            using var handler = new HttpClientHandler { AllowAutoRedirect = false };
+            using var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = true,
+                CookieContainer = new CookieContainer(),
+            };
             using var client = new HttpClient(handler) { BaseAddress = new Uri(baseUrl) };
 
-            // 1. /health and /state
+            // 1. Unauthenticated /health is minimal (frp-safe), /state requires Bearer
             var healthResp = await client.GetAsync("/health");
             Assert.Equal(HttpStatusCode.OK, healthResp.StatusCode);
             var healthJson = JsonNode.Parse(await healthResp.Content.ReadAsStringAsync())!.AsObject();
             Assert.Equal("ok", healthJson["status"]!.GetValue<string>());
-            Assert.NotNull(healthJson["routes"]!["/computer"]);
+            Assert.Null(healthJson["routes"]);
 
             var stateResp = await client.GetAsync("/state");
-            Assert.Equal(HttpStatusCode.OK, stateResp.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, stateResp.StatusCode);
 
             // 2. Unauthenticated POST /computer returns 401 + RFC 9728 WWW-Authenticate
             var unauthResp = await client.PostAsync("/computer", new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", Encoding.UTF8, "application/json"));
@@ -91,11 +105,18 @@ public sealed class Phase2GatewayTests : IDisposable
             Assert.Equal(HttpStatusCode.Created, regResp.StatusCode);
             string clientId = JsonNode.Parse(await regResp.Content.ReadAsStringAsync())!["client_id"]!.GetValue<string>();
 
-            // 5. Authorize with PKCE S256 (wrong password -> 401, right password -> 302 with code)
-            string verifier = "verifier-string-1234567890-abcdef";
+            // 5. GET /authorize to obtain CSRF cookie + hidden token
+            string verifier = "verifier-string-1234567890-abcdef-9876543210-xyz";
             string challenge = Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
                 .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
+            var authPageResp = await client.GetAsync(
+                $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("http://localhost/cb")}&state=st1&code_challenge={Uri.EscapeDataString(challenge)}&code_challenge_method=S256");
+            Assert.Equal(HttpStatusCode.OK, authPageResp.StatusCode);
+            Assert.Equal("DENY", authPageResp.Headers.GetValues("X-Frame-Options").First());
+            string csrfToken = ExtractCsrfToken(await authPageResp.Content.ReadAsStringAsync());
+
+            // Wrong password -> 401
             var badAuth = await client.PostAsync("/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["client_id"] = clientId,
@@ -103,10 +124,12 @@ public sealed class Phase2GatewayTests : IDisposable
                 ["state"] = "st1",
                 ["code_challenge"] = challenge,
                 ["code_challenge_method"] = "S256",
+                ["csrf_token"] = csrfToken,
                 ["password"] = "wrong-pass",
             }));
             Assert.Equal(HttpStatusCode.Unauthorized, badAuth.StatusCode);
 
+            // Right password -> 302 with code
             var goodAuth = await client.PostAsync("/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["client_id"] = clientId,
@@ -114,6 +137,7 @@ public sealed class Phase2GatewayTests : IDisposable
                 ["state"] = "st1",
                 ["code_challenge"] = challenge,
                 ["code_challenge_method"] = "S256",
+                ["csrf_token"] = csrfToken,
                 ["password"] = testPassword,
             }));
             Assert.Equal(HttpStatusCode.Redirect, goodAuth.StatusCode);
@@ -142,11 +166,25 @@ public sealed class Phase2GatewayTests : IDisposable
                 ["refresh_token"] = refreshToken,
             }));
             Assert.Equal(HttpStatusCode.OK, refreshResp.StatusCode);
-            string freshAccess = JsonNode.Parse(await refreshResp.Content.ReadAsStringAsync())!["access_token"]!.GetValue<string>();
+            var refreshJson = JsonNode.Parse(await refreshResp.Content.ReadAsStringAsync())!.AsObject();
+            string freshAccess = refreshJson["access_token"]!.GetValue<string>();
+            string freshRefresh = refreshJson["refresh_token"]!.GetValue<string>();
             Assert.NotEqual(accessToken, freshAccess);
 
-            // 8. Authenticated MCP POST /computer (tools/list + tools/call)
+            // Verify oauth-state.json stores only SHA-256 hashes, never plaintext tokens
+            string stateFile = File.ReadAllText(Path.Combine(dataDir, "oauth-state.json"), Encoding.UTF8);
+            Assert.DoesNotContain(accessToken, stateFile);
+            Assert.DoesNotContain(refreshToken, stateFile);
+            Assert.DoesNotContain(freshAccess, stateFile);
+            Assert.DoesNotContain(freshRefresh, stateFile);
+
+            // 8. Authenticated /health, /state, and MCP POST /computer
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", freshAccess);
+            var authedHealth = JsonNode.Parse(await client.GetStringAsync("/health"))!.AsObject();
+            Assert.NotNull(authedHealth["routes"]!["/computer"]);
+            var authedState = await client.GetAsync("/state");
+            Assert.Equal(HttpStatusCode.OK, authedState.StatusCode);
+
             var listResp = await client.PostAsync("/computer", new StringContent(
                 "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
@@ -167,6 +205,117 @@ public sealed class Phase2GatewayTests : IDisposable
             Assert.Contains("\"phase\":\"start\"", auditLines[0]);
             Assert.Contains("\"origin\":\"remote\"", auditLines[0]);
             Assert.Contains("\"phase\":\"done\"", auditLines[^1]);
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SecurityHardeningRejectsOpenRedirectWeakPkceCsrfAndBruteForce()
+    {
+        int port = GetFreePort();
+        string baseUrl = $"http://127.0.0.1:{port}";
+
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{port}",
+            ExternalUrl = baseUrl,
+            DataDir = Path.Combine(_tempDir, "data-sec"),
+            AuditLogPath = Path.Combine(_tempDir, "audit-sec.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes = [],
+        };
+
+        var host = new McpGatewayHost(cfg, password: "correct-horse-battery");
+        var app = host.BuildWebApplication();
+        await app.StartAsync();
+
+        try
+        {
+            using var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = true,
+                CookieContainer = new CookieContainer(),
+            };
+            using var client = new HttpClient(handler) { BaseAddress = new Uri(baseUrl) };
+
+            // 1. Reject javascript: and non-loopback http: redirect_uri on /register
+            var badRegJs = await client.PostAsync("/register", new StringContent(
+                "{\"client_name\":\"Evil\",\"redirect_uris\":[\"javascript:alert(1)\"]}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, badRegJs.StatusCode);
+
+            var badRegHttp = await client.PostAsync("/register", new StringContent(
+                "{\"client_name\":\"Evil\",\"redirect_uris\":[\"http://evil.example/cb\"]}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, badRegHttp.StatusCode);
+
+            // Register a valid client
+            var regResp = await client.PostAsync("/register", new StringContent(
+                "{\"client_name\":\"Good\",\"redirect_uris\":[\"http://127.0.0.1/cb\"]}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Created, regResp.StatusCode);
+            string clientId = JsonNode.Parse(await regResp.Content.ReadAsStringAsync())!["client_id"]!.GetValue<string>();
+
+            string verifier = "verifier-string-1234567890-abcdef-9876543210-xyz";
+            string challenge = Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+            // 2. Reject unregistered redirect_uri on /authorize
+            var unregRedir = await client.GetAsync(
+                $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("https://evil.example/steal")}&code_challenge={Uri.EscapeDataString(challenge)}&code_challenge_method=S256");
+            Assert.Equal(HttpStatusCode.BadRequest, unregRedir.StatusCode);
+
+            // 3. Reject missing PKCE or plain PKCE
+            var noPkce = await client.GetAsync(
+                $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("http://127.0.0.1/cb")}");
+            Assert.Equal(HttpStatusCode.BadRequest, noPkce.StatusCode);
+
+            var plainPkce = await client.GetAsync(
+                $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("http://127.0.0.1/cb")}&code_challenge={Uri.EscapeDataString(challenge)}&code_challenge_method=plain");
+            Assert.Equal(HttpStatusCode.BadRequest, plainPkce.StatusCode);
+
+            // 4. Reject POST /authorize without CSRF token (403)
+            var noCsrf = await client.PostAsync("/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["redirect_uri"] = "http://127.0.0.1/cb",
+                ["code_challenge"] = challenge,
+                ["code_challenge_method"] = "S256",
+                ["password"] = "correct-horse-battery",
+            }));
+            Assert.Equal(HttpStatusCode.Forbidden, noCsrf.StatusCode);
+
+            // 5. Brute-force lockout: 5 failed logins -> 6th returns 429 + Retry-After
+            var page = await client.GetAsync(
+                $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("http://127.0.0.1/cb")}&code_challenge={Uri.EscapeDataString(challenge)}&code_challenge_method=S256");
+            string csrf = ExtractCsrfToken(await page.Content.ReadAsStringAsync());
+
+            for (int i = 0; i < 5; i++)
+            {
+                var failResp = await client.PostAsync("/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["client_id"] = clientId,
+                    ["redirect_uri"] = "http://127.0.0.1/cb",
+                    ["code_challenge"] = challenge,
+                    ["code_challenge_method"] = "S256",
+                    ["csrf_token"] = csrf,
+                    ["password"] = $"wrong-{i}",
+                }));
+                Assert.Equal(HttpStatusCode.Unauthorized, failResp.StatusCode);
+            }
+
+            var lockedResp = await client.PostAsync("/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["redirect_uri"] = "http://127.0.0.1/cb",
+                ["code_challenge"] = challenge,
+                ["code_challenge_method"] = "S256",
+                ["csrf_token"] = csrf,
+                ["password"] = "correct-horse-battery",
+            }));
+            Assert.Equal(HttpStatusCode.TooManyRequests, lockedResp.StatusCode);
+            Assert.True(lockedResp.Headers.Contains("Retry-After"));
         }
         finally
         {
@@ -226,7 +375,7 @@ public sealed class Phase2GatewayTests : IDisposable
             string body2 = await r2.Content.ReadAsStringAsync();
             Assert.Contains("env_ok_123", body2);
 
-            // /health reflects connected child upstream
+            // Authenticated /health reflects connected child upstream
             string health = await client.GetStringAsync("/health");
             Assert.Contains("\"/ext\"", health);
             Assert.Contains("\"connected\"", health);

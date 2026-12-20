@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Server;
@@ -14,13 +14,24 @@ namespace ComputerMcp.Gateway;
 
 public sealed class McpGatewayHost
 {
+    private const int MaxSessions = 200;
+    private const int MaxFailedLogins = 5;
+    private static readonly TimeSpan LoginLockoutDuration = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan SessionIdleTtl = TimeSpan.FromHours(24);
+    private const string CsrfCookieName = "cmcp_csrf";
+
     private readonly GatewayConfig _config;
     private readonly OAuthStore _oauth;
     private readonly AuditLogger _auditLogger;
     private readonly McpServer _computerServer;
     private readonly Dictionary<string, StdioUpstreamHost> _upstreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _rateWindows = new(StringComparer.Ordinal);
+    private readonly object _lockoutGate = new();
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
+
+    private int _consecutiveFailedLogins;
+    private DateTimeOffset _lockedUntilUtc = DateTimeOffset.MinValue;
     private long _totalRequests;
 
     public McpGatewayHost(GatewayConfig config, string? password, string? staticBearerToken = null)
@@ -42,12 +53,30 @@ public sealed class McpGatewayHost
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://{_config.Listen}");
+        builder.WebHost.ConfigureKestrel(opts =>
+        {
+            opts.Limits.MaxRequestBodySize = 2 * 1024 * 1024; // 2 MB cap
+        });
 
         var app = builder.Build();
 
-        // 1. Read-only diagnostics (dev-standards)
-        app.MapGet("/health", () =>
+        // Global baseline security headers
+        app.Use(async (ctx, next) =>
         {
+            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+            await next();
+        });
+
+        // 1. Hardened diagnostics (frp-safe: unauthenticated /health exposes minimal status only; /state requires Bearer)
+        app.MapGet("/health", (HttpContext ctx) =>
+        {
+            bool authed = _oauth.ValidateBearerToken(ctx.Request.Headers.Authorization.FirstOrDefault());
+            if (!authed)
+            {
+                return Results.Json(new { status = "ok" });
+            }
+
             var routeStates = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
             {
                 [_config.ComputerRoutePath] = new { id = "computer-mcp", mode = "in-process", state = "connected" }
@@ -66,7 +95,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "0.2.0",
+                version = "1.0.0",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -74,29 +103,34 @@ public sealed class McpGatewayHost
             });
         });
 
-        app.MapGet("/state", () => Results.Json(new
+        app.MapGet("/state", (HttpContext ctx) =>
         {
-            version = "0.2.0",
-            startedAt = _startedAt.ToString("O"),
-            totalRequests = Interlocked.Read(ref _totalRequests),
-            activeSessions = _sessions.Count,
-            oauth = new
+            if (!AuthorizeOrChallenge(ctx, _config.ComputerRoutePath)) return Results.Empty;
+            PruneSessions();
+            return Results.Json(new
             {
-                passwordConfigured = _oauth.PasswordConfigured,
-                registeredClients = _oauth.RegisteredClientCount,
-                activeTokens = _oauth.ActiveTokenCount,
-            },
-            upstreams = _upstreams.Values.Select(u => new
-            {
-                u.Id,
-                u.RoutePath,
-                state = u.State.ToString().ToLowerInvariant(),
-                lastActivityUtc = u.LastActivityUtc?.ToString("O"),
-                u.LastError,
-            }).ToArray(),
-        }));
+                version = "1.0.0",
+                startedAt = _startedAt.ToString("O"),
+                totalRequests = Interlocked.Read(ref _totalRequests),
+                activeSessions = _sessions.Count,
+                oauth = new
+                {
+                    passwordConfigured = _oauth.PasswordConfigured,
+                    registeredClients = _oauth.RegisteredClientCount,
+                    activeTokens = _oauth.ActiveTokenCount,
+                },
+                upstreams = _upstreams.Values.Select(u => new
+                {
+                    u.Id,
+                    u.RoutePath,
+                    state = u.State.ToString().ToLowerInvariant(),
+                    lastActivityUtc = u.LastActivityUtc?.ToString("O"),
+                    u.LastError,
+                }).ToArray(),
+            });
+        });
 
-        // 2. Unified Root OAuth 2.1 + PKCE + DCR + RFC 9728 discovery
+        // 2. Unified Root OAuth 2.1 + PKCE S256 + DCR + RFC 9728 discovery
         app.MapGet("/.well-known/oauth-authorization-server", () => Results.Json(new
         {
             issuer = _config.ExternalUrl,
@@ -120,7 +154,27 @@ public sealed class McpGatewayHost
 
         app.MapPost("/register", async (HttpContext ctx) =>
         {
-            JsonObject? body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            ApplyOAuthSecurityHeaders(ctx);
+            if (!AllowRate("register", maxRequests: 10, window: TimeSpan.FromMinutes(1)))
+            {
+                ctx.Response.Headers["Retry-After"] = "60";
+                ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                await ctx.Response.WriteAsJsonAsync(new { error = "rate_limit_exceeded" });
+                return;
+            }
+
+            JsonObject? body;
+            try
+            {
+                body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            }
+            catch
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = "invalid_client_metadata" });
+                return;
+            }
+
             string? clientName = body?["client_name"]?.GetValue<string>();
             var redirects = new List<string>();
             if (body?["redirect_uris"] is JsonArray arr)
@@ -132,7 +186,16 @@ public sealed class McpGatewayHost
                 }
             }
 
-            var rec = _oauth.RegisterClient(clientName, redirects);
+            var (rec, err) = _oauth.RegisterClient(clientName, redirects);
+            if (rec is null)
+            {
+                ctx.Response.StatusCode = err == "client_registration_limit_reached"
+                    ? StatusCodes.Status429TooManyRequests
+                    : StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = err ?? "invalid_client_metadata" });
+                return;
+            }
+
             ctx.Response.StatusCode = StatusCodes.Status201Created;
             await ctx.Response.WriteAsJsonAsync(new
             {
@@ -147,38 +210,81 @@ public sealed class McpGatewayHost
 
         app.MapGet("/authorize", (HttpContext ctx) =>
         {
+            ApplyOAuthSecurityHeaders(ctx);
             string clientId = ctx.Request.Query["client_id"].ToString();
             string redirectUri = ctx.Request.Query["redirect_uri"].ToString();
             string state = ctx.Request.Query["state"].ToString();
             string challenge = ctx.Request.Query["code_challenge"].ToString();
             string method = ctx.Request.Query["code_challenge_method"].ToString();
 
-            string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, error: null);
+            if (!_oauth.ValidateClientRedirect(clientId, redirectUri))
+            {
+                return Results.BadRequest("Invalid client_id or unregistered redirect_uri.");
+            }
+            if (!OAuthStore.IsValidPkceChallenge(challenge, method))
+            {
+                return Results.BadRequest("PKCE S256 code_challenge is required.");
+            }
+
+            string csrfToken = OAuthStore.GenerateRandomUrlToken(24);
+            ctx.Response.Cookies.Append(CsrfCookieName, csrfToken, new CookieOptions
+            {
+                HttpOnly = true,
+                SameSite = SameSiteMode.Strict,
+                Secure = _config.ExternalUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase),
+                Path = "/authorize",
+                MaxAge = TimeSpan.FromMinutes(10),
+            });
+
+            string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, csrfToken, error: null);
             return Results.Content(html, "text/html; charset=utf-8");
         });
 
         app.MapPost("/authorize", async (HttpContext ctx) =>
         {
+            ApplyOAuthSecurityHeaders(ctx);
+            if (IsLoginLockedOut(out int retrySec) || !AllowRate("authorize", maxRequests: 20, window: TimeSpan.FromMinutes(1)))
+            {
+                ctx.Response.Headers["Retry-After"] = Math.Max(retrySec, 60).ToString();
+                return Results.Content("Too many attempts. Please retry later.", "text/plain; charset=utf-8", statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
             var form = await ctx.Request.ReadFormAsync();
             string clientId = form["client_id"].ToString();
             string redirectUri = form["redirect_uri"].ToString();
             string state = form["state"].ToString();
             string challenge = form["code_challenge"].ToString();
             string method = form["code_challenge_method"].ToString();
+            string csrfForm = form["csrf_token"].ToString();
             string password = form["password"].ToString();
+
+            if (!_oauth.ValidateClientRedirect(clientId, redirectUri))
+            {
+                return Results.BadRequest("Invalid client_id or unregistered redirect_uri.");
+            }
+            if (!OAuthStore.IsValidPkceChallenge(challenge, method))
+            {
+                return Results.BadRequest("PKCE S256 code_challenge is required.");
+            }
+
+            string? csrfCookie = ctx.Request.Cookies[CsrfCookieName];
+            if (string.IsNullOrEmpty(csrfCookie) || string.IsNullOrEmpty(csrfForm) ||
+                !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(csrfCookie), Encoding.UTF8.GetBytes(csrfForm)))
+            {
+                return Results.Content("Invalid or expired CSRF token. Reload /authorize.", "text/plain; charset=utf-8", statusCode: StatusCodes.Status403Forbidden);
+            }
 
             if (!_oauth.VerifyPassword(password))
             {
-                string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, error: "Invalid password.");
+                RecordFailedLogin();
+                string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, csrfCookie, error: "Invalid password.");
                 return Results.Content(html, "text/html; charset=utf-8", statusCode: StatusCodes.Status401Unauthorized);
             }
 
-            if (string.IsNullOrWhiteSpace(redirectUri))
-            {
-                return Results.BadRequest("Missing redirect_uri");
-            }
+            ResetFailedLogins();
+            ctx.Response.Cookies.Delete(CsrfCookieName, new CookieOptions { Path = "/authorize" });
 
-            string code = _oauth.IssueAuthorizationCode(clientId, redirectUri, challenge, method);
+            string code = _oauth.IssueAuthorizationCode(clientId, redirectUri, challenge);
             string sep = redirectUri.Contains('?') ? "&" : "?";
             string target = $"{redirectUri}{sep}code={Uri.EscapeDataString(code)}";
             if (!string.IsNullOrEmpty(state))
@@ -190,6 +296,13 @@ public sealed class McpGatewayHost
 
         app.MapPost("/token", async (HttpContext ctx) =>
         {
+            ApplyOAuthSecurityHeaders(ctx);
+            if (!AllowRate("token", maxRequests: 30, window: TimeSpan.FromMinutes(1)))
+            {
+                ctx.Response.Headers["Retry-After"] = "60";
+                return Results.Json(new { error = "rate_limit_exceeded" }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
             string grantType;
             string? code = null, clientId = null, redirectUri = null, codeVerifier = null, refreshToken = null;
 
@@ -214,7 +327,7 @@ public sealed class McpGatewayHost
                 refreshToken = body?["refresh_token"]?.GetValue<string>();
             }
 
-            TokenRecord? token;
+            IssuedTokenPair? token;
             string? err;
             if (grantType == "authorization_code")
             {
@@ -264,6 +377,7 @@ public sealed class McpGatewayHost
         {
             if (!AuthorizeOrChallenge(ctx, routePath)) return;
             Interlocked.Increment(ref _totalRequests);
+            PruneSessions();
 
             string sessionId = ctx.Request.Headers["Mcp-Session-Id"].FirstOrDefault() ?? string.Empty;
             if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.ContainsKey(sessionId))
@@ -305,7 +419,6 @@ public sealed class McpGatewayHost
             await ctx.Response.WriteAsync(resp.ToJsonString(), Encoding.UTF8);
         });
 
-        // SSE keep-alive channel for Streamable HTTP clients
         app.MapGet(routePath, async (HttpContext ctx) =>
         {
             if (!AuthorizeOrChallenge(ctx, routePath)) return;
@@ -350,6 +463,80 @@ public sealed class McpGatewayHost
         return false;
     }
 
+    private static void ApplyOAuthSecurityHeaders(HttpContext ctx)
+    {
+        ctx.Response.Headers["X-Frame-Options"] = "DENY";
+        ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+        ctx.Response.Headers["Cache-Control"] = "no-store";
+        ctx.Response.Headers["Pragma"] = "no-cache";
+    }
+
+    private bool AllowRate(string bucket, int maxRequests, TimeSpan window)
+    {
+        var q = _rateWindows.GetOrAdd(bucket, _ => new Queue<DateTimeOffset>());
+        var now = DateTimeOffset.UtcNow;
+        lock (q)
+        {
+            while (q.Count > 0 && now - q.Peek() > window) q.Dequeue();
+            if (q.Count >= maxRequests) return false;
+            q.Enqueue(now);
+            return true;
+        }
+    }
+
+    private bool IsLoginLockedOut(out int retrySeconds)
+    {
+        lock (_lockoutGate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (now < _lockedUntilUtc)
+            {
+                retrySeconds = Math.Max(1, (int)(_lockedUntilUtc - now).TotalSeconds);
+                return true;
+            }
+            retrySeconds = 0;
+            return false;
+        }
+    }
+
+    private void RecordFailedLogin()
+    {
+        lock (_lockoutGate)
+        {
+            _consecutiveFailedLogins++;
+            if (_consecutiveFailedLogins >= MaxFailedLogins)
+            {
+                _lockedUntilUtc = DateTimeOffset.UtcNow.Add(LoginLockoutDuration);
+                _consecutiveFailedLogins = 0;
+            }
+        }
+    }
+
+    private void ResetFailedLogins()
+    {
+        lock (_lockoutGate)
+        {
+            _consecutiveFailedLogins = 0;
+            _lockedUntilUtc = DateTimeOffset.MinValue;
+        }
+    }
+
+    private void PruneSessions()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var kv in _sessions)
+        {
+            if (now - kv.Value > SessionIdleTtl) _sessions.TryRemove(kv.Key, out _);
+        }
+        if (_sessions.Count > MaxSessions)
+        {
+            foreach (var old in _sessions.OrderBy(kv => kv.Value).Take(_sessions.Count - MaxSessions))
+            {
+                _sessions.TryRemove(old.Key, out _);
+            }
+        }
+    }
+
     private IResult BuildProtectedResourceMetadata(string resourceUrl) => Results.Json(new
     {
         resource = resourceUrl,
@@ -357,7 +544,7 @@ public sealed class McpGatewayHost
         bearer_methods_supported = new[] { "header" },
     });
 
-    private static string BuildAuthorizeHtml(string clientId, string redirectUri, string state, string challenge, string method, string? error)
+    private static string BuildAuthorizeHtml(string clientId, string redirectUri, string state, string challenge, string method, string csrfToken, string? error)
     {
         string errBlock = string.IsNullOrEmpty(error) ? string.Empty : $"<p style='color:#dc2626'>{WebUtility.HtmlEncode(error)}</p>";
         return $"""
@@ -374,6 +561,7 @@ public sealed class McpGatewayHost
                 <input type="hidden" name="state" value="{WebUtility.HtmlEncode(state)}" />
                 <input type="hidden" name="code_challenge" value="{WebUtility.HtmlEncode(challenge)}" />
                 <input type="hidden" name="code_challenge_method" value="{WebUtility.HtmlEncode(method)}" />
+                <input type="hidden" name="csrf_token" value="{WebUtility.HtmlEncode(csrfToken)}" />
                 <label>Gateway Password</label><br/>
                 <input type="password" name="password" autofocus required style="width:100%;padding:8px;margin:8px 0 16px" />
                 <button type="submit" style="padding:8px 18px">Authorize</button>
