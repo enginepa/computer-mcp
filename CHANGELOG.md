@@ -2,11 +2,19 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Single-Port Unified-Auth Multi-Path MCP Gateway (`--gateway`)**:
+  - Built-in root OAuth 2.1 + PKCE (`S256`) + RFC 7591 Dynamic Client Registration + RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource/{*subpath}`) with persistent token storage and 90-day refresh token rotation.
+  - Multi-path Streamable HTTP endpoints: in-process `/computer` plus isolated external Stdio child upstreams (`/bb`, `/qq`, etc.) with `env` forwarding, 24KB response clamping, resilient session auto-provisioning, and 15s SSE keep-alive pings.
+  - Read-only diagnostics `/health` and `/state`.
+  - Sample configuration `gateway.example.json` and full end-to-end OAuth + HTTP MCP integration tests (`Phase2GatewayTests`).
+
 ## [0.1.0] - 2026-12-21
 
 ### Added
 - Initial `.NET 11` (`net11.0-windows10.0.19041.0`) repository skeleton and pre-commit guardrails.
-- **L1 CLI, File, Search & Worker Engine** (10 tools): `run_cmd` (Git Bash / CMD / Direct / PowerShell, UTF-8 enforced, 25s timeout-to-background transition), `job_ctl`, `read_file` (line numbers, UTF-16LE/UTF-8/ANSI auto-detection, image support), `write_file`, `edit_file` (atomic multi-hunk + optional `verifyCmd`), `list_dir`, `grep_code` (`rg` + fallback), `find_files` (`fd` + fallback), `fs_ops`, and `dispatch_worker` (3-pool fallback + Git scope audit).
-- **L2–L4 Windows GUI Engine** (13 tools): Migrated Text-First `UIAutomation` + `WinRT OCR` snapshot, icon template matching, and region-first 1:1 screenshot & `SendInput` modules, pruning redundant legacy tools.
+- **L1 CLI, File, Search & Worker Engine** (10 tools): `run_cmd`, `job_ctl`, `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_code`, `find_files`, `fs_ops`, and `dispatch_worker`.
+- **L2–L4 Windows GUI Engine** (13 tools): Migrated Text-First `UIAutomation` + `WinRT OCR` snapshot, icon template matching, and region-first 1:1 screenshot & `SendInput` modules.
 - **Deterministic Middleware**: Session-deduplicated `WorkspaceRulesInjector`, `SafetyGuard`, and PulseDesk-compatible UTF-8 JSONL `AuditLogger` with redaction and 10MB x 5 rotation.
-- `--probe` diagnostic CLI and automated xUnit test suite (`10` tests covering L1/middleware/protocol).

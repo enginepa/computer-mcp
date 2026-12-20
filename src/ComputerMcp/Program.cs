@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
+using ComputerMcp.Gateway;
 using ComputerMcp.Gui;
 using ComputerMcp.Server;
 
@@ -32,11 +33,40 @@ public static class Program
 
         if (args.Contains("--gateway", StringComparer.OrdinalIgnoreCase))
         {
-            Console.Error.WriteLine("[ComputerMcp] --gateway mode is scheduled for Phase 2 (v0.2.0).");
-            return 2;
+            return RunGatewayAsync(args).GetAwaiter().GetResult();
         }
 
         return RunStdioAsync().GetAwaiter().GetResult();
+    }
+
+    private static async Task<int> RunGatewayAsync(string[] args)
+    {
+        string? configPath = null;
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals("--config", StringComparison.OrdinalIgnoreCase))
+            {
+                configPath = args[i + 1];
+                break;
+            }
+        }
+
+        var cfg = GatewayConfig.Load(configPath);
+        string? password = Environment.GetEnvironmentVariable("COMPUTER_MCP_GATEWAY_PASSWORD")
+            ?? Environment.GetEnvironmentVariable("MCP_PROXY_PASSWORD");
+        string? staticToken = Environment.GetEnvironmentVariable("COMPUTER_MCP_STATIC_TOKEN");
+
+        if (string.IsNullOrWhiteSpace(password) && string.IsNullOrWhiteSpace(staticToken))
+        {
+            Console.Error.WriteLine("[ComputerMcp] ERROR: Set COMPUTER_MCP_GATEWAY_PASSWORD (or MCP_PROXY_PASSWORD) before starting --gateway.");
+            return 1;
+        }
+
+        var host = new McpGatewayHost(cfg, password, staticToken);
+        var app = host.BuildWebApplication();
+        Console.Error.WriteLine($"[ComputerMcp] Gateway v0.2.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
+        await app.RunAsync();
+        return 0;
     }
 
     private static int RunProbe()
@@ -53,7 +83,7 @@ public static class Program
         var probe = new
         {
             status = "ok",
-            version = "0.1.0",
+            version = "0.2.0",
             runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
             toolCount,
             cli = new
