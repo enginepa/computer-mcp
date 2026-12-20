@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+if [[ -z "$staged_files" ]]; then
+  exit 0
+fi
+
+# 1. Block .local/ or .env files from ever being committed
+while IFS= read -r file; do
+  if [[ "$file" == .local/* || "$file" == ".local" || "$file" == .env || ( "$file" == .env.* && "$file" != ".env.example" ) ]]; then
+    echo "ERROR: Forbidden private/env file staged: $file" >&2
+    exit 1
+  fi
+done <<< "$staged_files"
+
+# 2. Block secrets and machine-specific absolute paths in staged diffs
+diff_content=$(git diff --cached -U0 -- $staged_files || true)
+if echo "$diff_content" | grep -E '^\+' | grep -vE '^\+\+\+' | grep -iE '(C:\\Users\\|D:\\AppSuite\\|D:\\Project\\|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' >/dev/null; then
+  echo "ERROR: Potential local absolute path or secret detected in staged changes." >&2
+  exit 1
+fi

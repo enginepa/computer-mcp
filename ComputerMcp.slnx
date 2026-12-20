@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/ComputerMcp/ComputerMcp.csproj" />
+  <Project Path="tests/ComputerMcp.Tests/ComputerMcp.Tests.csproj" />
+</Solution>
