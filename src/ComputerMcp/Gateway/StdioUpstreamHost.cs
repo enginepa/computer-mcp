@@ -111,7 +111,7 @@ public sealed class StdioUpstreamHost : IDisposable
                 {
                     ["protocolVersion"] = "2025-03-26",
                     ["capabilities"] = new JsonObject(),
-                    ["clientInfo"] = new JsonObject { ["name"] = "computer-mcp-gateway", ["version"] = "0.2.0" },
+                    ["clientInfo"] = new JsonObject { ["name"] = "computer-mcp-gateway", ["version"] = "1.0.0" },
                 }
             };
             await SendInternalAsync(initReq, timeoutMs: 20_000, ct);
@@ -157,7 +157,7 @@ public sealed class StdioUpstreamHost : IDisposable
                 {
                     ["protocolVersion"] = reqVer,
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                    ["serverInfo"] = new JsonObject { ["name"] = Id, ["version"] = "0.2.0" },
+                    ["serverInfo"] = new JsonObject { ["name"] = Id, ["version"] = "1.0.0" },
                 }
             } : null;
         }

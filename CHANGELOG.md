@@ -2,6 +2,15 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.0.0] - 2026-12-21
+
+### Security
+- Enforced strict DCR `client_id` + exact `redirect_uri` allowlisting (`https://` or loopback `http://`, max 50 clients) and mandatory OAuth 2.1 PKCE `S256` (rejected missing challenge and `plain`).
+- Added sliding-window rate limiting on `/register`, `/authorize`, and `/token`, plus 5-failure 5-minute login lockout (`429` + `Retry-After`).
+- Added CSRF `HttpOnly`/`SameSite=Strict` cookie + hidden form token on `/authorize` and security headers (`X-Frame-Options: DENY`, `CSP`, `Referrer-Policy`, `Cache-Control: no-store`).
+- Hardened `/health` (minimal `{"status":"ok"}` when unauthenticated; full diagnostics require Bearer) and gated `/state` behind Bearer auth for reverse-proxy / frp safety.
+- Hashed all persisted access/refresh tokens with SHA-256 in `oauth-state.json`, capped request body size at 2 MB, and added 24h TTL + 200 cap on HTTP sessions.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
