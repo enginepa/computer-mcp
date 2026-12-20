@@ -42,6 +42,20 @@ public sealed class GuiServer
         "type_into_element",
         "focus_window",
         "wait_ms",
+        "run_steps",
+    };
+
+    private static readonly HashSet<string> RunStepsAllowedActions = new(StringComparer.Ordinal)
+    {
+        "focus_window",
+        "click_element",
+        "type_into_element",
+        "mouse_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "type_text",
+        "key_press",
+        "wait_ms",
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -239,6 +253,7 @@ public sealed class GuiServer
                     GetInt(args, "maxDepth", 4),
                     GetInt(args, "maxNodes", 120))),
                 "wait_ms" => HandleWait(args),
+                "run_steps" => HandleRunSteps(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
 
@@ -359,6 +374,7 @@ public sealed class GuiServer
             WindowHandle = GetWindowHandleNullable(args, "windowHandle"),
             WindowTitle = GetString(args, "windowTitle"),
             MaxElements = GetInt(args, "maxElements", 300),
+            MaxOcrElements = GetInt(args, "maxOcrElements", 120),
             MaxDepth = GetInt(args, "maxDepth", 15),
             TimeoutMs = GetInt(args, "timeoutMs", 2500),
             OcrMode = GetString(args, "ocrMode") ?? "auto",
@@ -432,9 +448,18 @@ public sealed class GuiServer
             region: region,
             windowHandle: windowHandle);
 
+        int imageBytes = string.IsNullOrEmpty(cap.Base64Data)
+            ? 0
+            : (cap.Base64Data.Length * 3 / 4)
+              - (cap.Base64Data.EndsWith("==", StringComparison.Ordinal) ? 2
+                 : cap.Base64Data.EndsWith("=", StringComparison.Ordinal) ? 1 : 0);
+
         var meta = new
         {
             captureMode,
+            imageAttached = !string.IsNullOrEmpty(cap.Base64Data),
+            imageBytes,
+            mimeType = cap.MimeType,
             originX = cap.OriginX,
             originY = cap.OriginY,
             physicalWidth = cap.PhysicalWidth,
@@ -874,11 +899,211 @@ public sealed class GuiServer
         return TextResult(new { pressed = keys, useScancode });
     }
 
-    private static object HandleWait(JsonObject args)
+    private object HandleWait(JsonObject args)
     {
         int ms = Math.Clamp(GetInt(args, "milliseconds", 500), 10, 30000);
-        Thread.Sleep(ms);
+        _sleepMs(ms);
         return TextResult(new { waitedMs = ms });
+    }
+
+    private object HandleRunSteps(JsonObject args)
+    {
+        if (args["steps"] is not JsonArray stepsArr || stepsArr.Count == 0)
+        {
+            throw new ArgumentException("steps 必须是非空数组（1-25 步）");
+        }
+
+        if (stepsArr.Count > 25)
+        {
+            throw new ArgumentException($"steps 步数超限：{stepsArr.Count}（单次最多 25 步）");
+        }
+
+        bool stopOnError = GetBool(args, "stopOnError", true);
+        bool includeSnapshotAfter = GetBool(args, "includeSnapshotAfter", false);
+        JsonObject? snapshotOpts = null;
+        if (args["snapshotOptions"] is JsonNode snapNode)
+        {
+            snapshotOpts = snapNode as JsonObject
+                ?? throw new ArgumentException("snapshotOptions 必须是对象");
+            ValidateToolArguments("get_screen_snapshot", snapshotOpts);
+        }
+
+        // Phase 1: pre-validate every step before executing step 0
+        var parsedSteps = new List<(string Action, JsonObject Args)>(stepsArr.Count);
+        for (int i = 0; i < stepsArr.Count; i++)
+        {
+            if (stepsArr[i] is not JsonObject stepObj)
+            {
+                throw new ArgumentException($"steps[{i}] 必须是 JSON 对象");
+            }
+
+            string action = GetString(stepObj, "action")?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(action) || !RunStepsAllowedActions.Contains(action))
+            {
+                string allowed = string.Join(", ", RunStepsAllowedActions.OrderBy(a => a, StringComparer.Ordinal));
+                throw new ArgumentException($"steps[{i}].action 不受支持: '{action}'（允许: {allowed}）");
+            }
+
+            var stepArgs = new JsonObject();
+            foreach (var kv in stepObj)
+            {
+                if (string.Equals(kv.Key, "action", StringComparison.Ordinal)) continue;
+                stepArgs[kv.Key] = kv.Value?.DeepClone();
+            }
+
+            try
+            {
+                ValidateToolArguments(action, stepArgs);
+                ValidateRequiredStepParams(action, stepArgs);
+            }
+            catch (Exception ex)
+            {
+                throw new ArgumentException($"steps[{i}] ({action}) 参数校验失败: {ex.Message}", ex);
+            }
+
+            parsedSteps.Add((action, stepArgs));
+        }
+
+        // Phase 2: execute sequentially inside InputGuard (already held by HandleToolCallScheduled)
+        var stepResults = new List<object>(parsedSteps.Count);
+        int completedSteps = 0;
+        int? failedIndex = null;
+
+        for (int i = 0; i < parsedSteps.Count; i++)
+        {
+            var (action, stepArgs) = parsedSteps[i];
+            var stepSw = Stopwatch.StartNew();
+            try
+            {
+                object stepOut = ExecuteBatchStep(action, stepArgs);
+                stepSw.Stop();
+                completedSteps++;
+                stepResults.Add(new
+                {
+                    index = i,
+                    action,
+                    ok = true,
+                    elapsedMs = stepSw.ElapsedMilliseconds,
+                    output = ExtractStepText(stepOut),
+                });
+            }
+            catch (SnapshotException ex)
+            {
+                stepSw.Stop();
+                failedIndex ??= i;
+                stepResults.Add(new
+                {
+                    index = i,
+                    action,
+                    ok = false,
+                    elapsedMs = stepSw.ElapsedMilliseconds,
+                    errorCode = ex.Code,
+                    error = ex.Message,
+                });
+                if (stopOnError) break;
+            }
+            catch (Exception ex)
+            {
+                stepSw.Stop();
+                failedIndex ??= i;
+                stepResults.Add(new
+                {
+                    index = i,
+                    action,
+                    ok = false,
+                    elapsedMs = stepSw.ElapsedMilliseconds,
+                    errorCode = ex.GetType().Name,
+                    error = ex.Message,
+                });
+                if (stopOnError) break;
+            }
+        }
+
+        bool allOk = failedIndex is null;
+        string? snapshotText = null;
+        if (allOk && includeSnapshotAfter)
+        {
+            object snapOut = HandleScreenSnapshot(snapshotOpts ?? new JsonObject());
+            snapshotText = ExtractStepText(snapOut);
+        }
+
+        var summary = new
+        {
+            ok = allOk,
+            totalSteps = parsedSteps.Count,
+            completedSteps,
+            failedIndex,
+            steps = stepResults,
+        };
+
+        var contentBlocks = new List<object>
+        {
+            new { type = "text", text = JsonSerializer.Serialize(summary, JsonOpts) },
+        };
+        if (!string.IsNullOrEmpty(snapshotText))
+        {
+            contentBlocks.Add(new { type = "text", text = snapshotText });
+        }
+
+        return allOk
+            ? new { content = contentBlocks }
+            : new { isError = true, content = contentBlocks };
+    }
+
+    private object ExecuteBatchStep(string action, JsonObject stepArgs) => action switch
+    {
+        "focus_window" => TextResult(WindowTools.FocusWindow(
+            GetLongNullable(stepArgs, "hwnd"),
+            GetString(stepArgs, "titleContains"))),
+        "click_element" => HandleClickElement(stepArgs),
+        "type_into_element" => HandleTypeIntoElement(stepArgs),
+        "mouse_click" => HandleMouseClick(stepArgs),
+        "mouse_drag" => HandleMouseDrag(stepArgs),
+        "mouse_scroll" => HandleMouseScroll(stepArgs),
+        "type_text" => HandleTypeText(stepArgs),
+        "key_press" => HandleKeyPress(stepArgs),
+        "wait_ms" => HandleWait(stepArgs),
+        _ => throw new ArgumentException($"不支持的批处理动作: {action}"),
+    };
+
+    private static void ValidateRequiredStepParams(string action, JsonObject stepArgs)
+    {
+        switch (action)
+        {
+            case "click_element":
+                RequireElementId(stepArgs);
+                break;
+            case "type_into_element":
+                RequireElementId(stepArgs);
+                if (stepArgs["text"] is null) throw new ArgumentException("缺少 text 参数");
+                break;
+            case "mouse_click":
+                RequireInt(stepArgs, "x");
+                RequireInt(stepArgs, "y");
+                break;
+            case "mouse_drag":
+                RequireInt(stepArgs, "startX");
+                RequireInt(stepArgs, "startY");
+                RequireInt(stepArgs, "endX");
+                RequireInt(stepArgs, "endY");
+                break;
+            case "type_text":
+                if (stepArgs["text"] is null) throw new ArgumentException("缺少 text 参数");
+                break;
+            case "wait_ms":
+                RequireInt(stepArgs, "milliseconds");
+                break;
+        }
+    }
+
+    private static string? ExtractStepText(object stepOut)
+    {
+        JsonNode? node = JsonSerializer.SerializeToNode(stepOut, JsonOpts);
+        if (node?["content"] is JsonArray arr && arr.Count > 0)
+        {
+            return arr[0]?["text"]?.GetValue<string>();
+        }
+        return null;
     }
 
     private static object TextResult(object data) => new
@@ -1034,6 +1259,7 @@ public sealed class GuiServer
                     windowHandle = new { type = new[] { "integer", "string" }, description = "可选目标窗口 HWND（十进制或 0x 十六进制）；省略时取当前前台窗口。" },
                     windowTitle = new { type = "string", description = "可选按标题子串匹配目标窗口（windowHandle 优先）。" },
                     maxElements = new { type = "integer", @default = 300, description = "最多保留元素数 1-2000（默认 300）。" },
+                    maxOcrElements = new { type = "integer", @default = 120, description = "OCR 文本项上限 0-1000（默认 120，防止大屏页面 OCR 刷屏）。" },
                     maxDepth = new { type = "integer", @default = 15, description = "UIA 最大遍历深度 1-25（默认 15）。" },
                     timeoutMs = new { type = "integer", @default = 2500, description = "遍历超时预算 200-10000ms（默认 2500）。" },
                     ocrMode = new { type = "string", @enum = new[] { "auto", "force", "off" }, @default = "auto", description = "OCR 融合模式（默认 auto）。" },
@@ -1332,6 +1558,51 @@ public sealed class GuiServer
                 properties = new
                 {
                     milliseconds = new { type = "integer" }
+                }
+            }
+        },
+        new
+        {
+            name = "run_steps",
+            description = "单次调用串行执行多步 GUI 动作（1-25 步：focus_window/click_element/type_into_element/mouse_click/mouse_drag/mouse_scroll/type_text/key_press/wait_ms），执行前全量预校验参数、默认遇错即停，可选末尾自动附带最新 get_screen_snapshot，显著降低往返轮次。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "steps" },
+                properties = new
+                {
+                    steps = new
+                    {
+                        type = "array",
+                        description = "按顺序执行的动作列表（每项包含 action 及该动作对应的参数）。",
+                        items = new
+                        {
+                            type = "object",
+                            required = new[] { "action" },
+                            properties = new
+                            {
+                                action = new
+                                {
+                                    type = "string",
+                                    @enum = new[]
+                                    {
+                                        "focus_window",
+                                        "click_element",
+                                        "type_into_element",
+                                        "mouse_click",
+                                        "mouse_drag",
+                                        "mouse_scroll",
+                                        "type_text",
+                                        "key_press",
+                                        "wait_ms"
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    stopOnError = new { type = "boolean", @default = true, description = "单步失败时是否立即中止后续步骤（默认 true）。" },
+                    includeSnapshotAfter = new { type = "boolean", @default = false, description = "全部步骤成功后是否在末尾自动附带一次 get_screen_snapshot 结果。" },
+                    snapshotOptions = new { type = "object", description = "可选：传给末尾 get_screen_snapshot 的参数对象。" }
                 }
             }
         }

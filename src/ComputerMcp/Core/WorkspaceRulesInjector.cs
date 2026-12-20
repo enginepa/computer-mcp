@@ -8,7 +8,8 @@ namespace ComputerMcp.Core;
 public sealed class WorkspaceRulesInjector
 {
     private const int DefaultMaxBytes = 12 * 1024;
-    private readonly ConcurrentDictionary<string, HashSet<string>> _sessionInjected = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _sessionInjected = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, object> _sessionLocks = new(StringComparer.Ordinal);
     private readonly int _maxBytes;
 
     public WorkspaceRulesInjector(int maxBytes = DefaultMaxBytes)
@@ -23,11 +24,38 @@ public sealed class WorkspaceRulesInjector
         string? startDir = ResolveDirectory(targetPath);
         if (string.IsNullOrEmpty(startDir)) return null;
 
-        var seen = _sessionInjected.GetOrAdd(sessionId, _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var seen = _sessionInjected.GetOrAdd(sessionId, _ => new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        object sessionLock = _sessionLocks.GetOrAdd(sessionId, _ => new object());
+        lock (sessionLock)
+        {
+            return CollectNewRulesLocked(startDir, seen);
+        }
+    }
+
+    private string? CollectNewRulesLocked(string startDir, ConcurrentDictionary<string, string> seen)
+    {
         var sb = new StringBuilder();
         int remaining = _maxBytes;
 
-        // 1. Global GEMINI.md
+        // Priority order (nearest to farthest) so project-level rules are never truncated by global rules:
+        // 1. Current project & ancestor AGENTS.md / GEMINI.md / .agents/rules/*.md (closest directory first)
+        var chainNearestFirst = BuildDirectoryChainNearestFirst(startDir);
+        foreach (string dir in chainNearestFirst)
+        {
+            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref remaining);
+            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref remaining);
+
+            string rulesDir = Path.Combine(dir, ".agents", "rules");
+            if (Directory.Exists(rulesDir))
+            {
+                foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                {
+                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref remaining);
+                }
+            }
+        }
+
+        // 2. Global GEMINI.md
         string? globalRulesPath = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
         if (string.IsNullOrWhiteSpace(globalRulesPath))
         {
@@ -43,36 +71,19 @@ public sealed class WorkspaceRulesInjector
             TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref remaining);
         }
 
-        // 2. Ancestor chain (from root-most down to target directory)
-        var chain = BuildDirectoryChain(startDir);
-        foreach (string dir in chain)
+        // 3. Skills index (project-local nearest first, then global; name + description only)
+        var skillRoots = new List<string>();
+        foreach (string dir in chainNearestFirst)
         {
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref remaining);
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref remaining);
-
-            string rulesDir = Path.Combine(dir, ".agents", "rules");
-            if (Directory.Exists(rulesDir))
-            {
-                foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-                {
-                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref remaining);
-                }
-            }
+            string localSkills = Path.Combine(dir, ".agents", "skills");
+            if (Directory.Exists(localSkills)) skillRoots.Add(localSkills);
         }
 
-        // 3. Skills index (name + description only, never full SKILL.md body)
-        var skillRoots = new List<string>();
         string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(userHome))
         {
             string globalSkills = Path.Combine(userHome, ".gemini", "config", "skills");
             if (Directory.Exists(globalSkills)) skillRoots.Add(globalSkills);
-        }
-
-        foreach (string dir in chain)
-        {
-            string localSkills = Path.Combine(dir, ".agents", "skills");
-            if (Directory.Exists(localSkills)) skillRoots.Add(localSkills);
         }
 
         foreach (string skillRoot in skillRoots.Distinct(StringComparer.OrdinalIgnoreCase))
@@ -83,7 +94,11 @@ public sealed class WorkspaceRulesInjector
         return sb.Length > 0 ? sb.ToString().TrimEnd() : null;
     }
 
-    public void ClearSession(string sessionId) => _sessionInjected.TryRemove(sessionId, out _);
+    public void ClearSession(string sessionId)
+    {
+        _sessionInjected.TryRemove(sessionId, out _);
+        _sessionLocks.TryRemove(sessionId, out _);
+    }
 
     private static string? ResolveDirectory(string path)
     {
@@ -105,7 +120,7 @@ public sealed class WorkspaceRulesInjector
         }
     }
 
-    private static List<string> BuildDirectoryChain(string startDir)
+    private static List<string> BuildDirectoryChainNearestFirst(string startDir)
     {
         var dirs = new List<string>();
         var current = new DirectoryInfo(startDir);
@@ -117,24 +132,49 @@ public sealed class WorkspaceRulesInjector
             current = current.Parent;
             depth++;
         }
-        dirs.Reverse();
         return dirs;
     }
 
-    private static void TryAppendRuleFile(StringBuilder sb, HashSet<string> seen, string filePath, string tag, ref int remaining)
+    private static bool TryClaimVersion(ConcurrentDictionary<string, string> seen, string normalizedKey, string fingerprint)
+    {
+        bool claimed = false;
+        seen.AddOrUpdate(
+            normalizedKey,
+            _ =>
+            {
+                claimed = true;
+                return fingerprint;
+            },
+            (_, existing) =>
+            {
+                if (string.Equals(existing, fingerprint, StringComparison.Ordinal))
+                {
+                    claimed = false;
+                    return existing;
+                }
+                claimed = true;
+                return fingerprint;
+            });
+        return claimed;
+    }
+
+    private static void TryAppendRuleFile(
+        StringBuilder sb,
+        ConcurrentDictionary<string, string> seen,
+        string filePath,
+        string tag,
+        ref int remaining)
     {
         if (remaining <= 128 || !File.Exists(filePath)) return;
 
         try
         {
-            string content = File.ReadAllText(filePath, Encoding.UTF8);
-            string hash = ComputeShortHash(content);
-            string key = $"{Path.GetFullPath(filePath)}|{hash}";
+            string fullPath = Path.GetFullPath(filePath);
+            long mtimeTicks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+            string content = File.ReadAllText(fullPath, Encoding.UTF8);
+            string fingerprint = $"{mtimeTicks}|{ComputeShortHash(content)}";
 
-            lock (seen)
-            {
-                if (!seen.Add(key)) return;
-            }
+            if (!TryClaimVersion(seen, fullPath, fingerprint)) return;
 
             string header = $"<!-- [{tag}] {filePath} -->\n";
             string body = content.Trim();
@@ -158,7 +198,11 @@ public sealed class WorkspaceRulesInjector
         }
     }
 
-    private static void TryAppendSkillsIndex(StringBuilder sb, HashSet<string> seen, string skillRoot, ref int remaining)
+    private static void TryAppendSkillsIndex(
+        StringBuilder sb,
+        ConcurrentDictionary<string, string> seen,
+        string skillRoot,
+        ref int remaining)
     {
         if (remaining <= 128 || !Directory.Exists(skillRoot)) return;
 
@@ -178,11 +222,9 @@ public sealed class WorkspaceRulesInjector
             if (entries.Count == 0) return;
 
             string body = string.Join('\n', entries);
-            string key = $"skills-index:{Path.GetFullPath(skillRoot)}|{ComputeShortHash(body)}";
-            lock (seen)
-            {
-                if (!seen.Add(key)) return;
-            }
+            string key = $"skills-index:{Path.GetFullPath(skillRoot)}";
+            string fingerprint = ComputeShortHash(body);
+            if (!TryClaimVersion(seen, key, fingerprint)) return;
 
             string block = $"<!-- [skills-index] {skillRoot} (read SKILL.md on demand when triggered) -->\n{body}\n\n";
             int bytes = Encoding.UTF8.GetByteCount(block);

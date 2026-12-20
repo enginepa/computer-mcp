@@ -1,7 +1,9 @@
+using System.Drawing;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
+using ComputerMcp.Gui;
 using ComputerMcp.L1;
 using ComputerMcp.Server;
 using Xunit;
@@ -28,7 +30,7 @@ public sealed class Phase1CoreTests : IDisposable
     }
 
     [Fact]
-    public async Task InitializeAndToolsListExposeUnified23Tools()
+    public async Task InitializeAndToolsListExposeUnified24Tools()
     {
         var server = new McpServer();
         var init = await server.HandleMessageAsync(new JsonObject
@@ -53,10 +55,11 @@ public sealed class Phase1CoreTests : IDisposable
         var tools = list!["result"]!["tools"]!.AsArray();
         var names = tools.Select(t => t!["name"]!.GetValue<string>()).ToHashSet();
 
-        Assert.Equal(23, names.Count);
+        Assert.Equal(24, names.Count);
         Assert.Contains("run_cmd", names);
         Assert.Contains("dispatch_worker", names);
         Assert.Contains("get_screen_snapshot", names);
+        Assert.Contains("run_steps", names);
         Assert.DoesNotContain("get_ui_elements", names);
         Assert.DoesNotContain("mouse_move", names);
         Assert.DoesNotContain("get_screen_info", names);
@@ -190,7 +193,7 @@ public sealed class Phase1CoreTests : IDisposable
     public void AuditLoggerWritesPulseDeskCompatibleRedactedJsonl()
     {
         string logPath = Path.Combine(_tempDir, "audit.jsonl");
-        var logger = new AuditLogger(logPath, serverId: "computer-mcp", origin: "remote");
+        var logger = new Core.AuditLogger(logPath, serverId: "computer-mcp", origin: "remote");
 
         var args = new JsonObject
         {
@@ -224,5 +227,125 @@ public sealed class Phase1CoreTests : IDisposable
 
         Assert.Single(outOfScope);
         Assert.Equal(".local/notes.md", outOfScope[0]);
+    }
+
+    [Fact]
+    public async Task WorkspaceRulesInjectorPrioritizesNearestProjectRulesAndDedupsConcurrently()
+    {
+        string projDir = Path.Combine(_tempDir, "priority-repo");
+        Directory.CreateDirectory(projDir);
+        string agentsPath = Path.Combine(projDir, "AGENTS.md");
+        File.WriteAllText(agentsPath, "# Nearest Project Rule\nPROJECT_PRIORITY_MARKER_OK");
+
+        // Tight budget (2048 bytes): nearest AGENTS.md must appear first and never be truncated by global rules
+        File.WriteAllText(agentsPath, "# Nearest Project Rule\nPROJECT_PRIORITY_MARKER_OK\n" + new string('A', 1700));
+        var injector = new WorkspaceRulesInjector(maxBytes: 2048);
+        string?[] results = await Task.WhenAll(
+            Enumerable.Range(0, 6).Select(_ => Task.Run(() => injector.CollectNewRulesForPath("sess-concurrent", projDir))));
+
+        var nonNull = results.Where(r => r is not null).ToArray();
+        Assert.Single(nonNull);
+        Assert.StartsWith("<!-- [project-agents]", nonNull[0]!);
+        Assert.Contains("PROJECT_PRIORITY_MARKER_OK", nonNull[0]!);
+    }
+
+    [Fact]
+    public async Task FindFilesIncludeIgnoredFindsHiddenAndGitIgnoredFiles()
+    {
+        string repoDir = Path.Combine(_tempDir, "find-ignored-repo");
+        Directory.CreateDirectory(Path.Combine(repoDir, ".git"));
+        Directory.CreateDirectory(Path.Combine(repoDir, ".local"));
+        File.WriteAllText(Path.Combine(repoDir, ".gitignore"), ".local/\n");
+        File.WriteAllText(Path.Combine(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+        File.WriteAllText(Path.Combine(repoDir, ".local", "TODO.md"), "- [ ] item\n");
+        File.WriteAllText(Path.Combine(repoDir, "README.md"), "# readme\n");
+
+        var defaultRes = JsonSerializer.SerializeToNode(await SearchTools.FindFilesAsync(repoDir, pattern: "TODO"))!.AsObject();
+        Assert.Equal(0, defaultRes["count"]!.GetValue<int>());
+
+        var ignoredRes = JsonSerializer.SerializeToNode(await SearchTools.FindFilesAsync(repoDir, pattern: "TODO", includeIgnored: true))!.AsObject();
+        Assert.True(ignoredRes["count"]!.GetValue<int>() >= 1);
+
+        var gitRes = JsonSerializer.SerializeToNode(await SearchTools.FindFilesAsync(repoDir, pattern: "HEAD", includeIgnored: true))!.AsObject();
+        Assert.Equal(0, gitRes["count"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void OcrFilterSuppressesCompactUiaOverlapAndTinyNoise()
+    {
+        var uia = new List<SnapshotElement>
+        {
+            new("1", "uia", "TabItem", "GitHub - computer-mcp", 100, 10, 180, 32, 190, 26, true, 1, false),
+        };
+        var ocr = new List<OcrTextItem>
+        {
+            new("GitHub - c0mputer", 108, 14, 150, 22),      // >= 65% covered by compact UIA TabItem
+            new("x", 500, 500, 5, 6),                         // tiny 1-char non-CJK noise
+            new("Standalone Canvas Button", 400, 300, 160, 28), // genuine canvas text
+        };
+
+        var filtered = OcrProvider.FilterAgainstUia(ocr, uia);
+        Assert.Single(filtered);
+        Assert.Equal("Standalone Canvas Button", filtered[0].Text);
+    }
+
+    [Fact]
+    public void GuiServerRunStepsPreValidatesAndExecutesSequentially()
+    {
+        var events = new List<string>();
+        var gui = new GuiServer(
+            new SnapshotEngine(),
+            clickMouse: (x, y, btn, clicks) => events.Add($"click:{x},{y},{btn},{clicks}"),
+            typeText: (text, _) => events.Add($"type:{text}"),
+            sleepMs: ms => events.Add($"wait:{ms}"));
+
+        // 1. Pre-validation rejects invalid step 1 BEFORE executing step 0
+        var badReq = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "run_steps",
+                ["arguments"] = new JsonObject
+                {
+                    ["steps"] = new JsonArray
+                    {
+                        new JsonObject { ["action"] = "mouse_click", ["x"] = 10, ["y"] = 20 },
+                        new JsonObject { ["action"] = "mouse_click", ["x"] = 30 }, // missing y
+                    }
+                }
+            }
+        };
+        var badResp = gui.HandleMessage(badReq);
+        Assert.True(badResp!["result"]!["isError"]!.GetValue<bool>());
+        Assert.Empty(events);
+
+        // 2. Valid multi-step sequence runs in order
+        var okReq = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 2,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "run_steps",
+                ["arguments"] = new JsonObject
+                {
+                    ["steps"] = new JsonArray
+                    {
+                        new JsonObject { ["action"] = "mouse_click", ["x"] = 100, ["y"] = 200 },
+                        new JsonObject { ["action"] = "wait_ms", ["milliseconds"] = 50 },
+                        new JsonObject { ["action"] = "type_text", ["text"] = "hello" },
+                    }
+                }
+            }
+        };
+        var okResp = gui.HandleMessage(okReq);
+        Assert.Null(okResp!["result"]!["isError"]);
+        Assert.Equal(["click:100,200,left,1", "wait:50", "type:hello"], events);
+        string summaryText = okResp["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert.Contains("\"completedSteps\":3", summaryText);
     }
 }

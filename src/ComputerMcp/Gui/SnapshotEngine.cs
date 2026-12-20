@@ -103,6 +103,7 @@ public sealed class SnapshotOptions
     public long? WindowHandle { get; init; }
     public string? WindowTitle { get; init; }
     public int MaxElements { get; init; } = 300;
+    public int MaxOcrElements { get; init; } = 120;
     public int MaxDepth { get; init; } = 15;
     public int TimeoutMs { get; init; } = 2500;
     public string OcrMode { get; init; } = "auto";
@@ -115,6 +116,7 @@ public sealed class SnapshotOptions
         WindowHandle = WindowHandle,
         WindowTitle = WindowTitle,
         MaxElements = Math.Clamp(MaxElements, 1, 2000),
+        MaxOcrElements = Math.Clamp(MaxOcrElements, 0, 1000),
         MaxDepth = Math.Clamp(MaxDepth, 1, 25),
         TimeoutMs = Math.Clamp(TimeoutMs, 200, 10000),
         OcrMode = NormalizeOcrMode(OcrMode),
@@ -226,22 +228,22 @@ public sealed class SnapshotEngine
         else if (opts.OcrMode == "force")
         {
             ocrTrigger = hasExplicitRegion ? "region" : "forced";
-            ocrStatus = RunOcrAndMerge(hasExplicitRegion ? opts.OcrRegion!.Value : target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+            ocrStatus = RunOcrAndMerge(hasExplicitRegion ? opts.OcrRegion!.Value : target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
         }
         else if (hasExplicitRegion)
         {
             ocrTrigger = "region";
-            ocrStatus = RunOcrAndMerge(opts.OcrRegion!.Value, target.Hwnd, uiaElements, ocrElements);
+            ocrStatus = RunOcrAndMerge(opts.OcrRegion!.Value, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
         }
         else if (uiaTextNodes < opts.MinUiaNodes)
         {
             ocrTrigger = "low_uia";
-            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
         }
         else if (DetectInteriorUiaVoid(target.ClientBounds, uiaElements))
         {
             ocrTrigger = "void_fallback";
-            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
         }
         else
         {
@@ -461,8 +463,10 @@ public sealed class SnapshotEngine
     private string RunOcrAndMerge(
         Rectangle ocrBounds,
         long hwnd,
+        int maxOcrElements,
         List<SnapshotElement> uiaElements,
-        List<SnapshotElement> ocrElements)
+        List<SnapshotElement> ocrElements,
+        ref bool truncated)
     {
         OcrRecognitionResult ocrResult;
         try
@@ -477,10 +481,15 @@ public sealed class SnapshotEngine
                 hwnd);
         }
 
-        if (ocrResult.Status == OcrProvider.StatusOk && ocrResult.Items.Count > 0)
+        if (ocrResult.Status == OcrProvider.StatusOk && ocrResult.Items.Count > 0 && maxOcrElements > 0)
         {
             IReadOnlyList<OcrTextItem> filtered = OcrProvider.FilterAgainstUia(ocrResult.Items, uiaElements);
-            for (int i = 0; i < filtered.Count; i++)
+            int limit = Math.Min(filtered.Count, maxOcrElements);
+            if (filtered.Count > maxOcrElements)
+            {
+                truncated = true;
+            }
+            for (int i = 0; i < limit; i++)
             {
                 ocrElements.Add(SnapshotElement.CreateOcr($"O{i + 1}", filtered[i]));
             }

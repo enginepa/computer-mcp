@@ -115,7 +115,8 @@ public static class SearchTools
         string path,
         string? pattern = null,
         string? extension = null,
-        int maxResults = 150)
+        int maxResults = 150,
+        bool includeIgnored = false)
     {
         string fullPath = Path.GetFullPath(path);
         if (!Directory.Exists(fullPath))
@@ -142,6 +143,13 @@ public static class SearchTools
             psi.ArgumentList.Add("--color=never");
             psi.ArgumentList.Add("--max-results");
             psi.ArgumentList.Add((cap + 1).ToString());
+            if (includeIgnored)
+            {
+                psi.ArgumentList.Add("--no-ignore");
+                psi.ArgumentList.Add("--hidden");
+                psi.ArgumentList.Add("--exclude");
+                psi.ArgumentList.Add(".git");
+            }
             if (!string.IsNullOrWhiteSpace(extension))
             {
                 psi.ArgumentList.Add("-e");
@@ -161,6 +169,7 @@ public static class SearchTools
             {
                 engine = "fd",
                 path = fullPath,
+                includeIgnored,
                 count = files.Count,
                 truncated,
                 exitCode,
@@ -172,7 +181,7 @@ public static class SearchTools
         var results = new List<string>();
         bool fbTruncated = false;
         string? extNorm = string.IsNullOrWhiteSpace(extension) ? null : "." + extension.TrimStart('.');
-        foreach (string f in EnumerateSafeFiles(fullPath))
+        foreach (string f in EnumerateSafeFiles(fullPath, includeIgnored))
         {
             if (extNorm is not null && !f.EndsWith(extNorm, StringComparison.OrdinalIgnoreCase)) continue;
             if (!string.IsNullOrWhiteSpace(pattern) && !f.Contains(pattern, StringComparison.OrdinalIgnoreCase)) continue;
@@ -184,6 +193,7 @@ public static class SearchTools
         {
             engine = "builtin-fallback",
             path = fullPath,
+            includeIgnored,
             count = results.Count,
             truncated = fbTruncated,
             files = results,
@@ -210,7 +220,7 @@ public static class SearchTools
         return (await outTask, await errTask, proc.HasExited ? proc.ExitCode : -1);
     }
 
-    private static IEnumerable<string> EnumerateSafeFiles(string root)
+    private static IEnumerable<string> EnumerateSafeFiles(string root, bool includeIgnored = false)
     {
         var stack = new Stack<string>();
         stack.Push(root);
@@ -226,7 +236,8 @@ public static class SearchTools
             foreach (string sub in subDirs)
             {
                 string name = Path.GetFileName(sub);
-                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs") continue;
+                if (name == ".git") continue;
+                if (!includeIgnored && name is "node_modules" or "bin" or "obj" or ".vs") continue;
                 stack.Push(sub);
             }
         }

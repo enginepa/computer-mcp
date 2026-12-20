@@ -8,6 +8,7 @@
     {
       "path": "/bb",
       "id": "blockbench",
+      "type": "stdio",
       "command": "node",
       "args": ["path/to/blockbench-mcp/dist/index.js"],
       "env": {
@@ -19,8 +20,10 @@
     {
       "path": "/qq",
       "id": "qq-bot",
-      "command": "node",
-      "args": ["path/to/qq-bot-mcp/index.mjs"],
+      "type": "http",
+      "url": "http://127.0.0.1:3080/mcp",
+      "bearerTokenFile": "path/to/profiles.json",
+      "bearerTokenJsonPath": "profiles.default.token",
       "enabled": false,
       "autoStart": false
     }

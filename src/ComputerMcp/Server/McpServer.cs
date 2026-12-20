@@ -58,6 +58,8 @@ public sealed class McpServer
         _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
     }
 
+    public void ClearSession(string sessionId) => _rulesInjector.ClearSession(sessionId);
+
     public async Task<JsonObject?> HandleMessageAsync(JsonObject msg, string sessionId = "stdio-default", string origin = "local")
     {
         JsonNode? idNode = msg["id"];
@@ -286,7 +288,8 @@ public sealed class McpServer
         string? pattern = GetString(args, "pattern");
         string? extension = GetString(args, "extension");
         int maxResults = GetInt(args, "maxResults", 150);
-        return await SearchTools.FindFilesAsync(path, pattern, extension, maxResults);
+        bool includeIgnored = GetBool(args, "includeIgnored", false);
+        return await SearchTools.FindFilesAsync(path, pattern, extension, maxResults, includeIgnored);
     }
 
     private static object HandleFsOps(JsonObject args)
@@ -559,7 +562,7 @@ public sealed class McpServer
     {
         "run_cmd" or "job_ctl" or "read_file" or "write_file" or "edit_file" or "list_dir" or "grep_code" or "find_files" or "fs_ops" or "dispatch_worker" => "L1_CLI",
         "upstream_tools" or "upstream_call" => "UPSTREAM",
-        "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" => "L2_UIA",
+        "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" or "run_steps" => "L2_UIA",
         "find_icon" => "L3_ICON",
         _ => "L4_VISION",
     };
@@ -768,6 +771,7 @@ public sealed class McpServer
                     pattern = new { type = "string" },
                     extension = new { type = "string" },
                     maxResults = new { type = "integer", description = "默认 150。" },
+                    includeIgnored = new { type = "boolean", description = "是否包含隐藏及 .gitignore 忽略的文件（默认 false；仍跳过 .git 目录）。" },
                 }
             }
         },

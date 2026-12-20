@@ -384,11 +384,7 @@ public sealed class McpGatewayHost
             Interlocked.Increment(ref _totalRequests);
             PruneSessions();
 
-            string sessionId = ctx.Request.Headers["Mcp-Session-Id"].FirstOrDefault() ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.ContainsKey(sessionId))
-            {
-                sessionId = "sess_" + Guid.NewGuid().ToString("N")[..16];
-            }
+            string sessionId = ResolveSessionId(ctx);
             _sessions[sessionId] = DateTimeOffset.UtcNow;
             ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
 
@@ -449,10 +445,31 @@ public sealed class McpGatewayHost
         app.MapDelete(routePath, (HttpContext ctx) =>
         {
             if (!AuthorizeOrChallenge(ctx, routePath)) return;
-            string? sessionId = ctx.Request.Headers["Mcp-Session-Id"].FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(sessionId)) _sessions.TryRemove(sessionId, out _);
+            string sessionId = ResolveSessionId(ctx);
+            _sessions.TryRemove(sessionId, out _);
+            if (isInProcessComputer) _computerServer.ClearSession(sessionId);
             ctx.Response.StatusCode = StatusCodes.Status204NoContent;
         });
+    }
+
+    private string ResolveSessionId(HttpContext ctx)
+    {
+        string explicitId = ctx.Request.Headers["Mcp-Session-Id"].FirstOrDefault()?.Trim() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(explicitId))
+        {
+            return explicitId;
+        }
+
+        // Stateless HTTP MCP clients (e.g. Gemini Web) may omit Mcp-Session-Id across calls;
+        // derive a stable per-token session key so workspace rule deduplication stays effective.
+        string authHeader = ctx.Request.Headers.Authorization.FirstOrDefault() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(authHeader))
+        {
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(authHeader));
+            return "tok_" + Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
+        }
+
+        return "sess_" + Guid.NewGuid().ToString("N")[..16];
     }
 
     private bool AuthorizeOrChallenge(HttpContext ctx, string routePath)

@@ -532,9 +532,11 @@ public sealed class OcrProvider : IOcrProvider
         {
             string text = item.Text?.Trim() ?? string.Empty;
             if (text.Length == 0) continue;
-            if (item.Width < 5 && item.Height < 7 && text.All(c => char.IsPunctuation(c) || char.IsSymbol(c))) continue;
+            if (item.Width < 6 && item.Height < 8 && text.All(c => char.IsPunctuation(c) || char.IsSymbol(c))) continue;
+            if (item.Width < 8 && item.Height < 8 && text.Length <= 1 && !IsCjkOrFullWidth(text[0])) continue;
 
             bool duplicate = false;
+            long itemArea = Math.Max(1L, (long)item.Width * item.Height);
             foreach (SnapshotElement uia in uiaList)
             {
                 bool inside =
@@ -548,6 +550,22 @@ public sealed class OcrProvider : IOcrProvider
                 {
                     duplicate = true;
                     break;
+                }
+
+                // Suppress OCR noise over compact text-bearing UIA controls (e.g. browser tabs/buttons)
+                // even when OCR misreads mixed CJK/Latin glyphs.
+                bool uiaHasText = !string.IsNullOrWhiteSpace(uia.Name) || !string.IsNullOrWhiteSpace(uia.Value);
+                long uiaArea = (long)uia.Width * uia.Height;
+                if (uiaHasText && uiaArea > 0 && uiaArea <= 120_000)
+                {
+                    int overlapW = Math.Max(0, Math.Min(item.X + item.Width, uia.X + uia.Width) - Math.Max(item.X, uia.X));
+                    int overlapH = Math.Max(0, Math.Min(item.Y + item.Height, uia.Y + uia.Height) - Math.Max(item.Y, uia.Y));
+                    double coverage = (double)((long)overlapW * overlapH) / itemArea;
+                    if (coverage >= 0.65)
+                    {
+                        duplicate = true;
+                        break;
+                    }
                 }
             }
 

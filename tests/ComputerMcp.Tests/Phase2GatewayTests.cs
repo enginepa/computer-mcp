@@ -193,7 +193,7 @@ public sealed class Phase2GatewayTests : IDisposable
             Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
             Assert.True(listResp.Headers.Contains("Mcp-Session-Id"));
             var listJson = JsonNode.Parse(await listResp.Content.ReadAsStringAsync())!.AsObject();
-            Assert.Equal(23, listJson["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(24, listJson["result"]!["tools"]!.AsArray().Count);
 
             var callResp = await client.PostAsync("/computer", new StringContent(
                 "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"run_cmd\",\"arguments\":{\"command\":\"echo gateway-ok\",\"shell\":\"cmd\"}}}",
@@ -535,13 +535,13 @@ public sealed class Phase2GatewayTests : IDisposable
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
 
-            // 1. /computer tools/list exposes 25 tools (23 native + 2 upstream bridge tools)
+            // 1. /computer tools/list exposes 26 tools (24 native + 2 upstream bridge tools)
             var listResp = await client.PostAsync("/computer", new StringContent(
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
             var listJson = System.Text.Json.Nodes.JsonNode.Parse(await listResp.Content.ReadAsStringAsync())!.AsObject();
             var toolsArr = listJson["result"]!["tools"]!.AsArray();
-            Assert.Equal(25, toolsArr.Count);
+            Assert.Equal(26, toolsArr.Count);
             Assert.Contains(toolsArr, t => t?["name"]?.GetValue<string>() == "upstream_tools");
             Assert.Contains(toolsArr, t => t?["name"]?.GetValue<string>() == "upstream_call");
 
@@ -572,6 +572,76 @@ public sealed class Phase2GatewayTests : IDisposable
         {
             await gwApp.StopAsync();
             await upApp.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task StatelessHttpClientWithoutMcpSessionIdDeduplicatesWorkspaceRulesByToken()
+    {
+        int gatewayPort = GetFreePort();
+        string projDir = Path.Combine(_tempDir, "stateless-repo");
+        Directory.CreateDirectory(projDir);
+        File.WriteAllText(Path.Combine(projDir, "AGENTS.md"), "# Stateless Rule\nSTATELESS_DEDUP_MARKER", Encoding.UTF8);
+        string sampleFile = Path.Combine(projDir, "hello.txt");
+        File.WriteAllText(sampleFile, "hello world\n", Encoding.UTF8);
+
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{gatewayPort}",
+            ExternalUrl = $"http://127.0.0.1:{gatewayPort}",
+            DataDir = Path.Combine(_tempDir, "data-stateless"),
+            AuditLogPath = Path.Combine(_tempDir, "audit-stateless.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes = [],
+        };
+
+        const string staticToken = "gw-stateless-dedup-token";
+        var host = new McpGatewayHost(cfg, password: "pw", staticBearerToken: staticToken);
+        var gwApp = host.BuildWebApplication();
+        await gwApp.StartAsync();
+
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+
+            var payload1 = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 1,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "read_file",
+                    ["arguments"] = new JsonObject { ["path"] = sampleFile }
+                }
+            };
+            var r1 = await client.PostAsync("/computer", new StringContent(payload1.ToJsonString(), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+            string b1 = await r1.Content.ReadAsStringAsync();
+            Assert.Contains("STATELESS_DEDUP_MARKER", b1);
+
+            // Second call WITHOUT Mcp-Session-Id header must reuse token-derived session and NOT re-inject rules
+            var payload2 = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 2,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "read_file",
+                    ["arguments"] = new JsonObject { ["path"] = sampleFile }
+                }
+            };
+            var r2 = await client.PostAsync("/computer", new StringContent(payload2.ToJsonString(), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, r2.StatusCode);
+            string b2 = await r2.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("STATELESS_DEDUP_MARKER", b2);
+            Assert.DoesNotContain("[_workspace_rules]", b2);
+        }
+        finally
+        {
+            await gwApp.StopAsync();
         }
     }
 }
