@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Automation;
+
+namespace ComputerMcp.Gui;
+
+public static class SnapshotErrorCodes
+{
+    public const string StaleSnapshot = "ERR_STALE_SNAPSHOT";
+    public const string ElementNotFound = "ERR_ELEMENT_NOT_FOUND";
+    public const string FocusChanged = "ERR_FOCUS_CHANGED";
+    public const string DesktopUnavailable = "ERR_DESKTOP_UNAVAILABLE";
+    public const string ElevatedWindow = "ERR_ELEVATED_WINDOW";
+}
+
+public sealed class SnapshotException : Exception
+{
+    public string Code { get; }
+    public long? Hwnd { get; }
+    public string? ProcessName { get; }
+
+    public SnapshotException(string code, string message, long? hwnd = null, string? processName = null)
+        : base(message)
+    {
+        Code = code;
+        Hwnd = hwnd;
+        ProcessName = processName;
+    }
+}
+
+public sealed record SnapshotElement(
+    string Id,
+    string Role,
+    string Name,
+    string Value,
+    int X,
+    int Y,
+    int Width,
+    int Height,
+    int CenterX,
+    int CenterY,
+    bool IsInteractive,
+    int Depth,
+    bool IsOcr = false)
+{
+    internal static SnapshotElement CreateUia(
+        string id,
+        string role,
+        string name,
+        string value,
+        int x,
+        int y,
+        int width,
+        int height,
+        bool interactive,
+        int depth) =>
+        new(id, role, name, value, x, y, width, height, x + width / 2, y + height / 2, interactive, depth, false);
+
+    internal static SnapshotElement CreateOcr(string id, OcrTextItem item) =>
+        new(
+            id,
+            "OcrText",
+            item.Text,
+            string.Empty,
+            item.X,
+            item.Y,
+            item.Width,
+            item.Height,
+            item.CenterX,
+            item.CenterY,
+            false,
+            0,
+            true);
+}
+
+public sealed class SnapshotSession
+{
+    public required string SnapshotId { get; init; }
+    public required DateTime CreatedAtUtc { get; init; }
+    public required long Hwnd { get; init; }
+    public required string WindowTitle { get; init; }
+    public required double DpiScale { get; init; }
+    public required bool Truncated { get; init; }
+    public required string OcrStatus { get; init; }
+    public string OcrTrigger { get; init; } = "skipped";
+    public string Tier { get; init; } = "L1_UIA";
+    public required IReadOnlyList<SnapshotElement> OrderedElements { get; init; }
+    public required Dictionary<string, SnapshotElement> Elements { get; init; }
+
+    public int UiaCount => OrderedElements.Count(e => !e.IsOcr);
+    public int OcrCount => OrderedElements.Count(e => e.IsOcr);
+}
+
+public sealed class SnapshotOptions
+{
+    public long? WindowHandle { get; init; }
+    public string? WindowTitle { get; init; }
+    public int MaxElements { get; init; } = 300;
+    public int MaxDepth { get; init; } = 15;
+    public int TimeoutMs { get; init; } = 2500;
+    public string OcrMode { get; init; } = "auto";
+    public int MinUiaNodes { get; init; } = 8;
+    public bool DiffFromLast { get; init; }
+    public Rectangle? OcrRegion { get; init; }
+
+    internal SnapshotOptions Normalize() => new()
+    {
+        WindowHandle = WindowHandle,
+        WindowTitle = WindowTitle,
+        MaxElements = Math.Clamp(MaxElements, 1, 2000),
+        MaxDepth = Math.Clamp(MaxDepth, 1, 25),
+        TimeoutMs = Math.Clamp(TimeoutMs, 200, 10000),
+        OcrMode = NormalizeOcrMode(OcrMode),
+        MinUiaNodes = Math.Clamp(MinUiaNodes, 0, 2000),
+        DiffFromLast = DiffFromLast,
+        OcrRegion = OcrRegion,
+    };
+
+    internal static string NormalizeOcrMode(string? mode) =>
+        (mode ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "force" or "always" => "force",
+            "off" => "off",
+            _ => "auto",
+        };
+}
+
+internal sealed record TargetWindowInfo(long Hwnd, string Title, double DpiScale, Rectangle ClientBounds);
+
+internal interface IWindowResolver
+{
+    TargetWindowInfo Resolve(SnapshotOptions options);
+}
+
+internal interface IUiaNode
+{
+    string Name { get; }
+    string Role { get; }
+    string Value { get; }
+    bool IsOffscreen { get; }
+    bool IsKeyboardFocusable { get; }
+    double RectX { get; }
+    double RectY { get; }
+    double RectWidth { get; }
+    double RectHeight { get; }
+    IEnumerable<IUiaNode> GetChildren();
+}
+
+internal interface IUiaTreeReader
+{
+    IUiaNode GetRoot(long hwnd);
+}
+
+/// <summary>
+/// Text-first Tier 1 snapshot engine: UIA traversal with hard budgets, optional WinRT OCR fusion,
+/// compact text formatting, snapshot session caching and incremental diff output.
+/// </summary>
+public sealed class SnapshotEngine
+{
+    private static readonly TimeSpan DiffMaxAge = TimeSpan.FromMinutes(5);
+
+    private static readonly HashSet<string> InteractiveRoles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Button", "Edit", "ComboBox", "CheckBox", "RadioButton", "ListItem", "MenuItem",
+        "TabItem", "Hyperlink", "Slider", "Spinner", "TreeItem", "DataItem", "SplitButton",
+        "ScrollBar", "Thumb",
+    };
+
+    private readonly IUiaTreeReader _uiaReader;
+    private readonly IOcrProvider _ocrProvider;
+    private readonly IWindowResolver _windowResolver;
+    private readonly Func<DateTime> _utcNow;
+    private readonly Func<long> _monotonicMs;
+    private long _snapshotCounter;
+
+    public SnapshotSession? LastSession { get; private set; }
+
+    public SnapshotEngine()
+        : this(new AutomationUiaTreeReader(), new OcrProvider(), new Win32WindowResolver(), null, null)
+    {
+    }
+
+    internal SnapshotEngine(
+        IUiaTreeReader uiaReader,
+        IOcrProvider ocrProvider,
+        IWindowResolver windowResolver,
+        Func<DateTime>? utcNow = null,
+        Func<long>? monotonicMs = null)
+    {
+        _uiaReader = uiaReader ?? throw new ArgumentNullException(nameof(uiaReader));
+        _ocrProvider = ocrProvider ?? throw new ArgumentNullException(nameof(ocrProvider));
+        _windowResolver = windowResolver ?? throw new ArgumentNullException(nameof(windowResolver));
+        _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _monotonicMs = monotonicMs ?? DefaultMonotonicMs;
+    }
+
+    public string GetSnapshot(SnapshotOptions? options = null)
+    {
+        SnapshotOptions opts = (options ?? new SnapshotOptions()).Normalize();
+        SnapshotSession? previous = LastSession;
+        TargetWindowInfo target = _windowResolver.Resolve(opts);
+        DateTime now = _utcNow();
+        long startMs = _monotonicMs();
+
+        var uiaElements = new List<SnapshotElement>();
+        bool truncated = CollectUia(target.Hwnd, opts, startMs, uiaElements);
+
+        string ocrStatus;
+        string ocrTrigger;
+        var ocrElements = new List<SnapshotElement>();
+        int uiaTextNodes = uiaElements.Count(e => !string.IsNullOrWhiteSpace(e.Name) || !string.IsNullOrWhiteSpace(e.Value));
+        bool hasExplicitRegion = opts.OcrRegion is Rectangle reqRegion && !reqRegion.IsEmpty;
+
+        if (opts.OcrMode == "off")
+        {
+            ocrStatus = OcrProvider.StatusOff;
+            ocrTrigger = "off";
+        }
+        else if (opts.OcrMode == "force")
+        {
+            ocrTrigger = hasExplicitRegion ? "region" : "forced";
+            ocrStatus = RunOcrAndMerge(hasExplicitRegion ? opts.OcrRegion!.Value : target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+        }
+        else if (hasExplicitRegion)
+        {
+            ocrTrigger = "region";
+            ocrStatus = RunOcrAndMerge(opts.OcrRegion!.Value, target.Hwnd, uiaElements, ocrElements);
+        }
+        else if (uiaTextNodes < opts.MinUiaNodes)
+        {
+            ocrTrigger = "low_uia";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+        }
+        else if (DetectInteriorUiaVoid(target.ClientBounds, uiaElements))
+        {
+            ocrTrigger = "void_fallback";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+        }
+        else
+        {
+            ocrStatus = OcrProvider.StatusSkipped;
+            ocrTrigger = "skipped";
+        }
+
+        string tier = ocrElements.Count > 0
+            ? (uiaElements.Count > 0 ? "L2_UIA_OCR" : "L2_OCR")
+            : (ocrTrigger is "forced" or "region" or "low_uia" or "void_fallback" && ocrStatus == OcrProvider.StatusOk
+                ? "L2_UIA_OCR"
+                : "L1_UIA");
+
+        var ordered = new List<SnapshotElement>(uiaElements.Count + ocrElements.Count);
+        ordered.AddRange(uiaElements);
+        ordered.AddRange(ocrElements);
+
+        var lookup = new Dictionary<string, SnapshotElement>(StringComparer.OrdinalIgnoreCase);
+        foreach (SnapshotElement element in ordered)
+        {
+            lookup[element.Id] = element;
+        }
+
+        long sequence = Interlocked.Increment(ref _snapshotCounter);
+        string snapshotId = $"snap_{sequence.ToString("D4", CultureInfo.InvariantCulture)}";
+
+        var session = new SnapshotSession
+        {
+            SnapshotId = snapshotId,
+            CreatedAtUtc = now,
+            Hwnd = target.Hwnd,
+            WindowTitle = target.Title ?? string.Empty,
+            DpiScale = target.DpiScale,
+            Truncated = truncated,
+            OcrStatus = ocrStatus,
+            OcrTrigger = ocrTrigger,
+            Tier = tier,
+            OrderedElements = ordered,
+            Elements = lookup,
+        };
+
+        LastSession = session;
+
+        if (!opts.DiffFromLast)
+        {
+            return FormatFull(session, modeSuffix: null);
+        }
+
+        bool canDiff = previous is not null &&
+                       previous.Hwnd == session.Hwnd &&
+                       now - previous.CreatedAtUtc <= DiffMaxAge;
+
+        return canDiff
+            ? FormatDiff(previous!, session)
+            : FormatFull(session, " mode=full_fallback");
+    }
+
+    public SnapshotElement ResolveElement(string elementId, string? snapshotId = null)
+    {
+        SnapshotSession? session = LastSession;
+        if (session is null)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.StaleSnapshot,
+                $"{SnapshotErrorCodes.StaleSnapshot}: 尚未生成快照，请重新调用 get_screen_snapshot。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(snapshotId) &&
+            !string.Equals(snapshotId.Trim(), session.SnapshotId, StringComparison.Ordinal))
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.StaleSnapshot,
+                $"{SnapshotErrorCodes.StaleSnapshot}: snapshotId={snapshotId} 与当前会话 {session.SnapshotId} 不匹配，请重新调用 get_screen_snapshot。",
+                session.Hwnd);
+        }
+
+        string key = (elementId ?? string.Empty).Trim();
+        if (key.Length > 0 && key[0] == 'o')
+        {
+            key = "O" + key[1..];
+        }
+
+        if (key.Length == 0 || !session.Elements.TryGetValue(key, out SnapshotElement? element))
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.ElementNotFound,
+                $"{SnapshotErrorCodes.ElementNotFound}: elementId={elementId} 不存在于当前快照 {session.SnapshotId}，请重新调用 get_screen_snapshot。",
+                session.Hwnd);
+        }
+
+        return element;
+    }
+
+    public static bool TryParseWindowHandle(string? value, out long handle)
+    {
+        handle = 0;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string text = value.Trim();
+        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            return long.TryParse(text[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out handle);
+        }
+
+        return long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out handle);
+    }
+
+    private bool CollectUia(long hwnd, SnapshotOptions opts, long startMs, List<SnapshotElement> elements)
+    {
+        IUiaNode root = _uiaReader.GetRoot(hwnd);
+        var queue = new Queue<(IUiaNode Node, int Depth)>();
+        queue.Enqueue((root, 0));
+        bool truncated = false;
+
+        while (queue.Count > 0)
+        {
+            if (_monotonicMs() - startMs >= opts.TimeoutMs)
+            {
+                truncated = true;
+                break;
+            }
+
+            (IUiaNode node, int depth) = queue.Dequeue();
+
+            bool keep = false;
+            string role = "Unknown";
+            string name = string.Empty;
+            string value = string.Empty;
+            bool interactive = false;
+            int x = 0;
+            int y = 0;
+            int w = 0;
+            int h = 0;
+
+            try
+            {
+                double rx = node.RectX;
+                double ry = node.RectY;
+                double rw = node.RectWidth;
+                double rh = node.RectHeight;
+                x = (int)Math.Round(rx);
+                y = (int)Math.Round(ry);
+                w = (int)Math.Round(rw);
+                h = (int)Math.Round(rh);
+
+                role = string.IsNullOrWhiteSpace(node.Role) ? "Unknown" : node.Role.Trim();
+                name = node.Name ?? string.Empty;
+                value = node.Value ?? string.Empty;
+                interactive = node.IsKeyboardFocusable || InteractiveRoles.Contains(role);
+
+                bool validNumber = !double.IsNaN(rx) && !double.IsNaN(ry) &&
+                                   !double.IsInfinity(rx) && !double.IsInfinity(ry) &&
+                                   !double.IsNaN(rw) && !double.IsNaN(rh);
+                bool hasArea = validNumber && rw > 0 && rh > 0 && w > 0 && h > 0;
+                bool hasText = !string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(value);
+                keep = !node.IsOffscreen && hasArea && (interactive || hasText);
+            }
+            catch
+            {
+                keep = false;
+            }
+
+            if (keep)
+            {
+                if (elements.Count >= opts.MaxElements)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                string id = (elements.Count + 1).ToString(CultureInfo.InvariantCulture);
+                elements.Add(SnapshotElement.CreateUia(id, role, name, value, x, y, w, h, interactive, depth));
+            }
+
+            if (depth < opts.MaxDepth)
+            {
+                IEnumerable<IUiaNode>? children = null;
+                try
+                {
+                    children = node.GetChildren();
+                }
+                catch
+                {
+                    children = null;
+                }
+
+                if (children is not null)
+                {
+                    try
+                    {
+                        foreach (IUiaNode child in children)
+                        {
+                            if (_monotonicMs() - startMs >= opts.TimeoutMs)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            queue.Enqueue((child, depth + 1));
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore transient controls destroyed while traversing.
+                    }
+
+                    if (truncated)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        return truncated;
+    }
+
+    private string RunOcrAndMerge(
+        Rectangle ocrBounds,
+        long hwnd,
+        List<SnapshotElement> uiaElements,
+        List<SnapshotElement> ocrElements)
+    {
+        OcrRecognitionResult ocrResult;
+        try
+        {
+            ocrResult = _ocrProvider.Recognize(ocrBounds);
+        }
+        catch (Win32Exception ex)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集目标窗口画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
+                hwnd);
+        }
+
+        if (ocrResult.Status == OcrProvider.StatusOk && ocrResult.Items.Count > 0)
+        {
+            IReadOnlyList<OcrTextItem> filtered = OcrProvider.FilterAgainstUia(ocrResult.Items, uiaElements);
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                ocrElements.Add(SnapshotElement.CreateOcr($"O{i + 1}", filtered[i]));
+            }
+        }
+
+        return ocrResult.Status;
+    }
+
+    /// <summary>
+    /// Detects windows (e.g. Electron, Chromium, Qt, GameViewer / remote-desktop streams) whose
+    /// outer titlebar/chrome provides >= MinUiaNodes UIA items while the main interior content area
+    /// has almost no meaningful text-bearing UIA controls.
+    /// </summary>
+    internal static bool DetectInteriorUiaVoid(Rectangle clientBounds, IReadOnlyList<SnapshotElement> uiaElements)
+    {
+        if (clientBounds.Width < 300 || clientBounds.Height < 200)
+        {
+            return false;
+        }
+
+        int chromeInset = Math.Min(80, clientBounds.Height / 5);
+        int interiorTop = clientBounds.Top + chromeInset;
+        long clientArea = (long)clientBounds.Width * clientBounds.Height;
+        long rootAreaThreshold = (long)(clientArea * 0.85);
+
+        int interiorTextNodes = 0;
+        foreach (SnapshotElement el in uiaElements)
+        {
+            if (el.IsOcr) continue;
+            if (string.IsNullOrWhiteSpace(el.Name) && string.IsNullOrWhiteSpace(el.Value)) continue;
+
+            long elArea = (long)el.Width * el.Height;
+            if (elArea >= rootAreaThreshold) continue;
+
+            if (el.CenterX >= clientBounds.Left && el.CenterX <= clientBounds.Right &&
+                el.CenterY >= interiorTop && el.CenterY <= clientBounds.Bottom)
+            {
+                interiorTextNodes++;
+                if (interiorTextNodes >= 3)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    internal static string FormatHeader(SnapshotSession session, string? modeSuffix = null)
+    {
+        string hwndHex = (session.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
+        string dpiText = session.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
+        string truncatedText = session.Truncated ? "true" : "false";
+        return $"# snapshotId={session.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(session.WindowTitle)}\" dpi={dpiText} uia={session.UiaCount} ocr={session.OcrCount} truncated={truncatedText} ocrStatus={session.OcrStatus} tier={session.Tier} ocrTrigger={session.OcrTrigger}{modeSuffix}";
+    }
+
+    internal static string FormatElementLine(SnapshotElement element)
+    {
+        var sb = new StringBuilder();
+        sb.Append('[').Append(element.Id).Append("] ")
+            .Append(element.Role).Append(" \"")
+            .Append(Escape(element.Name)).Append("\" (")
+            .Append(element.CenterX).Append(", ").Append(element.CenterY).Append(") [")
+            .Append(element.X).Append(',').Append(element.Y).Append(',')
+            .Append(element.Width).Append(',').Append(element.Height).Append(']');
+
+        bool includeValue = !element.IsOcr &&
+                            (element.Role.Equals("Edit", StringComparison.OrdinalIgnoreCase) ||
+                             !string.IsNullOrEmpty(element.Value));
+        if (includeValue)
+        {
+            sb.Append(" val=\"").Append(Escape(element.Value)).Append('"');
+        }
+
+        return sb.ToString();
+    }
+
+    internal static string FormatFull(SnapshotSession session, string? modeSuffix = null)
+    {
+        var sb = new StringBuilder();
+        sb.Append(FormatHeader(session, modeSuffix));
+        foreach (SnapshotElement element in session.OrderedElements)
+        {
+            sb.Append('\n');
+            sb.Append(FormatElementLine(element));
+        }
+
+        return sb.ToString();
+    }
+
+    internal sealed record SnapshotDiff(
+        IReadOnlyList<SnapshotElement> Added,
+        IReadOnlyList<SnapshotElement> Removed,
+        IReadOnlyList<(SnapshotElement Old, SnapshotElement New)> Changed);
+
+    internal static SnapshotDiff ComputeDiff(SnapshotSession previous, SnapshotSession current)
+    {
+        Dictionary<ElementKey, List<SnapshotElement>> oldGroups = GroupElements(previous.OrderedElements);
+        Dictionary<ElementKey, List<SnapshotElement>> newGroups = GroupElements(current.OrderedElements);
+
+        var added = new List<SnapshotElement>();
+        var removed = new List<SnapshotElement>();
+        var changed = new List<(SnapshotElement Old, SnapshotElement New)>();
+
+        foreach (KeyValuePair<ElementKey, List<SnapshotElement>> pair in newGroups)
+        {
+            if (!oldGroups.TryGetValue(pair.Key, out List<SnapshotElement>? oldList) || oldList.Count == 0)
+            {
+                added.AddRange(pair.Value);
+                continue;
+            }
+
+            int common = Math.Min(oldList.Count, pair.Value.Count);
+            for (int i = 0; i < common; i++)
+            {
+                if (CenterDistanceSquared(oldList[i], pair.Value[i]) > 16)
+                {
+                    changed.Add((oldList[i], pair.Value[i]));
+                }
+            }
+
+            for (int i = common; i < pair.Value.Count; i++)
+            {
+                added.Add(pair.Value[i]);
+            }
+        }
+
+        foreach (KeyValuePair<ElementKey, List<SnapshotElement>> pair in oldGroups)
+        {
+            if (!newGroups.TryGetValue(pair.Key, out List<SnapshotElement>? newList))
+            {
+                removed.AddRange(pair.Value);
+            }
+            else if (pair.Value.Count > newList.Count)
+            {
+                for (int i = newList.Count; i < pair.Value.Count; i++)
+                {
+                    removed.Add(pair.Value[i]);
+                }
+            }
+        }
+
+        return new SnapshotDiff(added, removed, changed);
+    }
+
+    internal static string FormatDiff(SnapshotSession previous, SnapshotSession current)
+    {
+        SnapshotDiff diff = ComputeDiff(previous, current);
+        var sb = new StringBuilder();
+        sb.Append(FormatHeader(current, " mode=diff"));
+
+        if (diff.Added.Count > 0)
+        {
+            sb.Append("\nADDED");
+            foreach (SnapshotElement element in diff.Added)
+            {
+                sb.Append('\n').Append(FormatElementLine(element));
+            }
+        }
+
+        if (diff.Removed.Count > 0)
+        {
+            sb.Append("\nREMOVED");
+            foreach (SnapshotElement element in diff.Removed)
+            {
+                sb.Append('\n').Append(FormatElementLine(element));
+            }
+        }
+
+        if (diff.Changed.Count > 0)
+        {
+            sb.Append("\nCHANGED");
+            foreach ((SnapshotElement oldElement, SnapshotElement newElement) in diff.Changed)
+            {
+                sb.Append('\n')
+                    .Append('[').Append(newElement.Id).Append("] ")
+                    .Append(newElement.Role).Append(" \"")
+                    .Append(Escape(newElement.Name)).Append("\" (")
+                    .Append(oldElement.CenterX).Append(',').Append(oldElement.CenterY)
+                    .Append(")->(")
+                    .Append(newElement.CenterX).Append(',').Append(newElement.CenterY).Append(')');
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    internal static string Escape(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        var sb = new StringBuilder(text.Length);
+        foreach (char c in text)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(c); break;
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static Dictionary<ElementKey, List<SnapshotElement>> GroupElements(IEnumerable<SnapshotElement> elements)
+    {
+        var groups = new Dictionary<ElementKey, List<SnapshotElement>>();
+        foreach (SnapshotElement element in elements)
+        {
+            var key = new ElementKey(element.Role, element.Name, element.Value);
+            if (!groups.TryGetValue(key, out List<SnapshotElement>? list))
+            {
+                list = new List<SnapshotElement>();
+                groups[key] = list;
+            }
+
+            list.Add(element);
+        }
+
+        return groups;
+    }
+
+    private static long CenterDistanceSquared(SnapshotElement a, SnapshotElement b)
+    {
+        long dx = a.CenterX - (long)b.CenterX;
+        long dy = a.CenterY - (long)b.CenterY;
+        return dx * dx + dy * dy;
+    }
+
+    private static long DefaultMonotonicMs() =>
+        (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+
+    private readonly record struct ElementKey(string Role, string Name, string Value);
+
+    private sealed class Win32WindowResolver : IWindowResolver
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X, Y;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        public TargetWindowInfo Resolve(SnapshotOptions options)
+        {
+            IntPtr hwnd;
+            if (options.WindowHandle is long handle && handle != 0)
+            {
+                hwnd = new IntPtr(handle);
+                if (!IsWindow(hwnd))
+                {
+                    throw new InvalidOperationException($"未找到窗口 hwnd=0x{handle:X}");
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(options.WindowTitle))
+            {
+                string needle = options.WindowTitle.Trim();
+                var match = WindowTools.ListWindows().FirstOrDefault(w =>
+                    w.Title.Contains(needle, StringComparison.OrdinalIgnoreCase));
+                if (match is null)
+                {
+                    throw new InvalidOperationException("未找到匹配的可见窗口");
+                }
+
+                hwnd = new IntPtr(match.Hwnd);
+            }
+            else
+            {
+                hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero)
+                {
+                    throw new SnapshotException(
+                        SnapshotErrorCodes.DesktopUnavailable,
+                        $"{SnapshotErrorCodes.DesktopUnavailable}: 当前没有前台窗口（可能处于锁屏或 UAC 安全桌面）。");
+                }
+            }
+
+            string title = GetTitle(hwnd);
+            double dpiScale = 1.0;
+            try
+            {
+                uint dpi = GetDpiForWindow(hwnd);
+                if (dpi > 0) dpiScale = dpi / 96.0;
+            }
+            catch
+            {
+                dpiScale = 1.0;
+            }
+
+            Rectangle clientBounds = Rectangle.Empty;
+            if (GetClientRect(hwnd, out RECT rect))
+            {
+                var origin = new POINT { X = 0, Y = 0 };
+                if (ClientToScreen(hwnd, ref origin))
+                {
+                    clientBounds = new Rectangle(
+                        origin.X,
+                        origin.Y,
+                        Math.Max(0, rect.Right - rect.Left),
+                        Math.Max(0, rect.Bottom - rect.Top));
+                }
+            }
+
+            return new TargetWindowInfo(hwnd.ToInt64(), title, dpiScale, clientBounds);
+        }
+
+        private static string GetTitle(IntPtr hwnd)
+        {
+            int len = GetWindowTextLength(hwnd);
+            var sb = new StringBuilder(Math.Max(len + 1, 256));
+            GetWindowText(hwnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+    }
+
+    private sealed class AutomationUiaTreeReader : IUiaTreeReader
+    {
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        public IUiaNode GetRoot(long hwnd)
+        {
+            var ptr = new IntPtr(hwnd);
+            try
+            {
+                AutomationElement? element = AutomationElement.FromHandle(ptr);
+                if (element is null)
+                {
+                    throw new InvalidOperationException("无法为该窗口创建 UIAutomation 元素");
+                }
+
+                return new AutomationUiaNode(element);
+            }
+            catch (COMException ex) when (ex.HResult == unchecked((int)0x80070005))
+            {
+                ThrowElevated(hwnd, ptr);
+                throw;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                ThrowElevated(hwnd, ptr);
+                throw;
+            }
+        }
+
+        private static void ThrowElevated(long hwnd, IntPtr ptr)
+        {
+            string processName = "unknown";
+            try
+            {
+                GetWindowThreadProcessId(ptr, out uint pid);
+                if (pid != 0)
+                {
+                    processName = Process.GetProcessById((int)pid).ProcessName;
+                }
+            }
+            catch
+            {
+                // Keep fallback process name.
+            }
+
+            throw new SnapshotException(
+                SnapshotErrorCodes.ElevatedWindow,
+                $"{SnapshotErrorCodes.ElevatedWindow}: 无法访问高权限窗口 hwnd=0x{hwnd:X8} process={processName}，请以对等权限运行。",
+                hwnd,
+                processName);
+        }
+    }
+
+    private sealed class AutomationUiaNode : IUiaNode
+    {
+        private readonly AutomationElement _element;
+        private bool _loaded;
+        private string _name = string.Empty;
+        private string _role = "Unknown";
+        private string _value = string.Empty;
+        private bool _isOffscreen;
+        private bool _isKeyboardFocusable;
+        private double _rectX;
+        private double _rectY;
+        private double _rectWidth;
+        private double _rectHeight;
+
+        public AutomationUiaNode(AutomationElement element)
+        {
+            _element = element;
+        }
+
+        public string Name { get { EnsureLoaded(); return _name; } }
+        public string Role { get { EnsureLoaded(); return _role; } }
+        public string Value { get { EnsureLoaded(); return _value; } }
+        public bool IsOffscreen { get { EnsureLoaded(); return _isOffscreen; } }
+        public bool IsKeyboardFocusable { get { EnsureLoaded(); return _isKeyboardFocusable; } }
+        public double RectX { get { EnsureLoaded(); return _rectX; } }
+        public double RectY { get { EnsureLoaded(); return _rectY; } }
+        public double RectWidth { get { EnsureLoaded(); return _rectWidth; } }
+        public double RectHeight { get { EnsureLoaded(); return _rectHeight; } }
+
+        public IEnumerable<IUiaNode> GetChildren()
+        {
+            AutomationElement? child;
+            try
+            {
+                child = TreeWalker.ControlViewWalker.GetFirstChild(_element);
+            }
+            catch
+            {
+                yield break;
+            }
+
+            while (child is not null)
+            {
+                yield return new AutomationUiaNode(child);
+                try
+                {
+                    child = TreeWalker.ControlViewWalker.GetNextSibling(child);
+                }
+                catch
+                {
+                    yield break;
+                }
+            }
+        }
+
+        private void EnsureLoaded()
+        {
+            if (_loaded) return;
+            _loaded = true;
+
+            try
+            {
+                AutomationElement.AutomationElementInformation current = _element.Current;
+                _name = current.Name ?? string.Empty;
+                string programmatic = current.ControlType?.ProgrammaticName ?? "ControlType.Unknown";
+                _role = programmatic.StartsWith("ControlType.", StringComparison.Ordinal)
+                    ? programmatic["ControlType.".Length..]
+                    : programmatic;
+                _isOffscreen = current.IsOffscreen;
+                _isKeyboardFocusable = current.IsKeyboardFocusable;
+
+                System.Windows.Rect rect = current.BoundingRectangle;
+                if (!rect.IsEmpty && !double.IsInfinity(rect.X) && !double.IsInfinity(rect.Y))
+                {
+                    _rectX = rect.X;
+                    _rectY = rect.Y;
+                    _rectWidth = rect.Width;
+                    _rectHeight = rect.Height;
+                }
+            }
+            catch
+            {
+                // Element may have been destroyed between traversal steps.
+            }
+
+            try
+            {
+                if (_element.TryGetCurrentPattern(ValuePattern.Pattern, out object pattern) &&
+                    pattern is ValuePattern valuePattern)
+                {
+                    _value = valuePattern.Current.Value ?? string.Empty;
+                }
+            }
+            catch
+            {
+                _value = string.Empty;
+            }
+        }
+    }
+}

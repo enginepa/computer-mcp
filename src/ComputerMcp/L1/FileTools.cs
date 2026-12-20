@@ -1,0 +1,449 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using ComputerMcp.Core;
+
+namespace ComputerMcp.L1;
+
+public sealed record FileEditHunk(string OldText, string NewText, int ExpectedOccurrences = 1);
+
+public static class FileTools
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly HashSet<string> DefaultIgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", "node_modules", "bin", "obj", ".vs", "__pycache__", ".venv", "dist", ".next"
+    };
+
+    private static readonly Dictionary<string, string> ImageMimeTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".png"] = "image/png",
+        [".jpg"] = "image/jpeg",
+        [".jpeg"] = "image/jpeg",
+        [".gif"] = "image/gif",
+        [".webp"] = "image/webp",
+    };
+
+    public static object ReadFile(string path, int offset = 0, int length = 400, bool lineNumbers = true)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"文件不存在: {fullPath}");
+        }
+
+        string ext = Path.GetExtension(fullPath);
+        if (ImageMimeTypes.TryGetValue(ext, out string? mime))
+        {
+            byte[] imgBytes = File.ReadAllBytes(fullPath);
+            return new
+            {
+                isImage = true,
+                path = fullPath,
+                mimeType = mime,
+                sizeBytes = imgBytes.Length,
+                base64 = Convert.ToBase64String(imgBytes),
+            };
+        }
+
+        var (text, encodingName) = ReadTextSmart(fullPath);
+        string[] lines = text.Replace("\r\n", "\n").Split('\n');
+        int totalLines = lines.Length;
+
+        int startIdx;
+        int count;
+        if (offset < 0)
+        {
+            count = Math.Min(totalLines, Math.Abs(offset));
+            startIdx = Math.Max(0, totalLines - count);
+        }
+        else
+        {
+            startIdx = Math.Clamp(offset, 0, Math.Max(0, totalLines));
+            int maxLen = Math.Clamp(length, 1, 2000);
+            count = Math.Min(maxLen, Math.Max(0, totalLines - startIdx));
+        }
+
+        var sb = new StringBuilder();
+        for (int i = 0; i < count; i++)
+        {
+            int lineNum = startIdx + i + 1;
+            if (lineNumbers)
+            {
+                sb.Append($"{lineNum,4} | {lines[startIdx + i]}\n");
+            }
+            else
+            {
+                sb.Append(lines[startIdx + i]).Append('\n');
+            }
+        }
+
+        var (content, truncated) = ProcessJobManager.TruncateOutput(sb.ToString().TrimEnd('\n'), 20_000);
+        return new
+        {
+            path = fullPath,
+            encoding = encodingName,
+            totalLines,
+            startLine = count > 0 ? startIdx + 1 : 0,
+            endLine = count > 0 ? startIdx + count : 0,
+            remainingLines = Math.Max(0, totalLines - (startIdx + count)),
+            truncated,
+            content,
+        };
+    }
+
+    public static object WriteFile(string path, string content, bool append = false)
+    {
+        var check = SafetyGuard.CheckFileMutation(path, append ? "append" : "write");
+        if (!check.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
+        }
+
+        string fullPath = Path.GetFullPath(path);
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+
+        if (append)
+        {
+            File.AppendAllText(fullPath, content, Utf8NoBom);
+        }
+        else
+        {
+            string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
+            try
+            {
+                File.WriteAllText(tmpPath, content, Utf8NoBom);
+                File.Move(tmpPath, fullPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+        }
+
+        int lineCount = content.Replace("\r\n", "\n").Split('\n').Length;
+        return new
+        {
+            path = fullPath,
+            mode = append ? "append" : "rewrite",
+            bytesWritten = Utf8NoBom.GetByteCount(content),
+            lines = lineCount,
+        };
+    }
+
+    public static async Task<object> EditFileAsync(
+        string path,
+        List<FileEditHunk> edits,
+        string? verifyCmd,
+        string? cwd,
+        ProcessJobManager jobManager)
+    {
+        var check = SafetyGuard.CheckFileMutation(path, "edit");
+        if (!check.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
+        }
+
+        if (edits.Count == 0)
+        {
+            throw new ArgumentException("edits 不能为空");
+        }
+
+        string fullPath = Path.GetFullPath(path);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"文件不存在: {fullPath}");
+        }
+
+        var (rawText, encodingName) = ReadTextSmart(fullPath);
+        bool useCrlf = rawText.Contains("\r\n", StringComparison.Ordinal);
+        string working = rawText.Replace("\r\n", "\n");
+
+        int totalReplacements = 0;
+        for (int i = 0; i < edits.Count; i++)
+        {
+            var hunk = edits[i];
+            if (string.IsNullOrEmpty(hunk.OldText))
+            {
+                throw new ArgumentException($"edits[{i}].oldText 不能为空");
+            }
+
+            string normOld = hunk.OldText.Replace("\r\n", "\n");
+            string normNew = (hunk.NewText ?? string.Empty).Replace("\r\n", "\n");
+            int found = CountOccurrences(working, normOld);
+            if (found != hunk.ExpectedOccurrences)
+            {
+                throw new InvalidOperationException(
+                    $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。");
+            }
+
+            working = working.Replace(normOld, normNew, StringComparison.Ordinal);
+            totalReplacements += found;
+        }
+
+        string finalContent = useCrlf ? working.Replace("\n", "\r\n") : working;
+        string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllText(tmpPath, finalContent, Utf8NoBom);
+            File.Move(tmpPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+
+        CommandRunResult? verifyResult = null;
+        if (!string.IsNullOrWhiteSpace(verifyCmd))
+        {
+            var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+            if (!cmdCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
+            }
+            string verifyCwd = string.IsNullOrWhiteSpace(cwd) ? (Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory) : cwd;
+            verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: verifyCwd);
+        }
+
+        return new
+        {
+            path = fullPath,
+            encoding = encodingName,
+            hunksApplied = edits.Count,
+            totalReplacements,
+            verifyResult,
+        };
+    }
+
+    public static object ListDir(string path, int depth = 2, bool includeIgnored = false, int maxEntries = 200)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (!Directory.Exists(fullPath))
+        {
+            throw new DirectoryNotFoundException($"目录不存在: {fullPath}");
+        }
+
+        int maxDepth = Math.Clamp(depth, 1, 6);
+        int cap = Math.Clamp(maxEntries, 20, 1000);
+        var entries = new List<string>();
+        bool truncated = false;
+
+        void Walk(string currentDir, string relPrefix, int currentDepth)
+        {
+            if (entries.Count >= cap)
+            {
+                truncated = true;
+                return;
+            }
+
+            IEnumerable<string> dirs;
+            IEnumerable<string> files;
+            try
+            {
+                dirs = Directory.EnumerateDirectories(currentDir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase);
+                files = Directory.EnumerateFiles(currentDir).OrderBy(f => f, StringComparer.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                entries.Add($"[DENIED] {relPrefix}");
+                return;
+            }
+
+            foreach (string d in dirs)
+            {
+                if (entries.Count >= cap) { truncated = true; return; }
+                string name = Path.GetFileName(d);
+                if (!includeIgnored && DefaultIgnoredDirs.Contains(name)) continue;
+
+                string rel = string.IsNullOrEmpty(relPrefix) ? name : $"{relPrefix}/{name}";
+                entries.Add($"[DIR]  {rel}");
+                if (currentDepth < maxDepth)
+                {
+                    Walk(d, rel, currentDepth + 1);
+                }
+            }
+
+            foreach (string f in files)
+            {
+                if (entries.Count >= cap) { truncated = true; return; }
+                string name = Path.GetFileName(f);
+                string rel = string.IsNullOrEmpty(relPrefix) ? name : $"{relPrefix}/{name}";
+                entries.Add($"[FILE] {rel}");
+            }
+        }
+
+        Walk(fullPath, string.Empty, 1);
+
+        return new
+        {
+            path = fullPath,
+            depth = maxDepth,
+            count = entries.Count,
+            truncated,
+            entries,
+        };
+    }
+
+    public static object FsOps(string action, string path, string? destination = null, bool recursive = false)
+    {
+        string op = (action ?? string.Empty).Trim().ToLowerInvariant();
+        string fullPath = Path.GetFullPath(path);
+
+        if (op == "stat")
+        {
+            if (File.Exists(fullPath))
+            {
+                var fi = new FileInfo(fullPath);
+                return new
+                {
+                    exists = true,
+                    type = "file",
+                    path = fullPath,
+                    sizeBytes = fi.Length,
+                    lastWriteUtc = fi.LastWriteTimeUtc.ToString("O"),
+                };
+            }
+            if (Directory.Exists(fullPath))
+            {
+                var di = new DirectoryInfo(fullPath);
+                return new
+                {
+                    exists = true,
+                    type = "directory",
+                    path = fullPath,
+                    lastWriteUtc = di.LastWriteTimeUtc.ToString("O"),
+                };
+            }
+            return new { exists = false, path = fullPath };
+        }
+
+        var check = SafetyGuard.CheckFileMutation(fullPath, op);
+        if (!check.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
+        }
+
+        switch (op)
+        {
+            case "mkdir":
+                Directory.CreateDirectory(fullPath);
+                return new { action = op, path = fullPath, ok = true };
+
+            case "move":
+                if (string.IsNullOrWhiteSpace(destination))
+                {
+                    throw new ArgumentException("move 操作需要 destination 参数");
+                }
+                var dstCheck = SafetyGuard.CheckFileMutation(destination, "move-dest");
+                if (!dstCheck.Allowed)
+                {
+                    throw new UnauthorizedAccessException($"[{dstCheck.Code}] {dstCheck.Reason}");
+                }
+                string dstFull = Path.GetFullPath(destination);
+                string? dstParent = Path.GetDirectoryName(dstFull);
+                if (!string.IsNullOrWhiteSpace(dstParent)) Directory.CreateDirectory(dstParent);
+
+                if (File.Exists(fullPath)) File.Move(fullPath, dstFull, overwrite: true);
+                else if (Directory.Exists(fullPath)) Directory.Move(fullPath, dstFull);
+                else throw new FileNotFoundException($"源路径不存在: {fullPath}");
+                return new { action = op, source = fullPath, destination = dstFull, ok = true };
+
+            case "delete":
+                if (File.Exists(fullPath))
+                {
+                    File.Delete(fullPath);
+                    return new { action = op, path = fullPath, type = "file", ok = true };
+                }
+                if (Directory.Exists(fullPath))
+                {
+                    Directory.Delete(fullPath, recursive);
+                    return new { action = op, path = fullPath, type = "directory", recursive, ok = true };
+                }
+                return new { action = op, path = fullPath, ok = false, note = "路径不存在" };
+
+            default:
+                throw new ArgumentException($"不支持的 fs_ops action: {action}（允许: stat | mkdir | move | delete）");
+        }
+    }
+
+    public static (string Text, string EncodingName) ReadTextSmart(string fullPath)
+    {
+        byte[] bytes = File.ReadAllBytes(fullPath);
+        if (bytes.Length == 0) return (string.Empty, "utf-8");
+
+        // BOM detection
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return (Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3), "utf-8-bom");
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return (Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2), "utf-16le");
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return (Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2), "utf-16be");
+
+        // Heuristic for BOM-less UTF-16LE (common in Windows PowerShell logs)
+        int sampleLen = Math.Min(bytes.Length, 512);
+        int oddNulls = 0;
+        int evenNulls = 0;
+        for (int i = 0; i < sampleLen; i++)
+        {
+            if (bytes[i] == 0)
+            {
+                if ((i & 1) == 1) oddNulls++;
+                else evenNulls++;
+            }
+        }
+        if (sampleLen >= 8 && oddNulls > sampleLen / 4 && evenNulls < sampleLen / 16)
+        {
+            return (Encoding.Unicode.GetString(bytes), "utf-16le-heuristic");
+        }
+
+        // Strict UTF-8 check
+        try
+        {
+            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            return (strictUtf8.GetString(bytes), "utf-8");
+        }
+        catch (DecoderFallbackException)
+        {
+            // Fallback to OS ANSI/GBK code page on Windows
+            return (Encoding.Default.GetString(bytes), "system-ansi");
+        }
+    }
+
+    private static int CountOccurrences(string source, string value)
+    {
+        int count = 0;
+        int idx = 0;
+        while ((idx = source.IndexOf(value, idx, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            idx += value.Length;
+        }
+        return count;
+    }
+
+    public static List<FileEditHunk> ParseEdits(JsonObject args)
+    {
+        var list = new List<FileEditHunk>();
+        if (args["edits"] is JsonArray arr && arr.Count > 0)
+        {
+            foreach (var item in arr)
+            {
+                if (item is not JsonObject obj) continue;
+                string oldText = obj["oldText"]?.GetValue<string>() ?? obj["old_text"]?.GetValue<string>() ?? string.Empty;
+                string newText = obj["newText"]?.GetValue<string>() ?? obj["new_text"]?.GetValue<string>() ?? string.Empty;
+                int expected = obj["expectedOccurrences"]?.GetValue<int>() ?? obj["expected_occurrences"]?.GetValue<int>() ?? 1;
+                list.Add(new FileEditHunk(oldText, newText, Math.Max(1, expected)));
+            }
+        }
+        else if (args["oldText"] is not null || args["old_text"] is not null)
+        {
+            string oldText = args["oldText"]?.GetValue<string>() ?? args["old_text"]?.GetValue<string>() ?? string.Empty;
+            string newText = args["newText"]?.GetValue<string>() ?? args["new_text"]?.GetValue<string>() ?? string.Empty;
+            int expected = args["expectedOccurrences"]?.GetValue<int>() ?? args["expected_occurrences"]?.GetValue<int>() ?? 1;
+            list.Add(new FileEditHunk(oldText, newText, Math.Max(1, expected)));
+        }
+        return list;
+    }
+}

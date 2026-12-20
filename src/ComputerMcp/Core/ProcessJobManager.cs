@@ -1,0 +1,457 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+
+namespace ComputerMcp.Core;
+
+public enum JobStatus
+{
+    Running,
+    Completed,
+    Failed,
+    Killed,
+}
+
+public sealed record CommandRunResult(
+    string Status,
+    int? ExitCode,
+    string Stdout,
+    string Stderr,
+    long DurationMs,
+    bool Truncated,
+    string? JobId = null,
+    string? ShellUsed = null);
+
+public sealed class ManagedJob
+{
+    private readonly object _bufLock = new();
+    private readonly StringBuilder _stdout = new();
+    private readonly StringBuilder _stderr = new();
+
+    public required string JobId { get; init; }
+    public required string Label { get; init; }
+    public required string WorkingDirectory { get; init; }
+    public required Process Process { get; init; }
+    public DateTimeOffset StartedAt { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? EndedAt { get; set; }
+    public JobStatus Status { get; set; } = JobStatus.Running;
+    public int? ExitCode { get; set; }
+
+    public void AppendStdout(string? line)
+    {
+        if (line is null) return;
+        lock (_bufLock)
+        {
+            if (_stdout.Length < 512 * 1024) _stdout.AppendLine(line);
+        }
+    }
+
+    public void AppendStderr(string? line)
+    {
+        if (line is null) return;
+        lock (_bufLock)
+        {
+            if (_stderr.Length < 256 * 1024) _stderr.AppendLine(line);
+        }
+    }
+
+    public (string Stdout, string Stderr) SnapshotOutput()
+    {
+        lock (_bufLock)
+        {
+            return (_stdout.ToString(), _stderr.ToString());
+        }
+    }
+}
+
+public sealed class ProcessJobManager
+{
+    public const int DefaultTimeoutMs = 25_000;
+    public const int DefaultMaxOutputChars = 16_000;
+
+    private readonly ConcurrentDictionary<string, ManagedJob> _jobs = new(StringComparer.Ordinal);
+    private int _seq;
+
+    public static string? ResolveGitBashPath()
+    {
+        string? envPath = Environment.GetEnvironmentVariable("COMPUTER_MCP_BASH_PATH");
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath)) return envPath;
+
+        // Discover bash.exe relative to git.exe in PATH (works for Scoop, Git for Windows, portable installs)
+        string? gitExe = FindOnPath("git.exe");
+        if (!string.IsNullOrWhiteSpace(gitExe))
+        {
+            string? gitDir = Path.GetDirectoryName(gitExe);
+            if (!string.IsNullOrWhiteSpace(gitDir))
+            {
+                string[] candidates =
+                [
+                    Path.Combine(gitDir, "bash.exe"),
+                    Path.GetFullPath(Path.Combine(gitDir, "..", "bin", "bash.exe")),
+                    Path.GetFullPath(Path.Combine(gitDir, "..", "usr", "bin", "bash.exe")),
+                ];
+                foreach (string c in candidates)
+                {
+                    if (File.Exists(c)) return c;
+                }
+            }
+        }
+
+        string programFilesBash = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
+        if (File.Exists(programFilesBash)) return programFilesBash;
+
+        return null;
+    }
+
+    public static string? FindOnPath(string executableName)
+    {
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathEnv)) return null;
+
+        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                string candidate = Path.Combine(dir, executableName);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch
+            {
+                // Ignore invalid PATH segments
+            }
+        }
+
+        return null;
+    }
+
+    public async Task<CommandRunResult> RunAsync(
+        string command,
+        string shell = "bash",
+        string? cwd = null,
+        int timeoutMs = DefaultTimeoutMs,
+        bool background = false,
+        Dictionary<string, string>? extraEnv = null,
+        string? label = null)
+    {
+        string workDir = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : Path.GetFullPath(cwd);
+        if (!Directory.Exists(workDir))
+        {
+            throw new DirectoryNotFoundException($"工作目录不存在: {workDir}");
+        }
+
+        var (psi, resolvedShell) = BuildStartInfo(command, shell, workDir, extraEnv);
+        var sw = Stopwatch.StartNew();
+
+        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        string jobId = $"job-{Interlocked.Increment(ref _seq)}-{Random.Shared.Next(1000, 9999)}";
+        var job = new ManagedJob
+        {
+            JobId = jobId,
+            Label = label ?? TruncateSingleLine(command, 80),
+            WorkingDirectory = workDir,
+            Process = proc,
+        };
+
+        var exitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        proc.OutputDataReceived += (_, e) => job.AppendStdout(e.Data);
+        proc.ErrorDataReceived += (_, e) => job.AppendStderr(e.Data);
+        proc.Exited += (_, _) =>
+        {
+            job.EndedAt = DateTimeOffset.UtcNow;
+            try { job.ExitCode = proc.ExitCode; } catch { job.ExitCode = -1; }
+            if (job.Status == JobStatus.Running)
+            {
+                job.Status = job.ExitCode == 0 ? JobStatus.Completed : JobStatus.Failed;
+            }
+            exitTcs.TrySetResult(job.ExitCode ?? -1);
+        };
+
+        if (!proc.Start())
+        {
+            throw new InvalidOperationException($"无法启动子进程 ({resolvedShell})");
+        }
+
+        _jobs[jobId] = job;
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+
+        if (background)
+        {
+            await Task.Delay(150);
+            var (outSnap, errSnap) = job.SnapshotOutput();
+            var (tOut, trunc1) = TruncateOutput(outSnap, DefaultMaxOutputChars);
+            var (tErr, trunc2) = TruncateOutput(errSnap, DefaultMaxOutputChars / 2);
+            return new CommandRunResult("running", null, tOut, tErr, sw.ElapsedMilliseconds, trunc1 || trunc2, jobId, resolvedShell);
+        }
+
+        int effectiveTimeout = Math.Clamp(timeoutMs, 1000, 300_000);
+        Task completed = await Task.WhenAny(exitTcs.Task, Task.Delay(effectiveTimeout));
+
+        if (completed != exitTcs.Task)
+        {
+            // Auto-transition to background job rather than killing or timing out the remote MCP call
+            var (outSnap, errSnap) = job.SnapshotOutput();
+            var (tOut, trunc1) = TruncateOutput(outSnap, DefaultMaxOutputChars);
+            var (tErr, trunc2) = TruncateOutput(errSnap, DefaultMaxOutputChars / 2);
+            return new CommandRunResult("running", null, tOut, tErr, sw.ElapsedMilliseconds, trunc1 || trunc2, jobId, resolvedShell);
+        }
+
+        // Wait briefly for async stdout/stderr drain
+        try { proc.WaitForExit(500); } catch { }
+        sw.Stop();
+
+        var (stdout, stderr) = job.SnapshotOutput();
+        var (finalOut, trOut) = TruncateOutput(stdout, DefaultMaxOutputChars);
+        var (finalErr, trErr) = TruncateOutput(stderr, DefaultMaxOutputChars / 2);
+
+        // Clean up finished synchronous job from active map after keeping recent history bounded
+        PruneOldFinishedJobs();
+
+        return new CommandRunResult(
+            job.ExitCode == 0 ? "completed" : "failed",
+            job.ExitCode,
+            finalOut,
+            finalErr,
+            sw.ElapsedMilliseconds,
+            trOut || trErr,
+            null,
+            resolvedShell);
+    }
+
+    public object GetJobStatus(string jobId, int tailLines = 80)
+    {
+        if (!_jobs.TryGetValue(jobId, out var job))
+        {
+            throw new KeyNotFoundException($"未找到后台任务: {jobId}");
+        }
+
+        var (stdout, stderr) = job.SnapshotOutput();
+        return new
+        {
+            jobId = job.JobId,
+            label = job.Label,
+            cwd = job.WorkingDirectory,
+            status = job.Status.ToString().ToLowerInvariant(),
+            exitCode = job.ExitCode,
+            startedAt = job.StartedAt.ToString("O"),
+            endedAt = job.EndedAt?.ToString("O"),
+            elapsedMs = (long)((job.EndedAt ?? DateTimeOffset.UtcNow) - job.StartedAt).TotalMilliseconds,
+            stdoutTail = TailLines(stdout, tailLines),
+            stderrTail = TailLines(stderr, Math.Max(20, tailLines / 2)),
+        };
+    }
+
+    public object KillJob(string jobId)
+    {
+        if (!_jobs.TryGetValue(jobId, out var job))
+        {
+            throw new KeyNotFoundException($"未找到后台任务: {jobId}");
+        }
+
+        try
+        {
+            if (!job.Process.HasExited)
+            {
+                job.Process.Kill(entireProcessTree: true);
+            }
+            job.Status = JobStatus.Killed;
+            job.EndedAt = DateTimeOffset.UtcNow;
+            return new { jobId, killed = true };
+        }
+        catch (Exception ex)
+        {
+            return new { jobId, killed = false, error = ex.Message };
+        }
+    }
+
+    public object ListJobs()
+    {
+        return new
+        {
+            jobs = _jobs.Values
+                .OrderByDescending(j => j.StartedAt)
+                .Take(30)
+                .Select(j => new
+                {
+                    jobId = j.JobId,
+                    label = j.Label,
+                    cwd = j.WorkingDirectory,
+                    status = j.Status.ToString().ToLowerInvariant(),
+                    exitCode = j.ExitCode,
+                    startedAt = j.StartedAt.ToString("O"),
+                })
+                .ToArray()
+        };
+    }
+
+    private static (ProcessStartInfo Psi, string ResolvedShell) BuildStartInfo(
+        string command,
+        string shell,
+        string workDir,
+        Dictionary<string, string>? extraEnv)
+    {
+        string normalized = (shell ?? "bash").Trim().ToLowerInvariant();
+        var psi = new ProcessStartInfo
+        {
+            WorkingDirectory = workDir,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        psi.Environment["PYTHONUTF8"] = "1";
+        psi.Environment["PYTHONIOENCODING"] = "utf-8";
+        psi.Environment["LANG"] = "C.UTF-8";
+        psi.Environment["NO_COLOR"] = "1";
+
+        if (extraEnv is not null)
+        {
+            foreach (var kv in extraEnv)
+            {
+                if (string.IsNullOrEmpty(kv.Value))
+                    psi.Environment.Remove(kv.Key);
+                else
+                    psi.Environment[kv.Key] = kv.Value;
+            }
+        }
+
+        string resolvedShell = normalized;
+        switch (normalized)
+        {
+            case "bash":
+            {
+                string? gitBash = ResolveGitBashPath();
+                if (!string.IsNullOrEmpty(gitBash))
+                {
+                    psi.FileName = gitBash;
+                    psi.ArgumentList.Add("-lc");
+                    psi.ArgumentList.Add(command);
+                    resolvedShell = "git-bash";
+                }
+                else
+                {
+                    psi.FileName = "cmd.exe";
+                    psi.Arguments = $"/d /s /c \"chcp 65001>nul && {command}\"";
+                    resolvedShell = "cmd (bash-fallback)";
+                }
+                break;
+            }
+            case "cmd":
+            {
+                psi.FileName = "cmd.exe";
+                psi.Arguments = $"/d /s /c \"chcp 65001>nul && {command}\"";
+                resolvedShell = "cmd";
+                break;
+            }
+            case "pwsh":
+            {
+                string pwsh = FindOnPath("pwsh.exe") ?? "powershell.exe";
+                psi.FileName = pwsh;
+                psi.ArgumentList.Add("-NoProfile");
+                psi.ArgumentList.Add("-NonInteractive");
+                psi.ArgumentList.Add("-Command");
+                psi.ArgumentList.Add("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; " + command);
+                resolvedShell = Path.GetFileNameWithoutExtension(pwsh);
+                break;
+            }
+            case "direct":
+            {
+                var parts = SplitCommandLine(command);
+                if (parts.Count == 0) throw new ArgumentException("direct 模式命令不能为空");
+                psi.FileName = parts[0];
+                for (int i = 1; i < parts.Count; i++) psi.ArgumentList.Add(parts[i]);
+                resolvedShell = "direct";
+                break;
+            }
+            default:
+                throw new ArgumentException($"不支持的 shell 模式: {shell}（允许: bash | cmd | direct | pwsh）");
+        }
+
+        return (psi, resolvedShell);
+    }
+
+    public static (string Text, bool Truncated) TruncateOutput(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= maxChars) return (text, false);
+
+        int headLen = Math.Max(500, maxChars / 5);
+        int tailLen = Math.Max(1000, maxChars - headLen - 120);
+        int omitted = text.Length - headLen - tailLen;
+        string combined = string.Concat(
+            text.AsSpan(0, headLen),
+            $"\n\n... [output truncated: omitted {omitted} chars] ...\n\n",
+            text.AsSpan(text.Length - tailLen));
+        return (combined, true);
+    }
+
+    private static string TailLines(string text, int maxLines)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        string[] lines = text.Split('\n');
+        if (lines.Length <= maxLines) return text;
+        return string.Join('\n', lines[^maxLines..]);
+    }
+
+    private static string TruncateSingleLine(string s, int maxLen)
+    {
+        string clean = s.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return clean.Length <= maxLen ? clean : clean[..(maxLen - 3)] + "...";
+    }
+
+    private void PruneOldFinishedJobs()
+    {
+        if (_jobs.Count <= 40) return;
+        foreach (var old in _jobs.Values.Where(j => j.Status != JobStatus.Running).OrderBy(j => j.StartedAt).Take(20))
+        {
+            _jobs.TryRemove(old.JobId, out _);
+        }
+    }
+
+    private static List<string> SplitCommandLine(string input)
+    {
+        var args = new List<string>();
+        var current = new StringBuilder();
+        bool inQuotes = false;
+        char quoteChar = '\0';
+
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (inQuotes)
+            {
+                if (c == quoteChar)
+                {
+                    inQuotes = false;
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+            else if (c is '"' or '\'')
+            {
+                inQuotes = true;
+                quoteChar = c;
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                if (current.Length > 0)
+                {
+                    args.Add(current.ToString());
+                    current.Clear();
+                }
+            }
+            else
+            {
+                current.Append(c);
+            }
+        }
+
+        if (current.Length > 0) args.Add(current.ToString());
+        return args;
+    }
+}

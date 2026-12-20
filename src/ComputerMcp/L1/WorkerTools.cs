@@ -1,0 +1,262 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using ComputerMcp.Core;
+
+namespace ComputerMcp.L1;
+
+public static class WorkerTools
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly Regex RateLimitRegex = new(
+        @"(429|rate[_\s-]?limit|too many requests|insufficient[_\s-]?balance|quota exceeded|cooling down)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static async Task<object> DispatchWorkerAsync(
+        string workdir,
+        string taskSpec,
+        List<string> allowedPaths,
+        string? verifyCmd,
+        string channel,
+        int timeoutMs,
+        ProcessJobManager jobManager)
+    {
+        var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
+        if (!guard.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{guard.Code}] {guard.Reason} 建议：{guard.Alternative}");
+        }
+
+        string fullWorkDir = Path.GetFullPath(workdir);
+        if (!Directory.Exists(fullWorkDir))
+        {
+            throw new DirectoryNotFoundException($"工作目录不存在: {fullWorkDir}");
+        }
+
+        string tempRoot = Environment.GetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR") ?? Path.GetTempPath();
+        Directory.CreateDirectory(tempRoot);
+        string specFile = Path.Combine(tempRoot, $"worker-spec-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Random.Shared.Next(1000, 9999)}.md");
+
+        var fullSpec = new StringBuilder();
+        fullSpec.AppendLine(taskSpec.Trim());
+        fullSpec.AppendLine();
+        fullSpec.AppendLine("## Hard Constraints (Enforced by ComputerMcp)");
+        fullSpec.AppendLine("- Do NOT run `git commit`, `git push`, or modify `.local/` or `.env` files.");
+        if (allowedPaths.Count > 0)
+        {
+            fullSpec.AppendLine("- Only create or modify files within the following allowlist:");
+            foreach (string p in allowedPaths)
+            {
+                fullSpec.AppendLine($"  - `{p}`");
+            }
+        }
+        File.WriteAllText(specFile, fullSpec.ToString(), Utf8NoBom);
+
+        string[] channelOrder = (channel ?? "auto").Trim().ToLowerInvariant() switch
+        {
+            "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
+            "dsh" => ["dsh"],
+            "dsh-1214" => ["dsh-1214"],
+            "opencode" => ["opencode"],
+            "claude" => ["claude"],
+            _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | dsh | dsh-1214 | opencode | claude）"),
+        };
+
+        var attempts = new List<object>();
+        CommandRunResult? finalRun = null;
+        string? channelUsed = null;
+
+        foreach (string ch in channelOrder)
+        {
+            var (cmd, env, available, skipReason) = BuildWorkerInvocation(ch, specFile);
+            if (!available)
+            {
+                attempts.Add(new { channel = ch, skipped = true, reason = skipReason });
+                continue;
+            }
+
+            var run = await jobManager.RunAsync(
+                command: cmd,
+                shell: "cmd",
+                cwd: fullWorkDir,
+                timeoutMs: timeoutMs,
+                background: false,
+                extraEnv: env,
+                label: $"worker:{ch}");
+
+            // If still running after timeoutMs, immediately return background handle so caller can track via job_ctl
+            if (run.Status == "running" && run.JobId is not null)
+            {
+                return new
+                {
+                    status = "running",
+                    channelUsed = ch,
+                    jobId = run.JobId,
+                    specFile,
+                    stdoutTail = run.Stdout,
+                    stderrTail = run.Stderr,
+                    note = "Worker 已转入后台执行，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。",
+                };
+            }
+
+            bool hitRateLimit = RateLimitRegex.IsMatch(run.Stdout) || RateLimitRegex.IsMatch(run.Stderr);
+            attempts.Add(new
+            {
+                channel = ch,
+                exitCode = run.ExitCode,
+                durationMs = run.DurationMs,
+                rateLimited = hitRateLimit,
+            });
+
+            if (run.ExitCode == 0 && !hitRateLimit)
+            {
+                finalRun = run;
+                channelUsed = ch;
+                break;
+            }
+
+            // Continue fallback chain on rate-limit or failure when in auto mode
+            finalRun = run;
+            channelUsed = ch;
+        }
+
+        if (finalRun is null)
+        {
+            return new
+            {
+                status = "failed",
+                reason = "所有候选 Worker 通道均不可用，请由主模型亲自回收实现。",
+                attempts,
+                specFile,
+            };
+        }
+
+        // Post-run Git scope audit
+        var gitStatusRun = await jobManager.RunAsync("git status --short", shell: "cmd", cwd: fullWorkDir, timeoutMs: 10_000);
+        var gitDiffStatRun = await jobManager.RunAsync("git diff --stat", shell: "cmd", cwd: fullWorkDir, timeoutMs: 10_000);
+
+        var changedFiles = ParseGitStatusPaths(gitStatusRun.Stdout);
+        var outOfScopeFiles = ComputeOutOfScopeFiles(changedFiles, allowedPaths);
+
+        CommandRunResult? verifyResult = null;
+        if (!string.IsNullOrWhiteSpace(verifyCmd))
+        {
+            var verifyGuard = SafetyGuard.CheckCommand(verifyCmd);
+            if (verifyGuard.Allowed)
+            {
+                verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000);
+            }
+        }
+
+        return new
+        {
+            status = finalRun.ExitCode == 0 ? "completed" : "failed",
+            channelUsed,
+            exitCode = finalRun.ExitCode,
+            durationMs = finalRun.DurationMs,
+            specFile,
+            attempts,
+            changedFiles,
+            outOfScopeFiles,
+            diffStat = gitDiffStatRun.Stdout.Trim(),
+            verifyResult,
+            workerStdout = finalRun.Stdout,
+            workerStderr = finalRun.Stderr,
+        };
+    }
+
+    private static (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason) BuildWorkerInvocation(
+        string channel,
+        string specFile)
+    {
+        string prompt = $"Read and execute the complete task specification in `{specFile}` strictly.";
+        string proxyUrl = Environment.GetEnvironmentVariable("COMPUTER_MCP_PROXY_URL") ?? "http://127.0.0.1:10808";
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        switch (channel)
+        {
+            case "dsh-1214":
+            {
+                if (ProcessJobManager.FindOnPath("dsh.exe") is null && ProcessJobManager.FindOnPath("dsh.cmd") is null)
+                    return (string.Empty, new(), false, "dsh CLI 未在 PATH 中找到");
+                string patchPath = Path.Combine(home, ".dsh", "profiles", "headless", "model-1214.yml");
+                if (!File.Exists(patchPath))
+                    return (string.Empty, new(), false, "未找到 model-1214.yml 配置");
+                string cmd = $"dsh --profile headless --patch \"{patchPath}\" --permission-mode workspace-write --approval-policy never \"{prompt}\"";
+                return (cmd, ClearProxyEnv(), true, null);
+            }
+            case "dsh":
+            {
+                if (ProcessJobManager.FindOnPath("dsh.exe") is null && ProcessJobManager.FindOnPath("dsh.cmd") is null)
+                    return (string.Empty, new(), false, "dsh CLI 未在 PATH 中找到");
+                string cmd = $"dsh --profile headless --permission-mode workspace-write --approval-policy never \"{prompt}\"";
+                return (cmd, ClearProxyEnv(), true, null);
+            }
+            case "opencode":
+            {
+                if (ProcessJobManager.FindOnPath("opencode.exe") is null && ProcessJobManager.FindOnPath("opencode.cmd") is null)
+                    return (string.Empty, new(), false, "opencode CLI 未在 PATH 中找到");
+                string model = Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL") ?? "opencode/deepseek-v4.1-flash-free";
+                string cmd = $"opencode --standalone run -m {model} --format json \"{prompt}\" < nul";
+                var env = new Dictionary<string, string>
+                {
+                    ["HTTP_PROXY"] = proxyUrl,
+                    ["HTTPS_PROXY"] = proxyUrl,
+                };
+                return (cmd, env, true, null);
+            }
+            case "claude":
+            {
+                if (ProcessJobManager.FindOnPath("claude.exe") is null && ProcessJobManager.FindOnPath("claude.cmd") is null)
+                    return (string.Empty, new(), false, "claude CLI 未在 PATH 中找到");
+                string cmd = $"claude -p \"{prompt}\"";
+                return (cmd, ClearProxyEnv(), true, null);
+            }
+            default:
+                return (string.Empty, new(), false, $"未知通道: {channel}");
+        }
+    }
+
+    private static Dictionary<string, string> ClearProxyEnv() => new()
+    {
+        ["HTTP_PROXY"] = string.Empty,
+        ["HTTPS_PROXY"] = string.Empty,
+        ["http_proxy"] = string.Empty,
+        ["https_proxy"] = string.Empty,
+    };
+
+    public static List<string> ParseGitStatusPaths(string gitStatusOutput)
+    {
+        var files = new List<string>();
+        foreach (string raw in gitStatusOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = raw.TrimEnd('\r');
+            if (line.Length < 4) continue;
+            string p = line[3..].Trim();
+            int arrow = p.IndexOf(" -> ", StringComparison.Ordinal);
+            if (arrow >= 0) p = p[(arrow + 4)..].Trim();
+            p = p.Trim('"').Replace('\\', '/');
+            if (!string.IsNullOrWhiteSpace(p)) files.Add(p);
+        }
+        return files;
+    }
+
+    public static List<string> ComputeOutOfScopeFiles(List<string> changedFiles, List<string> allowedPaths)
+    {
+        if (allowedPaths.Count == 0) return [];
+        var normalizedAllow = allowedPaths
+            .Select(p => p.Replace('\\', '/').Trim().TrimStart('.', '/'))
+            .Where(p => !string.IsNullOrEmpty(p))
+            .ToList();
+
+        var outOfScope = new List<string>();
+        foreach (string file in changedFiles)
+        {
+            string norm = file.Replace('\\', '/').TrimStart('.', '/');
+            bool matched = normalizedAllow.Any(allow =>
+                norm.Equals(allow, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(allow.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
+            if (!matched) outOfScope.Add(file);
+        }
+        return outOfScope;
+    }
+}

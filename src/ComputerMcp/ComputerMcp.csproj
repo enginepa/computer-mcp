@@ -15,6 +15,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Using Include="System.IO" />
     <InternalsVisibleTo Include="ComputerMcp.Tests" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,1339 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace ComputerMcp.Gui;
+
+public sealed class GuiServer
+{
+    private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
+    {
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+    };
+
+    private static readonly HashSet<string> ReadOnlyTools = new(StringComparer.Ordinal)
+    {
+        "get_screen_info",
+        "take_screenshot",
+        "get_screen_snapshot",
+        "find_icon",
+        "list_windows",
+        "get_ui_elements",
+    };
+
+    private static readonly HashSet<string> MutatingTools = new(StringComparer.Ordinal)
+    {
+        "mouse_move",
+        "mouse_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "type_text",
+        "key_press",
+        "click_element",
+        "type_into_element",
+        "focus_window",
+        "wait_ms",
+    };
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        WriteIndented = false,
+    };
+
+    private readonly SnapshotEngine _snapshotEngine;
+    private readonly AuditLogger _auditLogger;
+    private readonly Func<long> _getForegroundWindow;
+    private readonly Action<int, int, string, int> _clickMouse;
+    private readonly Action<string, int> _typeText;
+    private readonly Action<string, string, int, int> _typeTextWithMode;
+    private readonly Action<IReadOnlyList<string>> _pressHotkey;
+    private readonly Func<long, object> _focusWindow;
+    private readonly Action<int> _sleepMs;
+    private readonly Func<long, WindowTools.WindowElevationInfo> _elevationProbe;
+    private readonly Func<bool?> _currentElevationProbe;
+    private readonly Func<int, int, int, IconMatcher.GrayImage> _capturePatch;
+
+    public GuiServer()
+        : this(new SnapshotEngine())
+    {
+    }
+
+    internal GuiServer(
+        SnapshotEngine snapshotEngine,
+        Func<long>? getForegroundWindow = null,
+        Action<int, int, string, int>? clickMouse = null,
+        Action<string, int>? typeText = null,
+        Action<IReadOnlyList<string>>? pressHotkey = null,
+        Func<long, object>? focusWindow = null,
+        Action<int>? sleepMs = null,
+        Func<long, WindowTools.WindowElevationInfo>? elevationProbe = null,
+        Func<bool?>? currentElevationProbe = null,
+        Func<int, int, int, IconMatcher.GrayImage>? capturePatch = null,
+        Action<string, string, int, int>? typeTextWithMode = null,
+        AuditLogger? auditLogger = null)
+    {
+        _snapshotEngine = snapshotEngine ?? throw new ArgumentNullException(nameof(snapshotEngine));
+        _auditLogger = auditLogger ?? new AuditLogger();
+        _getForegroundWindow = getForegroundWindow ?? WindowTools.GetForegroundWindowHandle;
+        _clickMouse = clickMouse ?? ((x, y, button, clicks) => NativeInput.ClickMouse(x, y, button, clicks));
+        _typeText = typeText ?? ((text, delayMs) => NativeInput.TypeUnicodeText(text, delayMs));
+        _typeTextWithMode = typeTextWithMode ?? ((text, mode, delayMs, settleMs) =>
+        {
+            if (typeText is not null && string.Equals(NativeInput.NormalizeTypeMode(mode), "unicode", StringComparison.Ordinal))
+            {
+                typeText(text, delayMs);
+            }
+            else
+            {
+                NativeInput.TypeText(text, mode, delayMs, settleMs);
+            }
+        });
+        _pressHotkey = pressHotkey ?? (keys => NativeInput.PressHotkey(keys));
+        _focusWindow = focusWindow ?? (hwnd => WindowTools.FocusWindow(hwnd: hwnd));
+        _sleepMs = sleepMs ?? Thread.Sleep;
+        _elevationProbe = elevationProbe ?? WindowTools.GetWindowElevationInfo;
+        _currentElevationProbe = currentElevationProbe ?? WindowTools.IsCurrentProcessElevated;
+        _capturePatch = capturePatch ?? IconMatcher.CapturePatchGrayscale;
+    }
+
+    public static bool IsReadOnlyTool(string name) => ReadOnlyTools.Contains(name);
+
+    public static bool IsMutatingTool(string name) => MutatingTools.Contains(name);
+
+    public JsonObject? HandleMessage(JsonObject msg)
+    {
+        JsonNode? idNode = msg["id"];
+        bool hasId = idNode is not null;
+        string method = msg["method"]?.GetValue<string>() ?? string.Empty;
+        JsonObject? paramsObj = msg["params"] as JsonObject;
+
+        switch (method)
+        {
+            case "initialize":
+            {
+                string reqVer = paramsObj?["protocolVersion"]?.GetValue<string>() ?? string.Empty;
+                string ver = SupportedProtocolVersions.Contains(reqVer) ? reqVer : "2025-03-26";
+                return hasId ? Ok(idNode!, new
+                {
+                    protocolVersion = ver,
+                    capabilities = new { tools = new { } },
+                    serverInfo = new { name = "desktop-use", version = "1.2.1" },
+                }) : null;
+            }
+
+            case "notifications/initialized":
+            case "notifications/cancelled":
+                return null;
+
+            case "ping":
+                return hasId ? Ok(idNode!, new { }) : null;
+
+            case "tools/list":
+                return hasId ? Ok(idNode!, new { tools = GetToolDefinitions() }) : null;
+
+            case "resources/list":
+                return hasId ? Ok(idNode!, new { resources = Array.Empty<object>() }) : null;
+
+            case "prompts/list":
+                return hasId ? Ok(idNode!, new { prompts = Array.Empty<object>() }) : null;
+
+            case "tools/call":
+                if (!hasId) return null;
+                return HandleToolCallScheduled(idNode!, paramsObj);
+
+            default:
+                return hasId ? Error(idNode!, -32601, $"Method not found: {method}") : null;
+        }
+    }
+
+    /// <summary>
+    /// Asynchronous dispatch entry point. Read-only tools never acquire the InputGuard gate,
+    /// while mutating tools are serialized through it.
+    /// </summary>
+    public Task<JsonObject?> HandleMessageAsync(JsonObject msg) =>
+        Task.Run(() => HandleMessage(msg));
+
+    private JsonObject HandleToolCallScheduled(JsonNode idNode, JsonObject? paramsObj)
+    {
+        string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
+        if (MutatingTools.Contains(name))
+        {
+            return InputGuard.RunSerialized(() => HandleToolCall(idNode, paramsObj));
+        }
+
+        return HandleToolCall(idNode, paramsObj);
+    }
+
+    private static readonly Lazy<Dictionary<string, HashSet<string>>> ToolAllowedParams = new(() =>
+    {
+        var map = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        JsonArray? tools = JsonSerializer.SerializeToNode(GetToolDefinitions(), JsonOpts)?.AsArray();
+        if (tools is null) return map;
+
+        foreach (JsonNode? tool in tools)
+        {
+            string? toolName = tool?["name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(toolName)) continue;
+
+            var allowed = new HashSet<string>(StringComparer.Ordinal);
+            if (tool?["inputSchema"]?["properties"] is JsonObject props)
+            {
+                foreach (var kv in props)
+                {
+                    allowed.Add(kv.Key);
+                }
+            }
+
+            map[toolName] = allowed;
+        }
+
+        return map;
+    });
+
+    private JsonObject HandleToolCall(JsonNode idNode, JsonObject? paramsObj)
+    {
+        string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
+        JsonObject args = paramsObj?["arguments"] as JsonObject ?? new JsonObject();
+        var sw = Stopwatch.StartNew();
+        string? captureMode = null;
+
+        try
+        {
+            ValidateToolArguments(name, args);
+
+            object resultPayload = name switch
+            {
+                "get_screen_info" => TextResult(ScreenCapture.GetScreenInfo()),
+                "get_screen_snapshot" => HandleScreenSnapshot(args),
+                "take_screenshot" => HandleScreenshot(args, out captureMode),
+                "find_icon" => HandleFindIcon(args),
+                "mouse_move" => HandleMouseMove(args),
+                "mouse_click" => HandleMouseClick(args),
+                "mouse_drag" => HandleMouseDrag(args),
+                "mouse_scroll" => HandleMouseScroll(args),
+                "type_text" => HandleTypeText(args),
+                "key_press" => HandleKeyPress(args),
+                "click_element" => HandleClickElement(args),
+                "type_into_element" => HandleTypeIntoElement(args),
+                "list_windows" => TextResult(new
+                {
+                    windows = WindowTools.ListWindows(GetBool(args, "includeEmptyTitle", false))
+                }),
+                "focus_window" => TextResult(WindowTools.FocusWindow(
+                    GetLongNullable(args, "hwnd"),
+                    GetString(args, "titleContains"))),
+                "get_ui_elements" => TextResult(WindowTools.GetUiElements(
+                    GetLongNullable(args, "hwnd"),
+                    GetString(args, "titleContains"),
+                    GetInt(args, "maxDepth", 4),
+                    GetInt(args, "maxNodes", 120))),
+                "wait_ms" => HandleWait(args),
+                _ => throw new ArgumentException($"未知工具: {name}"),
+            };
+
+            sw.Stop();
+            WriteAudit(name, sw.ElapsedMilliseconds, ok: true, errorCode: null, captureMode: captureMode);
+            return Ok(idNode, resultPayload);
+        }
+        catch (SnapshotException ex)
+        {
+            sw.Stop();
+            WriteAudit(name, sw.ElapsedMilliseconds, ok: false, errorCode: ex.Code, captureMode: captureMode);
+            return Ok(idNode, ErrorResult(ex));
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            WriteAudit(name, sw.ElapsedMilliseconds, ok: false, errorCode: ex.GetType().Name, captureMode: captureMode);
+            return Ok(idNode, new
+            {
+                isError = true,
+                content = new object[]
+                {
+                    new { type = "text", text = $"工具执行失败 ({name}): {ex.Message}" }
+                }
+            });
+        }
+    }
+
+    private void WriteAudit(string tool, long elapsedMs, bool ok, string? errorCode, string? captureMode)
+    {
+        SnapshotSession? snap = tool == "get_screen_snapshot" ? _snapshotEngine.LastSession : null;
+        string? tier = tool switch
+        {
+            "get_screen_snapshot" => snap?.Tier,
+            "get_ui_elements" => "L1_UIA",
+            "find_icon" => "L2_5_ICON",
+            "take_screenshot" => "L3_VISION",
+            _ => null,
+        };
+
+        _auditLogger.Write(new AuditEntry(
+            Ts: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+            Tool: tool,
+            Tier: tier,
+            OcrStatus: snap?.OcrStatus,
+            OcrTrigger: snap?.OcrTrigger,
+            CaptureMode: captureMode,
+            Uia: snap?.UiaCount,
+            Ocr: snap?.OcrCount,
+            ElapsedMs: elapsedMs,
+            Ok: ok,
+            ErrorCode: errorCode));
+    }
+
+    private static void ValidateToolArguments(string name, JsonObject args)
+    {
+        if (!ToolAllowedParams.Value.TryGetValue(name, out HashSet<string>? allowed))
+        {
+            return;
+        }
+
+        List<string>? unknown = null;
+        foreach (var kv in args)
+        {
+            if (!allowed.Contains(kv.Key))
+            {
+                unknown ??= new List<string>();
+                unknown.Add(kv.Key);
+            }
+        }
+
+        if (unknown is not null)
+        {
+            string allowedText = allowed.Count == 0
+                ? "无"
+                : string.Join(", ", allowed.OrderBy(k => k, StringComparer.Ordinal));
+            throw new ArgumentException($"未知参数: {string.Join(", ", unknown)}（工具 {name} 允许的参数: {allowedText}）");
+        }
+    }
+
+    private static ScreenCapture.CaptureRegion? ParseRegion(JsonObject args)
+    {
+        if (args["region"] is JsonObject regionObj)
+        {
+            foreach (var kv in regionObj)
+            {
+                if (kv.Key is not ("x" or "y" or "width" or "height"))
+                {
+                    throw new ArgumentException($"未知 region 参数: {kv.Key}（允许: x, y, width, height）");
+                }
+            }
+
+            int rx = RequireInt(regionObj, "x");
+            int ry = RequireInt(regionObj, "y");
+            int rw = RequireInt(regionObj, "width");
+            int rh = RequireInt(regionObj, "height");
+            if (rw <= 0 || rh <= 0)
+            {
+                throw new ArgumentException("region.width 与 region.height 必须大于 0");
+            }
+
+            return new ScreenCapture.CaptureRegion(rx, ry, rw, rh);
+        }
+
+        if (args["region"] is not null)
+        {
+            throw new ArgumentException("region 必须是包含 x/y/width/height 的对象");
+        }
+
+        return null;
+    }
+
+    private object HandleScreenSnapshot(JsonObject args)
+    {
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
+        var options = new SnapshotOptions
+        {
+            WindowHandle = GetWindowHandleNullable(args, "windowHandle"),
+            WindowTitle = GetString(args, "windowTitle"),
+            MaxElements = GetInt(args, "maxElements", 300),
+            MaxDepth = GetInt(args, "maxDepth", 15),
+            TimeoutMs = GetInt(args, "timeoutMs", 2500),
+            OcrMode = GetString(args, "ocrMode") ?? "auto",
+            MinUiaNodes = GetInt(args, "minUiaNodes", 8),
+            DiffFromLast = GetBool(args, "diffFromLast", false),
+            OcrRegion = region is null ? null : new Rectangle(region.X, region.Y, region.Width, region.Height),
+        };
+
+        string text = _snapshotEngine.GetSnapshot(options);
+        return RawTextResult(text);
+    }
+
+    private object HandleScreenshot(JsonObject args, out string captureMode)
+    {
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
+        long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
+        string? aroundElementId = GetString(args, "aroundElementId");
+        string? snapshotId = GetString(args, "snapshotId");
+        int padding = Math.Clamp(GetInt(args, "padding", 80), 0, 600);
+
+        int? x = GetIntNullable(args, "x");
+        int? y = GetIntNullable(args, "y");
+        int? width = GetIntNullable(args, "width");
+        int? height = GetIntNullable(args, "height");
+
+        if (!string.IsNullOrWhiteSpace(aroundElementId))
+        {
+            SnapshotElement el = _snapshotEngine.ResolveElement(aroundElementId, snapshotId);
+            Rectangle rawRect = new(
+                el.X - padding,
+                el.Y - padding,
+                Math.Max(1, el.Width + padding * 2),
+                Math.Max(1, el.Height + padding * 2));
+            Rectangle clamped = ScreenCapture.ClampToBounds(rawRect, System.Windows.Forms.SystemInformation.VirtualScreen);
+            region = new ScreenCapture.CaptureRegion(clamped.X, clamped.Y, clamped.Width, clamped.Height);
+            captureMode = "around_element";
+        }
+        else if (region is not null || (x.HasValue && y.HasValue && width.HasValue && height.HasValue))
+        {
+            captureMode = "region";
+        }
+        else if (windowHandle.HasValue && windowHandle.Value != 0)
+        {
+            captureMode = "window";
+        }
+        else
+        {
+            captureMode = "fullscreen_overview";
+        }
+
+        int? explicitMaxWidth = GetIntNullable(args, "maxWidth");
+        int effectiveMaxWidth = explicitMaxWidth ?? captureMode switch
+        {
+            "around_element" or "region" => 0,
+            "window" => 1280,
+            _ => 960,
+        };
+
+        var cap = ScreenCapture.Capture(
+            displayIndex: GetIntNullable(args, "displayIndex"),
+            allMonitors: GetBool(args, "allMonitors", false),
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            maxWidth: effectiveMaxWidth,
+            format: GetString(args, "format") ?? "jpeg",
+            quality: GetInt(args, "quality", 75),
+            includeCursor: GetBool(args, "includeCursor", true),
+            savePath: GetString(args, "savePath"),
+            region: region,
+            windowHandle: windowHandle);
+
+        var meta = new
+        {
+            captureMode,
+            originX = cap.OriginX,
+            originY = cap.OriginY,
+            physicalWidth = cap.PhysicalWidth,
+            physicalHeight = cap.PhysicalHeight,
+            imageWidth = cap.ImageWidth,
+            imageHeight = cap.ImageHeight,
+            scaleX = Math.Round(cap.ScaleX, 4),
+            scaleY = Math.Round(cap.ScaleY, 4),
+            cursorX = cap.CursorX,
+            cursorY = cap.CursorY,
+            savedPath = cap.SavedPath,
+            note = "L3 视觉兜底优先使用 region / aroundElementId 局部 1:1 裁剪；全屏模式默认缩至 960px 仅作粗定位，所有鼠标坐标均使用物理像素。",
+        };
+
+        return new
+        {
+            content = new object[]
+            {
+                new { type = "image", data = cap.Base64Data, mimeType = cap.MimeType },
+                new { type = "text", text = JsonSerializer.Serialize(meta, JsonOpts) },
+            }
+        };
+    }
+
+    private static object HandleFindIcon(JsonObject args)
+    {
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
+
+        string? iconName = GetString(args, "iconName");
+        string? templatePath = GetString(args, "templatePath");
+        int? displayIndex = GetIntNullable(args, "displayIndex");
+        long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
+        double threshold = GetDouble(args, "threshold", 0.68);
+        int maxResults = GetInt(args, "maxResults", 5);
+        IReadOnlyList<double>? scales = GetDoubleList(args, "scales");
+        bool? allowInverted = GetBoolNullable(args, "allowInverted");
+
+        var res = IconMatcher.FindIcon(
+            iconName: iconName,
+            templatePath: templatePath,
+            displayIndex: displayIndex,
+            region: region,
+            windowHandle: windowHandle,
+            threshold: threshold,
+            maxResults: maxResults,
+            scales: scales,
+            allowInverted: allowInverted);
+
+        return TextResult(new
+        {
+            source = res.Source,
+            searchedBounds = new
+            {
+                x = res.OriginX,
+                y = res.OriginY,
+                width = res.SearchWidth,
+                height = res.SearchHeight,
+            },
+            elapsedMs = res.ElapsedMs,
+            matchCount = res.Matches.Count,
+            matches = res.Matches.Select(m => new
+            {
+                x = m.X,
+                y = m.Y,
+                width = m.Width,
+                height = m.Height,
+                centerX = m.CenterX,
+                centerY = m.CenterY,
+                score = m.Score,
+                scale = m.Scale,
+            }).ToList(),
+        });
+    }
+
+    private object HandleClickElement(JsonObject args)
+    {
+        string elementId = RequireElementId(args);
+        string? snapshotId = GetString(args, "snapshotId");
+        string button = NormalizeButton(GetString(args, "button") ?? "left");
+        bool doubleClick = GetBool(args, "doubleClick", false);
+        bool autoRefocus = GetBool(args, "autoRefocus", false);
+        bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
+        int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
+        int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
+
+        SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
+        SnapshotSession session = RequireSession();
+
+        return InputGuard.RunSerialized(() =>
+        {
+            EnsureInputAllowed(session);
+            EnsureTargetFocused(session, autoRefocus);
+
+            IconMatcher.GrayImage? beforePatch = verifyVisualChange
+                ? _capturePatch(element.CenterX, element.CenterY, verifyRadius)
+                : null;
+
+            try
+            {
+                _clickMouse(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1);
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+
+            object? visualCheck = null;
+            if (verifyVisualChange && beforePatch is not null)
+            {
+                _sleepMs(verifyDelayMs);
+                IconMatcher.GrayImage afterPatch = _capturePatch(element.CenterX, element.CenterY, verifyRadius);
+                IconMatcher.VisualDiffResult diff = IconMatcher.ComputeVisualDiff(beforePatch, afterPatch);
+                visualCheck = new
+                {
+                    changed = diff.Changed,
+                    changedRatio = diff.ChangedRatio,
+                    meanAbsDiff = diff.MeanAbsDiff,
+                    radius = verifyRadius,
+                    delayMs = verifyDelayMs,
+                };
+            }
+
+            return TextResult(new
+            {
+                clicked = new
+                {
+                    elementId = element.Id,
+                    snapshotId = session.SnapshotId,
+                    x = element.CenterX,
+                    y = element.CenterY,
+                    button,
+                    doubleClick,
+                },
+                role = element.Role,
+                name = element.Name,
+                visualCheck,
+            });
+        });
+    }
+
+    private object HandleTypeIntoElement(JsonObject args)
+    {
+        string elementId = RequireElementId(args);
+        string? snapshotId = GetString(args, "snapshotId");
+        JsonNode? textNode = args["text"] ?? throw new ArgumentException("缺少 text 参数");
+        string text = textNode.GetValue<string>();
+        bool clearFirst = GetBool(args, "clearFirst", false);
+        bool submit = GetBool(args, "submit", false);
+        bool autoRefocus = GetBool(args, "autoRefocus", false);
+        string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
+        int settleMs = GetInt(args, "settleMs", 60);
+
+        SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
+        SnapshotSession session = RequireSession();
+
+        return InputGuard.RunSerialized(() =>
+        {
+            EnsureInputAllowed(session);
+            EnsureTargetFocused(session, autoRefocus);
+
+            try
+            {
+                _clickMouse(element.CenterX, element.CenterY, "left", 1);
+                Thread.Sleep(50);
+
+                if (clearFirst)
+                {
+                    _pressHotkey(new[] { "ctrl", "a" });
+                    _pressHotkey(new[] { "backspace" });
+                }
+
+                if (text.Length > 0)
+                {
+                    _typeTextWithMode(text, mode, 4, settleMs);
+                }
+
+                if (submit)
+                {
+                    _pressHotkey(new[] { "enter" });
+                }
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+
+            return TextResult(new
+            {
+                typed = new
+                {
+                    elementId = element.Id,
+                    snapshotId = session.SnapshotId,
+                    textLength = text.Length,
+                    mode,
+                    clearFirst,
+                    submit,
+                },
+                role = element.Role,
+                name = element.Name,
+                x = element.CenterX,
+                y = element.CenterY,
+            });
+        });
+    }
+
+    private SnapshotSession RequireSession() =>
+        _snapshotEngine.LastSession ?? throw new SnapshotException(
+            SnapshotErrorCodes.StaleSnapshot,
+            $"{SnapshotErrorCodes.StaleSnapshot}: 尚未生成快照，请重新调用 get_screen_snapshot。");
+
+    private void EnsureInputAllowed(SnapshotSession session)
+    {
+        WindowTools.WindowElevationInfo info;
+        try
+        {
+            info = _elevationProbe(session.Hwnd);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (info is null || info.IsElevated != true) return;
+
+        bool? currentElevated = null;
+        try
+        {
+            currentElevated = _currentElevationProbe();
+        }
+        catch
+        {
+            currentElevated = null;
+        }
+
+        if (currentElevated == false)
+        {
+            string processName = string.IsNullOrWhiteSpace(info.ProcessName) ? "unknown" : info.ProcessName;
+            throw new SnapshotException(
+                SnapshotErrorCodes.ElevatedWindow,
+                $"{SnapshotErrorCodes.ElevatedWindow}: 无法向高权限窗口 hwnd=0x{session.Hwnd:X8} process={processName} 发送输入，请以对等权限运行。",
+                session.Hwnd,
+                processName);
+        }
+    }
+
+    private void EnsureTargetFocused(SnapshotSession session, bool autoRefocus)
+    {
+        long foreground = _getForegroundWindow();
+        if (foreground == session.Hwnd) return;
+
+        if (foreground == 0)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 当前没有前台窗口（可能处于锁屏或 UAC 安全桌面）。",
+                session.Hwnd);
+        }
+
+        if (!autoRefocus)
+        {
+            throw FocusChanged(session.Hwnd, foreground, null);
+        }
+
+        string? focusError = null;
+        try
+        {
+            _focusWindow(session.Hwnd);
+        }
+        catch (Exception ex)
+        {
+            focusError = ex.Message;
+        }
+
+        _sleepMs(30);
+        foreground = _getForegroundWindow();
+        if (foreground == session.Hwnd) return;
+
+        throw FocusChanged(session.Hwnd, foreground, focusError);
+    }
+
+    private static SnapshotException FocusChanged(long snapshotHwnd, long foregroundHwnd, string? focusError)
+    {
+        string detail = string.IsNullOrWhiteSpace(focusError) ? string.Empty : $" focusError={focusError}";
+        return new SnapshotException(
+            SnapshotErrorCodes.FocusChanged,
+            $"{SnapshotErrorCodes.FocusChanged}: 前台窗口已变化（快照 hwnd=0x{snapshotHwnd:X8}, 当前 foreground=0x{foregroundHwnd:X8}）{detail}，请重新调用 get_screen_snapshot 或启用 autoRefocus。",
+            snapshotHwnd);
+    }
+
+    private static object ErrorResult(SnapshotException ex)
+    {
+        var payload = new
+        {
+            error = true,
+            code = ex.Code,
+            message = ex.Message,
+            hwnd = ex.Hwnd,
+            processName = ex.ProcessName,
+        };
+
+        return new
+        {
+            isError = true,
+            code = ex.Code,
+            hwnd = ex.Hwnd,
+            processName = ex.ProcessName,
+            content = new object[]
+            {
+                new { type = "text", text = ex.Message }
+            },
+            structuredContent = payload,
+        };
+    }
+
+    private void EnsureRequiredForeground(JsonObject args)
+    {
+        long? requiredHwnd = GetWindowHandleNullable(args, "requireForegroundHwnd");
+        if (requiredHwnd is null || requiredHwnd.Value == 0) return;
+
+        long foreground = _getForegroundWindow();
+        if (foreground == requiredHwnd.Value) return;
+
+        if (foreground == 0)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 当前没有前台窗口（可能处于锁屏或 UAC 安全桌面）。",
+                requiredHwnd.Value);
+        }
+
+        throw new SnapshotException(
+            SnapshotErrorCodes.FocusChanged,
+            $"{SnapshotErrorCodes.FocusChanged}: 前台窗口不匹配（要求 hwnd=0x{requiredHwnd.Value:X8}, 当前 foreground=0x{foreground:X8}），已拦截输入。",
+            requiredHwnd.Value);
+    }
+
+    private object HandleMouseMove(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
+        int x = RequireInt(args, "x");
+        int y = RequireInt(args, "y");
+        NativeInput.MoveMouse(x, y);
+        return TextResult(new { movedTo = new { x, y } });
+    }
+
+    private object HandleMouseClick(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
+        int x = RequireInt(args, "x");
+        int y = RequireInt(args, "y");
+        string button = GetString(args, "button") ?? "left";
+        int clicks = GetInt(args, "clicks", 1);
+        bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
+        int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
+        int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
+
+        IconMatcher.GrayImage? beforePatch = verifyVisualChange
+            ? _capturePatch(x, y, verifyRadius)
+            : null;
+
+        _clickMouse(x, y, button, clicks);
+
+        object? visualCheck = null;
+        if (verifyVisualChange && beforePatch is not null)
+        {
+            _sleepMs(verifyDelayMs);
+            IconMatcher.GrayImage afterPatch = _capturePatch(x, y, verifyRadius);
+            IconMatcher.VisualDiffResult diff = IconMatcher.ComputeVisualDiff(beforePatch, afterPatch);
+            visualCheck = new
+            {
+                changed = diff.Changed,
+                changedRatio = diff.ChangedRatio,
+                meanAbsDiff = diff.MeanAbsDiff,
+                radius = verifyRadius,
+                delayMs = verifyDelayMs,
+            };
+        }
+
+        return TextResult(new { clicked = new { x, y, button, clicks }, visualCheck });
+    }
+
+    private object HandleMouseDrag(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
+        int startX = RequireInt(args, "startX");
+        int startY = RequireInt(args, "startY");
+        int endX = RequireInt(args, "endX");
+        int endY = RequireInt(args, "endY");
+        string button = GetString(args, "button") ?? "left";
+        int steps = GetInt(args, "steps", 12);
+        NativeInput.DragMouse(startX, startY, endX, endY, button, steps);
+        return TextResult(new { dragged = new { startX, startY, endX, endY, button } });
+    }
+
+    private object HandleMouseScroll(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
+        int? x = GetIntNullable(args, "x");
+        int? y = GetIntNullable(args, "y");
+        int deltaY = GetInt(args, "deltaY", 0);
+        int deltaX = GetInt(args, "deltaX", 0);
+        NativeInput.ScrollMouse(x, y, deltaY, deltaX);
+        return TextResult(new { scrolled = new { x, y, deltaY, deltaX } });
+    }
+
+    private object HandleTypeText(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
+        string text = args["text"]?.GetValue<string>() ?? throw new ArgumentException("缺少 text 参数");
+        int delayMs = GetInt(args, "delayMs", 4);
+        string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
+        int settleMs = GetInt(args, "settleMs", 60);
+        _typeTextWithMode(text, mode, delayMs, settleMs);
+        return TextResult(new { typedLength = text.Length, mode });
+    }
+
+    private object HandleKeyPress(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
+        var keys = new List<string>();
+        if (args["keys"] is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                string? s = item?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(s)) keys.Add(s);
+            }
+        }
+        string? single = GetString(args, "key");
+        if (keys.Count == 0 && !string.IsNullOrWhiteSpace(single))
+        {
+            keys.AddRange(single.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        }
+
+        bool useScancode = GetBool(args, "useScancode", false);
+        NativeInput.PressHotkey(keys, useScancode);
+        return TextResult(new { pressed = keys, useScancode });
+    }
+
+    private static object HandleWait(JsonObject args)
+    {
+        int ms = Math.Clamp(GetInt(args, "milliseconds", 500), 10, 30000);
+        Thread.Sleep(ms);
+        return TextResult(new { waitedMs = ms });
+    }
+
+    private static object TextResult(object data) => new
+    {
+        content = new object[]
+        {
+            new { type = "text", text = JsonSerializer.Serialize(data, JsonOpts) }
+        }
+    };
+
+    private static object RawTextResult(string text) => new
+    {
+        content = new object[]
+        {
+            new { type = "text", text }
+        }
+    };
+
+    private static JsonObject Ok(JsonNode idNode, object result) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = idNode.DeepClone(),
+        ["result"] = JsonSerializer.SerializeToNode(result, JsonOpts),
+    };
+
+    private static JsonObject Error(JsonNode idNode, int code, string message) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = idNode.DeepClone(),
+        ["error"] = new JsonObject
+        {
+            ["code"] = code,
+            ["message"] = message,
+        },
+    };
+
+    private static int RequireInt(JsonObject args, string key) =>
+        args[key]?.GetValue<int>() ?? throw new ArgumentException($"缺少整数参数: {key}");
+
+    private static string RequireElementId(JsonObject args)
+    {
+        JsonNode? node = args["elementId"] ?? throw new ArgumentException("缺少 elementId 参数");
+        if (node is JsonValue value)
+        {
+            if (value.TryGetValue<string>(out string? text)) return text ?? string.Empty;
+            if (value.TryGetValue<int>(out int intValue)) return intValue.ToString(CultureInfo.InvariantCulture);
+            if (value.TryGetValue<long>(out long longValue)) return longValue.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return node.ToJsonString().Trim('"');
+    }
+
+    private static string NormalizeButton(string button) =>
+        (button ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "left" => "left",
+            "right" => "right",
+            "middle" => "middle",
+            _ => throw new ArgumentException("button 必须是 left、right 或 middle"),
+        };
+
+    private static int GetInt(JsonObject args, string key, int def)
+    {
+        try { return args[key] is null ? def : args[key]!.GetValue<int>(); } catch { return def; }
+    }
+
+    private static int? GetIntNullable(JsonObject args, string key)
+    {
+        try { return args[key] is null ? null : args[key]!.GetValue<int>(); } catch { return null; }
+    }
+
+    private static long? GetLongNullable(JsonObject args, string key)
+    {
+        try { return args[key] is null ? null : args[key]!.GetValue<long>(); } catch { return null; }
+    }
+
+    private static long? GetWindowHandleNullable(JsonObject args, string key)
+    {
+        JsonNode? node = args[key];
+        if (node is null) return null;
+
+        if (node is JsonValue value)
+        {
+            if (value.TryGetValue<long>(out long longValue)) return longValue;
+            if (value.TryGetValue<int>(out int intValue)) return intValue;
+            if (value.TryGetValue<string>(out string? text))
+            {
+                if (string.IsNullOrWhiteSpace(text)) return null;
+                if (SnapshotEngine.TryParseWindowHandle(text, out long parsed)) return parsed;
+                throw new ArgumentException($"无效的 windowHandle: {text}");
+            }
+        }
+
+        try
+        {
+            return node.GetValue<long>();
+        }
+        catch
+        {
+            throw new ArgumentException("无效的 windowHandle");
+        }
+    }
+
+    private static bool GetBool(JsonObject args, string key, bool def)
+    {
+        try { return args[key] is null ? def : args[key]!.GetValue<bool>(); } catch { return def; }
+    }
+
+    private static bool? GetBoolNullable(JsonObject args, string key)
+    {
+        try { return args[key] is null ? null : args[key]!.GetValue<bool>(); } catch { return null; }
+    }
+
+    private static double GetDouble(JsonObject args, string key, double def)
+    {
+        try { return args[key] is null ? def : args[key]!.GetValue<double>(); } catch { return def; }
+    }
+
+    private static IReadOnlyList<double>? GetDoubleList(JsonObject args, string key)
+    {
+        if (args[key] is not JsonArray arr || arr.Count == 0) return null;
+        var list = new List<double>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (item is null) continue;
+            try { list.Add(item.GetValue<double>()); } catch { }
+        }
+        return list.Count > 0 ? list : null;
+    }
+
+    private static string? GetString(JsonObject args, string key)
+    {
+        try { return args[key]?.GetValue<string>(); } catch { return null; }
+    }
+
+    internal static object[] GetToolDefinitions() =>
+    [
+        new
+        {
+            name = "get_screen_info",
+            description = "获取所有物理显示器的分辨率、坐标边界、虚拟桌面大小与当前鼠标指针位置（物理像素坐标系）。",
+            inputSchema = new { type = "object", properties = new { } }
+        },
+        new
+        {
+            name = "get_screen_snapshot",
+            description = "Text-First 默认感知入口：遍历目标窗口 UIAutomation 树并按需融合本地 WinRT OCR，返回带短 ID、中心坐标与边界的紧凑纯文本坐标表（0 图像 Token）。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选目标窗口 HWND（十进制或 0x 十六进制）；省略时取当前前台窗口。" },
+                    windowTitle = new { type = "string", description = "可选按标题子串匹配目标窗口（windowHandle 优先）。" },
+                    maxElements = new { type = "integer", @default = 300, description = "最多保留元素数 1-2000（默认 300）。" },
+                    maxDepth = new { type = "integer", @default = 15, description = "UIA 最大遍历深度 1-25（默认 15）。" },
+                    timeoutMs = new { type = "integer", @default = 2500, description = "遍历超时预算 200-10000ms（默认 2500）。" },
+                    ocrMode = new { type = "string", @enum = new[] { "auto", "force", "off" }, @default = "auto", description = "OCR 融合模式（默认 auto）。" },
+                    minUiaNodes = new { type = "integer", @default = 8, description = "auto 模式触发 OCR 的 UIA 有效节点阈值（默认 8）。" },
+                    diffFromLast = new { type = "boolean", @default = false, description = "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 差异。" },
+                    region = new
+                    {
+                        type = "object",
+                        description = "可选物理像素 OCR 裁剪区域 {x, y, width, height}（仅对指定小文字区域做 OCR 可显著提升远控清晰度与速度）。",
+                        properties = new
+                        {
+                            x = new { type = "integer" },
+                            y = new { type = "integer" },
+                            width = new { type = "integer" },
+                            height = new { type = "integer" }
+                        },
+                        required = new[] { "x", "y", "width", "height" }
+                    }
+                }
+            }
+        },
+        new
+        {
+            name = "take_screenshot",
+            description = "L3 区域优先视觉兜底（仅在 UIA/OCR/find_icon 均无法定位时使用）：优先通过 aroundElementId 或 region 截取局部 1:1 高清区域；无区域参数时默认缩放至 960px 仅作粗定位。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    aroundElementId = new { type = "string", description = "可选：以当前快照中的元素短 ID（如 \"1\" 或 \"O1\"）为中心按 padding 裁剪局部高清截图。" },
+                    snapshotId = new { type = "string", description = "可选：搭配 aroundElementId 校验快照版本，过期返回 ERR_STALE_SNAPSHOT。" },
+                    padding = new { type = "integer", @default = 80, description = "搭配 aroundElementId 的四周扩展物理像素 0-600（默认 80）。" },
+                    displayIndex = new { type = "integer", description = "可选显示器索引（默认主屏）。" },
+                    allMonitors = new { type = "boolean", description = "为 true 时截取整个多屏虚拟桌面。" },
+                    x = new { type = "integer", description = "可选区域截屏左上角 X（物理像素，旧版兼容参数）。" },
+                    y = new { type = "integer", description = "可选区域截屏左上角 Y（物理像素，旧版兼容参数）。" },
+                    width = new { type = "integer", description = "可选区域宽度（旧版兼容参数）。" },
+                    height = new { type = "integer", description = "可选区域高度（旧版兼容参数）。" },
+                    region = new
+                    {
+                        type = "object",
+                        description = "可选物理像素裁剪区域 {x, y, width, height}（推荐优先使用，默认 1:1 原始清晰度）。",
+                        properties = new
+                        {
+                            x = new { type = "integer" },
+                            y = new { type = "integer" },
+                            width = new { type = "integer" },
+                            height = new { type = "integer" }
+                        },
+                        required = new[] { "x", "y", "width", "height" }
+                    },
+                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选：仅截取指定窗口区域的 HWND（十进制或 0x 十六进制）。" },
+                    maxWidth = new { type = "integer", @default = 1280, description = "图像最大宽度（未传时智能默认：局部裁剪 0=原生 1:1、窗口 1280、全屏 960）。" },
+                    format = new { type = "string", @enum = new[] { "jpeg", "png" }, @default = "jpeg", description = "图像格式（默认 jpeg）。" },
+                    quality = new { type = "integer", @default = 75, description = "JPEG 质量 30-100（默认 75，仅 jpeg 生效）。" },
+                    includeCursor = new { type = "boolean", description = "是否在截图中标记当前鼠标指针位置（默认 true）。" },
+                    savePath = new { type = "string", description = "可选：同时保存截图到本地文件路径。" }
+                }
+            }
+        },
+        new
+        {
+            name = "find_icon",
+            description = "轻量多尺度灰度图标模板匹配（纯 C# 零第三方依赖，支持明暗主题自动反色）：用于定位无 UIA/无文字的通用系统图标（win_start/close/maximize/minimize/search/chevron_down/chevron_up/menu）或自定义模板图。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    iconName = new { type = "string", @enum = IconMatcher.BuiltInIcons, description = "内置通用图标名称（与 templatePath 二选一）。" },
+                    templatePath = new { type = "string", description = "自定义模板图像文件路径（PNG/JPEG/BMP，与 iconName 二选一）。" },
+                    displayIndex = new { type = "integer", description = "可选搜索显示器索引（默认主屏）。" },
+                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选：仅在指定窗口区域内匹配。" },
+                    region = new
+                    {
+                        type = "object",
+                        description = "可选搜索 ROI 物理像素区域 {x, y, width, height}（缩小 ROI 可显著提速并降低误匹配）。",
+                        properties = new
+                        {
+                            x = new { type = "integer" },
+                            y = new { type = "integer" },
+                            width = new { type = "integer" },
+                            height = new { type = "integer" }
+                        },
+                        required = new[] { "x", "y", "width", "height" }
+                    },
+                    threshold = new { type = "number", @default = 0.68, description = "相似度阈值 0.30-0.99（默认 0.68）。" },
+                    maxResults = new { type = "integer", @default = 5, description = "最多返回匹配数 1-20（默认 5）。" },
+                    scales = new { type = "array", items = new { type = "number" }, description = "可选多尺度比例数组（默认 [0.8, 1.0, 1.25]）。" },
+                    allowInverted = new { type = "boolean", description = "是否允许明暗反色匹配（内置图标默认 true，自定义模板默认 false）。" }
+                }
+            }
+        },
+        new
+        {
+            name = "mouse_move",
+            description = "将鼠标移动到指定的物理屏幕像素坐标 (x, y)。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "x", "y" },
+                properties = new
+                {
+                    x = new { type = "integer" },
+                    y = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                }
+            }
+        },
+        new
+        {
+            name = "mouse_click",
+            description = "在指定物理屏幕像素坐标 (x, y) 执行鼠标点击（支持 left/right/middle、单击/双击与可选点击前后画面变化校验）。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "x", "y" },
+                properties = new
+                {
+                    x = new { type = "integer" },
+                    y = new { type = "integer" },
+                    button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
+                    clicks = new { type = "integer", description = "点击次数 1-3（默认 1，双击填 2）。" },
+                    verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
+                    verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
+                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                }
+            }
+        },
+        new
+        {
+            name = "mouse_drag",
+            description = "从 (startX, startY) 按住鼠标拖拽到 (endX, endY)。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "startX", "startY", "endX", "endY" },
+                properties = new
+                {
+                    startX = new { type = "integer" },
+                    startY = new { type = "integer" },
+                    endX = new { type = "integer" },
+                    endY = new { type = "integer" },
+                    button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
+                    steps = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                }
+            }
+        },
+        new
+        {
+            name = "mouse_scroll",
+            description = "在指定坐标（可选）滚动鼠标滚轮。deltaY 正值向上、负值向下；deltaX 正值向右、负值向左。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    x = new { type = "integer" },
+                    y = new { type = "integer" },
+                    deltaY = new { type = "integer" },
+                    deltaX = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                }
+            }
+        },
+        new
+        {
+            name = "type_text",
+            description = "输入文本：默认 unicode（本地中英文不受输入法影响）；支持 scancode（硬件扫描码，适合远控/游戏输入英文与符号）与 clipboard（备份原剪贴板→粘贴→还原，适合远控输入中文）。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "text" },
+                properties = new
+                {
+                    text = new { type = "string" },
+                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
+                    delayMs = new { type = "integer", description = "逐字符输入间隔毫秒数（默认 4；scancode 最小 6）。" },
+                    settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                }
+            }
+        },
+        new
+        {
+            name = "key_press",
+            description = "发送单个按键或组合热键（例如 key='ctrl+c' 或 keys=['alt','tab']、'enter'、'esc'、'win+r'），支持可选硬件扫描码模式。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    key = new { type = "string", description = "单键或用 + 连接的组合键，如 'ctrl+s'、'enter'。" },
+                    keys = new { type = "array", items = new { type = "string" }, description = "按键数组，如 ['ctrl','shift','esc']。" },
+                    useScancode = new { type = "boolean", @default = false, description = "为 true 时使用纯 KEYEVENTF_SCANCODE 硬件扫描码发送（适合远控与游戏窗口）。" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                }
+            }
+        },
+        new
+        {
+            name = "click_element",
+            description = "点击最近一次 get_screen_snapshot 返回的短 ID 元素中心点（支持 left/right/middle、双击、前台变化时自动置前重试与可选点击后画面变化校验）。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "elementId" },
+                properties = new
+                {
+                    elementId = new { type = "string", description = "快照中的元素短 ID（如 '1' 或 'O1'）。" },
+                    snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
+                    button = new { type = "string", @enum = new[] { "left", "right", "middle" }, @default = "left" },
+                    doubleClick = new { type = "boolean", @default = false },
+                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
+                    verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
+                    verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
+                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" }
+                }
+            }
+        },
+        new
+        {
+            name = "type_into_element",
+            description = "向最近一次 get_screen_snapshot 返回的短 ID 元素输入文本（支持 unicode/scancode/clipboard 模式、清空、提交与前台变化自动置前重试）。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "elementId", "text" },
+                properties = new
+                {
+                    elementId = new { type = "string", description = "快照中的元素短 ID（如 '1' 或 'O1'）。" },
+                    snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
+                    text = new { type = "string" },
+                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
+                    settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
+                    clearFirst = new { type = "boolean", @default = false, description = "为 true 时先发送 Ctrl+A 与 BackSpace。" },
+                    submit = new { type = "boolean", @default = false, description = "为 true 时末尾发送 Enter。" },
+                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" }
+                }
+            }
+        },
+        new
+        {
+            name = "list_windows",
+            description = "列出当前可见的桌面顶层窗口及其 HWND、标题、进程名、物理坐标与激活状态。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    includeEmptyTitle = new { type = "boolean" }
+                }
+            }
+        },
+        new
+        {
+            name = "focus_window",
+            description = "恢复最小化窗口并将其置前激活（可按 hwnd 或 titleContains 匹配标题/进程名）。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    hwnd = new { type = "integer" },
+                    titleContains = new { type = "string" }
+                }
+            }
+        },
+        new
+        {
+            name = "get_ui_elements",
+            description = "通过 Windows UI Automation 读取目标窗口（默认当前前台窗口）的控件树与精确中心坐标 (centerX, centerY)，辅助精准点击。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    hwnd = new { type = "integer" },
+                    titleContains = new { type = "string" },
+                    maxDepth = new { type = "integer", description = "遍历深度 1-8（默认 4）。" },
+                    maxNodes = new { type = "integer", description = "最多返回控件数 10-400（默认 120）。" }
+                }
+            }
+        },
+        new
+        {
+            name = "wait_ms",
+            description = "等待指定毫秒数（10-30000ms），用于等待界面动画或弹窗就绪。",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "milliseconds" },
+                properties = new
+                {
+                    milliseconds = new { type = "integer" }
+                }
+            }
+        }
+    ];
+}

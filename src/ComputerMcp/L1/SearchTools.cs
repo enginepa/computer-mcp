@@ -1,0 +1,234 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+using ComputerMcp.Core;
+
+namespace ComputerMcp.L1;
+
+public static class SearchTools
+{
+    public static async Task<object> GrepCodeAsync(
+        string pattern,
+        string path,
+        string? glob = null,
+        bool ignoreCase = true,
+        int maxResults = 100)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (!Directory.Exists(fullPath) && !File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"搜索路径不存在: {fullPath}");
+        }
+
+        int cap = Math.Clamp(maxResults, 1, 500);
+        string? rgExe = ProcessJobManager.FindOnPath("rg.exe");
+
+        if (!string.IsNullOrEmpty(rgExe))
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = rgExe,
+                WorkingDirectory = Directory.Exists(fullPath) ? fullPath : (Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory),
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("--line-number");
+            psi.ArgumentList.Add("--no-heading");
+            psi.ArgumentList.Add("--color=never");
+            psi.ArgumentList.Add("--max-count=50");
+            if (ignoreCase) psi.ArgumentList.Add("-i");
+            if (!string.IsNullOrWhiteSpace(glob))
+            {
+                psi.ArgumentList.Add("-g");
+                psi.ArgumentList.Add(glob);
+            }
+            psi.ArgumentList.Add("--");
+            psi.ArgumentList.Add(pattern);
+            psi.ArgumentList.Add(fullPath);
+
+            var (stdout, stderr, exitCode) = await RunQuickProcessAsync(psi, 15_000);
+            var lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => l.TrimEnd('\r'))
+                .ToList();
+            bool truncated = lines.Count > cap;
+            if (truncated) lines = lines.Take(cap).ToList();
+
+            return new
+            {
+                engine = "rg",
+                path = fullPath,
+                pattern,
+                count = lines.Count,
+                truncated,
+                exitCode,
+                stderr = string.IsNullOrWhiteSpace(stderr) ? null : stderr.Trim(),
+                matches = lines,
+            };
+        }
+
+        // Built-in fallback when rg is unavailable
+        var regex = new Regex(pattern, ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
+        var fallbackMatches = new List<string>();
+        IEnumerable<string> targetFiles = File.Exists(fullPath)
+            ? [fullPath]
+            : EnumerateSafeFiles(fullPath);
+
+        bool fbTruncated = false;
+        foreach (string f in targetFiles)
+        {
+            if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+            try
+            {
+                int lineNo = 0;
+                foreach (string line in File.ReadLines(f, Encoding.UTF8))
+                {
+                    lineNo++;
+                    if (regex.IsMatch(line))
+                    {
+                        fallbackMatches.Add($"{f}:{lineNo}:{line.TrimEnd()}");
+                        if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+                    }
+                }
+            }
+            catch
+            {
+                // Skip unreadable/binary files
+            }
+        }
+
+        return new
+        {
+            engine = "builtin-fallback",
+            path = fullPath,
+            pattern,
+            count = fallbackMatches.Count,
+            truncated = fbTruncated,
+            matches = fallbackMatches,
+        };
+    }
+
+    public static async Task<object> FindFilesAsync(
+        string path,
+        string? pattern = null,
+        string? extension = null,
+        int maxResults = 150)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (!Directory.Exists(fullPath))
+        {
+            throw new DirectoryNotFoundException($"目录不存在: {fullPath}");
+        }
+
+        int cap = Math.Clamp(maxResults, 1, 500);
+        string? fdExe = ProcessJobManager.FindOnPath("fd.exe");
+
+        if (!string.IsNullOrEmpty(fdExe))
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = fdExe,
+                WorkingDirectory = fullPath,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("--color=never");
+            psi.ArgumentList.Add("--max-results");
+            psi.ArgumentList.Add((cap + 1).ToString());
+            if (!string.IsNullOrWhiteSpace(extension))
+            {
+                psi.ArgumentList.Add("-e");
+                psi.ArgumentList.Add(extension.TrimStart('.'));
+            }
+            psi.ArgumentList.Add(string.IsNullOrWhiteSpace(pattern) ? "." : pattern);
+            psi.ArgumentList.Add(fullPath);
+
+            var (stdout, stderr, exitCode) = await RunQuickProcessAsync(psi, 15_000);
+            var files = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => l.TrimEnd('\r'))
+                .ToList();
+            bool truncated = files.Count > cap;
+            if (truncated) files = files.Take(cap).ToList();
+
+            return new
+            {
+                engine = "fd",
+                path = fullPath,
+                count = files.Count,
+                truncated,
+                exitCode,
+                stderr = string.IsNullOrWhiteSpace(stderr) ? null : stderr.Trim(),
+                files,
+            };
+        }
+
+        var results = new List<string>();
+        bool fbTruncated = false;
+        string? extNorm = string.IsNullOrWhiteSpace(extension) ? null : "." + extension.TrimStart('.');
+        foreach (string f in EnumerateSafeFiles(fullPath))
+        {
+            if (extNorm is not null && !f.EndsWith(extNorm, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.IsNullOrWhiteSpace(pattern) && !f.Contains(pattern, StringComparison.OrdinalIgnoreCase)) continue;
+            results.Add(f);
+            if (results.Count >= cap) { fbTruncated = true; break; }
+        }
+
+        return new
+        {
+            engine = "builtin-fallback",
+            path = fullPath,
+            count = results.Count,
+            truncated = fbTruncated,
+            files = results,
+        };
+    }
+
+    private static async Task<(string Stdout, string Stderr, int ExitCode)> RunQuickProcessAsync(ProcessStartInfo psi, int timeoutMs)
+    {
+        using var proc = new Process { StartInfo = psi };
+        proc.Start();
+        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var errTask = proc.StandardError.ReadToEndAsync();
+
+        using var cts = new CancellationTokenSource(timeoutMs);
+        try
+        {
+            await proc.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+        }
+
+        return (await outTask, await errTask, proc.HasExited ? proc.ExitCode : -1);
+    }
+
+    private static IEnumerable<string> EnumerateSafeFiles(string root)
+    {
+        var stack = new Stack<string>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            string dir = stack.Pop();
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(dir); } catch { continue; }
+            foreach (string f in files) yield return f;
+
+            IEnumerable<string> subDirs;
+            try { subDirs = Directory.EnumerateDirectories(dir); } catch { continue; }
+            foreach (string sub in subDirs)
+            {
+                string name = Path.GetFileName(sub);
+                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs") continue;
+                stack.Push(sub);
+            }
+        }
+    }
+}
