@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
+using ComputerMcp.Gateway;
 using ComputerMcp.Gui;
 using ComputerMcp.L1;
 
@@ -40,18 +41,21 @@ public sealed class McpServer
     private readonly Core.AuditLogger _auditLogger;
     private readonly GuiServer _guiServer;
     private readonly HashSet<string> _guiToolNames;
+    private readonly IReadOnlyDictionary<string, IMcpUpstream> _upstreams;
 
     public McpServer(
         ProcessJobManager? jobManager = null,
         WorkspaceRulesInjector? rulesInjector = null,
         Core.AuditLogger? auditLogger = null,
-        GuiServer? guiServer = null)
+        GuiServer? guiServer = null,
+        IReadOnlyDictionary<string, IMcpUpstream>? upstreams = null)
     {
         _jobManager = jobManager ?? new ProcessJobManager();
         _rulesInjector = rulesInjector ?? new WorkspaceRulesInjector();
         _auditLogger = auditLogger ?? new Core.AuditLogger();
         _guiServer = guiServer ?? new GuiServer();
         _guiToolNames = ExtractGuiToolNames(_guiServer);
+        _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
     }
 
     public async Task<JsonObject?> HandleMessageAsync(JsonObject msg, string sessionId = "stdio-default", string origin = "local")
@@ -133,6 +137,16 @@ public sealed class McpServer
                 return guiResp ?? Ok(idNode, MakeTextResult(new { ok = true }));
             }
 
+            // Bridge calls to configured gateway upstreams (/qq, /bb, etc.)
+            if (name == "upstream_call")
+            {
+                JsonObject upResp = await HandleUpstreamCallAsync(idNode, args);
+                sw.Stop();
+                bool upOk = upResp["error"] is null && upResp["result"]?["isError"]?.GetValue<bool>() != true;
+                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, upOk, tier, originOverride: origin);
+                return upResp;
+            }
+
             // L1 tools with automatic session-deduplicated workspace rule injection
             string? contextPath = ExtractContextPath(name, args);
             string? injectedRules = _rulesInjector.CollectNewRulesForPath(sessionId, contextPath);
@@ -149,6 +163,7 @@ public sealed class McpServer
                 "find_files" => await HandleFindFilesAsync(args),
                 "fs_ops" => HandleFsOps(args),
                 "dispatch_worker" => await HandleDispatchWorkerAsync(args),
+                "upstream_tools" => await HandleUpstreamToolsAsync(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
 
@@ -305,6 +320,192 @@ public sealed class McpServer
         return await WorkerTools.DispatchWorkerAsync(workdir, taskSpec, allowedPaths, verifyCmd, channel, timeoutMs, _jobManager);
     }
 
+    private IMcpUpstream ResolveUpstream(string route)
+    {
+        string raw = route.Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            throw new ArgumentException($"route 不能为空（可用路由: {FormatAvailableRoutes()}）");
+        }
+
+        string withSlash = raw.StartsWith('/') ? raw : "/" + raw;
+        if (_upstreams.TryGetValue(withSlash, out IMcpUpstream? matched))
+        {
+            return matched;
+        }
+
+        foreach (IMcpUpstream up in _upstreams.Values)
+        {
+            if (string.Equals(up.Id, raw, StringComparison.OrdinalIgnoreCase))
+            {
+                return up;
+            }
+        }
+
+        throw new ArgumentException($"未找到上游路由: {route}（可用路由: {FormatAvailableRoutes()}）");
+    }
+
+    private string FormatAvailableRoutes()
+    {
+        if (_upstreams.Count == 0) return "无";
+        return string.Join(", ", _upstreams
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => $"{kv.Key.TrimStart('/')} ({kv.Value.Id})"));
+    }
+
+    private async Task<object> HandleUpstreamToolsAsync(JsonObject args)
+    {
+        string? route = GetString(args, "route");
+        if (string.IsNullOrWhiteSpace(route))
+        {
+            var routes = _upstreams
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => new
+                {
+                    route = kv.Key.TrimStart('/'),
+                    path = kv.Key,
+                    id = kv.Value.Id,
+                    mode = kv.Value.Mode,
+                    state = kv.Value.State.ToString().ToLowerInvariant(),
+                    lastError = kv.Value.LastError,
+                })
+                .ToArray();
+            return new { count = routes.Length, routes };
+        }
+
+        IMcpUpstream up = ResolveUpstream(route);
+        var req = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "tools/list",
+            ["params"] = new JsonObject(),
+        };
+        JsonObject? resp = await up.ForwardAsync(req);
+        if (resp?["error"] is JsonNode errNode)
+        {
+            throw new InvalidOperationException($"上游 {up.Id} tools/list 返回错误: {errNode.ToJsonString()}");
+        }
+
+        JsonArray? rawTools = resp?["result"]?["tools"] as JsonArray;
+        int total = rawTools?.Count ?? 0;
+        string? filter = GetString(args, "filter")?.Trim();
+
+        var filtered = new List<JsonObject>();
+        if (rawTools is not null)
+        {
+            foreach (JsonNode? item in rawTools)
+            {
+                if (item is not JsonObject toolObj) continue;
+                if (!string.IsNullOrEmpty(filter))
+                {
+                    string tName = toolObj["name"]?.GetValue<string>() ?? string.Empty;
+                    string tDesc = toolObj["description"]?.GetValue<string>() ?? string.Empty;
+                    if (!tName.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                        && !tDesc.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+                filtered.Add(toolObj);
+            }
+        }
+
+        bool? explicitSchema = args["includeSchema"] is null ? null : GetBool(args, "includeSchema", false);
+        bool emitSchema = explicitSchema ?? (filtered.Count <= 10);
+
+        var toolsOut = new List<object>(filtered.Count);
+        foreach (JsonObject t in filtered)
+        {
+            string tName = t["name"]?.GetValue<string>() ?? string.Empty;
+            string tDesc = t["description"]?.GetValue<string>() ?? string.Empty;
+            if (emitSchema)
+            {
+                toolsOut.Add(new
+                {
+                    name = tName,
+                    description = tDesc,
+                    inputSchema = t["inputSchema"]?.DeepClone(),
+                });
+            }
+            else
+            {
+                toolsOut.Add(new { name = tName, description = tDesc });
+            }
+        }
+
+        return new
+        {
+            route = up.RoutePath.TrimStart('/'),
+            path = up.RoutePath,
+            id = up.Id,
+            total,
+            matched = filtered.Count,
+            includeSchema = emitSchema,
+            tools = toolsOut,
+        };
+    }
+
+    private async Task<JsonObject> HandleUpstreamCallAsync(JsonNode idNode, JsonObject args)
+    {
+        IMcpUpstream up = ResolveUpstream(RequireString(args, "route"));
+        string toolName = RequireString(args, "tool");
+        JsonObject toolArgs = args["arguments"] as JsonObject ?? new JsonObject();
+
+        var fwdReq = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = idNode.DeepClone(),
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = toolName,
+                ["arguments"] = toolArgs.DeepClone(),
+            },
+        };
+
+        JsonObject? resp = await up.ForwardAsync(fwdReq);
+        if (resp is null)
+        {
+            return Ok(idNode, MakeTextResult(new { ok = true, route = up.RoutePath.TrimStart('/'), tool = toolName }));
+        }
+
+        if (resp["error"] is JsonNode errNode)
+        {
+            string errMsg = errNode["message"]?.GetValue<string>() ?? errNode.ToJsonString();
+            return Ok(idNode, new
+            {
+                isError = true,
+                content = new object[]
+                {
+                    new { type = "text", text = $"上游工具调用失败 ({up.Id}/{toolName}): {errMsg}" }
+                }
+            });
+        }
+
+        // Clamp oversized text content blocks to protect model context
+        if (resp["result"]?["content"] is JsonArray contentArr)
+        {
+            foreach (JsonNode? block in contentArr)
+            {
+                if (block is JsonObject blockObj
+                    && string.Equals(blockObj["type"]?.GetValue<string>(), "text", StringComparison.OrdinalIgnoreCase)
+                    && blockObj["text"] is JsonNode textNode)
+                {
+                    string rawText = textNode.GetValue<string>();
+                    if (rawText.Length > MaxTextResultChars)
+                    {
+                        var (clamped, _) = ProcessJobManager.TruncateOutput(rawText, MaxTextResultChars);
+                        blockObj["text"] = clamped;
+                    }
+                }
+            }
+        }
+
+        resp["id"] = idNode.DeepClone();
+        return resp;
+    }
+
     private static object FormatL1Result(object payload, string? injectedRules)
     {
         // Check if payload is a single image from read_file
@@ -357,6 +558,7 @@ public sealed class McpServer
     private string ResolveTier(string toolName) => toolName switch
     {
         "run_cmd" or "job_ctl" or "read_file" or "write_file" or "edit_file" or "list_dir" or "grep_code" or "find_files" or "fs_ops" or "dispatch_worker" => "L1_CLI",
+        "upstream_tools" or "upstream_call" => "UPSTREAM",
         "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" => "L2_UIA",
         "find_icon" => "L3_ICON",
         _ => "L4_VISION",
@@ -368,6 +570,14 @@ public sealed class McpServer
         foreach (var def in GetL1ToolDefinitions())
         {
             all.Add(JsonSerializer.SerializeToNode(def, JsonOpts));
+        }
+
+        if (_upstreams.Count > 0)
+        {
+            foreach (var def in GetUpstreamBridgeToolDefinitions())
+            {
+                all.Add(JsonSerializer.SerializeToNode(def, JsonOpts));
+            }
         }
 
         var guiListReq = new JsonObject
@@ -598,6 +808,45 @@ public sealed class McpServer
             }
         },
     ];
+
+    private object[] GetUpstreamBridgeToolDefinitions()
+    {
+        string routesHint = FormatAvailableRoutes();
+        return
+        [
+            new
+            {
+                name = "upstream_tools",
+                description = $"按需查询网关挂载的上游 MCP 路由及其工具列表（当前可用路由: {routesHint}）。不传 route 时列出所有路由状态；传 route 时返回该路由的工具清单（可用 filter 按名称/描述筛选；结果 <=10 条或 includeSchema=true 时自动附带 inputSchema）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        route = new { type = "string", description = "可选：上游路由名或 ID（如 'qq'、'bb'）；省略时列出全部已挂载路由。" },
+                        filter = new { type = "string", description = "可选：按工具名或描述子串过滤（不区分大小写）。" },
+                        includeSchema = new { type = "boolean", description = "可选：是否强制包含每个工具的 inputSchema（默认在匹配数 <= 10 时自动包含）。" },
+                    }
+                }
+            },
+            new
+            {
+                name = "upstream_call",
+                description = $"调用网关挂载的指定上游 MCP 工具（当前可用路由: {routesHint}）。先用 upstream_tools 查询目标工具名与参数，再通过本工具直接转发执行。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "route", "tool" },
+                    properties = new
+                    {
+                        route = new { type = "string", description = "上游路由名或 ID（如 'qq'、'bb'）。" },
+                        tool = new { type = "string", description = "目标上游工具名称（如 'get_status'）。" },
+                        arguments = new { type = "object", description = "可选：透传给上游工具的参数对象。" },
+                    }
+                }
+            },
+        ];
+    }
 
     private static JsonObject Ok(JsonNode idNode, object result) => new()
     {

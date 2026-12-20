@@ -464,4 +464,114 @@ public sealed class Phase2GatewayTests : IDisposable
             await upApp.StopAsync();
         }
     }
+
+    [Fact]
+    public async Task ComputerRouteBridgesUpstreamsViaUpstreamToolsAndUpstreamCall()
+    {
+        int upstreamPort = GetFreePort();
+        int gatewayPort = GetFreePort();
+
+        var upBuilder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder();
+        upBuilder.WebHost.UseUrls($"http://127.0.0.1:{upstreamPort}");
+        var upApp = upBuilder.Build();
+        upApp.MapPost("/mcp", async (Microsoft.AspNetCore.Http.HttpContext ctx) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            string raw = await reader.ReadToEndAsync();
+            var req = System.Text.Json.Nodes.JsonNode.Parse(raw)?.AsObject();
+            string method = req?["method"]?.GetValue<string>() ?? string.Empty;
+            var id = req?["id"]?.DeepClone() ?? 1;
+
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            if (method == "tools/list")
+            {
+                await ctx.Response.WriteAsync(
+                    "{\"jsonrpc\":\"2.0\",\"id\":" + id.ToJsonString() + ",\"result\":{\"tools\":[" +
+                    "{\"name\":\"get_status\",\"description\":\"Check bot status\",\"inputSchema\":{\"type\":\"object\"}}," +
+                    "{\"name\":\"send_message\",\"description\":\"Send chat message\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"text\"]}}" +
+                    "]}}");
+            }
+            else if (method == "tools/call")
+            {
+                string? calledTool = req?["params"]?["name"]?.GetValue<string>();
+                string? echoText = req?["params"]?["arguments"]?["text"]?.GetValue<string>();
+                await ctx.Response.WriteAsync(
+                    "{\"jsonrpc\":\"2.0\",\"id\":" + id.ToJsonString() + ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"called:" + calledTool + ":" + echoText + "\"}]}}");
+            }
+            else
+            {
+                await ctx.Response.WriteAsync("{\"jsonrpc\":\"2.0\",\"id\":" + id.ToJsonString() + ",\"result\":{}}");
+            }
+        });
+        await upApp.StartAsync();
+
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{gatewayPort}",
+            ExternalUrl = $"http://127.0.0.1:{gatewayPort}",
+            DataDir = Path.Combine(_tempDir, "data-bridge"),
+            AuditLogPath = Path.Combine(_tempDir, "audit-bridge.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes =
+            [
+                new ExternalRouteConfig
+                {
+                    Path = "/qq",
+                    Id = "qq-bot",
+                    Type = "http",
+                    Url = $"http://127.0.0.1:{upstreamPort}/mcp",
+                    Enabled = true,
+                }
+            ],
+        };
+
+        const string staticToken = "gw-bridge-test-token";
+        var host = new McpGatewayHost(cfg, password: "pw", staticBearerToken: staticToken);
+        var gwApp = host.BuildWebApplication();
+        await gwApp.StartAsync();
+
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+
+            // 1. /computer tools/list exposes 25 tools (23 native + 2 upstream bridge tools)
+            var listResp = await client.PostAsync("/computer", new StringContent(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
+            var listJson = System.Text.Json.Nodes.JsonNode.Parse(await listResp.Content.ReadAsStringAsync())!.AsObject();
+            var toolsArr = listJson["result"]!["tools"]!.AsArray();
+            Assert.Equal(25, toolsArr.Count);
+            Assert.Contains(toolsArr, t => t?["name"]?.GetValue<string>() == "upstream_tools");
+            Assert.Contains(toolsArr, t => t?["name"]?.GetValue<string>() == "upstream_call");
+
+            // 2. upstream_tools without route lists configured routes
+            var routesResp = await client.PostAsync("/computer", new StringContent(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_tools\",\"arguments\":{}}}",
+                Encoding.UTF8, "application/json"));
+            string routesBody = await routesResp.Content.ReadAsStringAsync();
+            Assert.Contains("qq-bot", routesBody);
+
+            // 3. upstream_tools with route + filter returns matching tool with schema
+            var filteredResp = await client.PostAsync("/computer", new StringContent(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_tools\",\"arguments\":{\"route\":\"qq\",\"filter\":\"send\"}}}",
+                Encoding.UTF8, "application/json"));
+            string filteredBody = await filteredResp.Content.ReadAsStringAsync();
+            Assert.Contains("send_message", filteredBody);
+            Assert.Contains("inputSchema", filteredBody);
+            Assert.DoesNotContain("get_status", filteredBody);
+
+            // 4. upstream_call forwards tools/call to /qq and returns upstream content directly
+            var callResp = await client.PostAsync("/computer", new StringContent(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_call\",\"arguments\":{\"route\":\"qq\",\"tool\":\"send_message\",\"arguments\":{\"text\":\"hi\"}}}}",
+                Encoding.UTF8, "application/json"));
+            string callBody = await callResp.Content.ReadAsStringAsync();
+            Assert.Contains("called:send_message:hi", callBody);
+        }
+        finally
+        {
+            await gwApp.StopAsync();
+            await upApp.StopAsync();
+        }
+    }
 }

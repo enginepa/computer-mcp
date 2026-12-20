@@ -39,7 +39,6 @@ public sealed class McpGatewayHost
         _config = config;
         _oauth = new OAuthStore(config.DataDir, password, staticBearerToken);
         _auditLogger = new AuditLogger(config.AuditLogPath, serverId: "computer-mcp", origin: "remote");
-        _computerServer = new McpServer(auditLogger: _auditLogger);
 
         foreach (var route in config.Routes.Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Path)))
         {
@@ -50,6 +49,8 @@ public sealed class McpGatewayHost
                 ? new HttpUpstreamHost(route, upAudit)
                 : new StdioUpstreamHost(route, upAudit);
         }
+
+        _computerServer = new McpServer(auditLogger: _auditLogger, upstreams: _upstreams);
     }
 
     public WebApplication BuildWebApplication()
