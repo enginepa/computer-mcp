@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "ComputerMcp Browser Bridge",
+  "version": "0.1.0",
+  "description": "Non-CDP DOM reading & dynamic webpage automation bridge for ComputerMcp (zero chrome.debugger, localhost token-authenticated).",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*",
+    "file://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "ComputerMcp Browser Bridge",
+    "default_popup": "popup.html"
+  }
+}

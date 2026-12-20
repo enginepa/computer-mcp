@@ -30,3 +30,6 @@ data/
 # Internal planning, specs & compliance docs (never commit)
 .local/
 .agents/skills/
+
+# Local runtime token config for browser-bridge extension
+extensions/browser-bridge/extension/local-config.json

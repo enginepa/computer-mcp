@@ -1,0 +1,612 @@
+// ComputerMcp Browser Bridge — Content Script (Zero DOM Pollution, Shadow DOM + SPA Ready)
+
+(() => {
+  if (window.__cmcpBrowserBridgeLoaded) return;
+  window.__cmcpBrowserBridgeLoaded = true;
+
+  const refMap = new Map(); // refId ("b1") -> Element
+  let snapshotVersion = 0;
+
+  const INTERACTIVE_TAGS = new Set([
+    "A",
+    "BUTTON",
+    "INPUT",
+    "TEXTAREA",
+    "SELECT",
+    "OPTION",
+    "SUMMARY",
+    "DETAILS",
+    "LABEL"
+  ]);
+
+  const INTERACTIVE_ROLES = new Set([
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "combobox",
+    "listbox",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "switch",
+    "checkbox",
+    "radio",
+    "slider",
+    "spinbutton",
+    "treeitem"
+  ]);
+
+  function normalizeText(str, maxLen = 100) {
+    if (!str) return "";
+    const cleaned = String(str).replace(/\s+/g, " ").trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    return cleaned.slice(0, maxLen - 1) + "…";
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (!style) return false;
+    if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 1 && rect.height < 1) return false;
+    return true;
+  }
+
+  function isInteractive(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (INTERACTIVE_TAGS.has(tag)) {
+      if (tag === "INPUT" && (el.type || "").toLowerCase() === "hidden") return false;
+      return true;
+    }
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    if (el.isContentEditable) return true;
+    const tabIndex = el.getAttribute("tabindex");
+    if (tabIndex !== null && tabIndex !== "-1") return true;
+    if (typeof el.onclick === "function" || el.hasAttribute("onclick")) return true;
+    const style = window.getComputedStyle(el);
+    if (style && style.cursor === "pointer" && el.childElementCount <= 3) {
+      // Avoid duplicating inner <span>/<mark>/<div> that merely inherit cursor:pointer from an interactive ancestor
+      if (el.parentElement?.closest("a, button, [role='button'], [role='link'], [role='option'], [role='menuitem'], [role='tab'], summary, label")) {
+        return false;
+      }
+      const txt = normalizeText(el.innerText || el.textContent || "", 60);
+      if (txt.length > 0) return true;
+    }
+    return false;
+  }
+
+  // Deep querySelector supporting ">>>" to pierce open Shadow DOM
+  function deepQuerySelector(selector, root = document) {
+    if (!selector) return null;
+    if (selector.includes(">>>")) {
+      const parts = selector.split(">>>").map((s) => s.trim()).filter(Boolean);
+      let current = root;
+      for (const part of parts) {
+        if (!current) return null;
+        const found = current.querySelector(part);
+        if (!found) return null;
+        current = found.shadowRoot || found;
+      }
+      return current instanceof ShadowRoot ? current.host : current;
+    }
+    const direct = root.querySelector(selector);
+    if (direct) return direct;
+    // Fallback: search open shadow roots
+    const queue = [root];
+    while (queue.length > 0) {
+      const node = queue.shift();
+      const all = node.querySelectorAll ? node.querySelectorAll("*") : [];
+      for (const el of all) {
+        if (el.shadowRoot) {
+          const hit = el.shadowRoot.querySelector(selector);
+          if (hit) return hit;
+          queue.push(el.shadowRoot);
+        }
+      }
+    }
+    return null;
+  }
+
+  function collectDeepText(root = document.body, maxChars = 6000) {
+    const chunks = [];
+    let total = 0;
+    const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "TEMPLATE"]);
+
+    function walk(node) {
+      if (!node || total >= maxChars) return;
+      if (node.nodeType === 3) {
+        const t = node.nodeValue.replace(/\s+/g, " ").trim();
+        if (t) {
+          chunks.push(t);
+          total += t.length + 1;
+        }
+        return;
+      }
+      if (node.nodeType === 1) {
+        if (skipTags.has(node.tagName)) return;
+        const style = window.getComputedStyle(node);
+        if (style && (style.display === "none" || style.visibility === "hidden")) return;
+        if (node.shadowRoot) {
+          walk(node.shadowRoot);
+        }
+        if (node.tagName === "IFRAME") {
+          try {
+            if (node.contentDocument?.body) walk(node.contentDocument.body);
+          } catch {
+            // cross-origin iframe
+          }
+          return;
+        }
+      }
+      const children = node.childNodes;
+      if (children) {
+        for (let i = 0; i < children.length && total < maxChars; i++) {
+          walk(children[i]);
+        }
+      }
+    }
+
+    walk(root);
+    const out = chunks.join("\n").trim();
+    return out.length > maxChars ? out.slice(0, maxChars) + "…" : out;
+  }
+
+  function resolveElement({ ref, selector }) {
+    if (ref) {
+      const el = refMap.get(String(ref));
+      if (!el || !el.isConnected) {
+        throw new Error(`元素 ${ref} 已失效或已从 DOM 移除，请重新调用 get_dom_snapshot。`);
+      }
+      return el;
+    }
+    if (selector) {
+      const el = deepQuerySelector(selector, document);
+      if (!el) throw new Error(`未找到匹配选择器 "${selector}" 的元素`);
+      return el;
+    }
+    throw new Error("必须提供 ref 或 selector 参数");
+  }
+
+  function getDomSnapshot(params = {}) {
+    const maxElements = Math.min(Math.max(Number(params.maxElements) || 120, 10), 400);
+    const includeViewportOnly = Boolean(params.includeViewportOnly);
+    const root = params.selector ? deepQuerySelector(params.selector, document) : document.body;
+    if (!root) {
+      throw new Error(`未找到根节点 selector="${params.selector}"`);
+    }
+
+    refMap.clear();
+    snapshotVersion++;
+
+    const lines = [];
+    let count = 0;
+    let shadowRootCount = 0;
+    let iframeCount = 0;
+    let truncated = false;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    function visit(node, inShadow = false, inFrame = false) {
+      if (!node || truncated) return;
+      if (node.nodeType === 1) {
+        const tag = node.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
+
+        if (isInteractive(node) && isElementVisible(node)) {
+          const rect = node.getBoundingClientRect();
+          const inViewport = rect.bottom >= -50 && rect.top <= vh + 50 && rect.right >= -50 && rect.left <= vw + 50;
+          if (!includeViewportOnly || inViewport) {
+            if (count >= maxElements) {
+              truncated = true;
+              return;
+            }
+            const ref = `b${++count}`;
+            refMap.set(ref, node);
+
+            const role = node.getAttribute("role");
+            const type = node.getAttribute("type");
+            const tagDesc = type ? `${tag.toLowerCase()}[${type}]` : role ? `${tag.toLowerCase()}(${role})` : tag.toLowerCase();
+            const label = normalizeText(
+              node.getAttribute("aria-label") ||
+                node.getAttribute("title") ||
+                node.getAttribute("placeholder") ||
+                (tag === "INPUT" || tag === "TEXTAREA" ? "" : node.innerText || node.textContent || ""),
+              80
+            );
+            const extras = [];
+            if (node.id) extras.push(`#${node.id}`);
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+              const val = normalizeText(node.value || "", 60);
+              if (val) extras.push(`val="${val}"`);
+              if (type === "checkbox" || type === "radio") extras.push(node.checked ? "checked" : "unchecked");
+            }
+            if (node.disabled || node.getAttribute("aria-disabled") === "true") extras.push("disabled");
+            if (node.getAttribute("aria-expanded") !== null) extras.push(`expanded=${node.getAttribute("aria-expanded")}`);
+            if (node.getAttribute("aria-selected") === "true") extras.push("selected");
+            if (tag === "A" && node.getAttribute("href")) {
+              extras.push(`href="${normalizeText(node.getAttribute("href"), 50)}"`);
+            }
+            if (inShadow) extras.push("shadow");
+            if (inFrame) extras.push("iframe");
+
+            const cx = Math.round(rect.left + rect.width / 2);
+            const cy = Math.round(rect.top + rect.height / 2);
+            const extraStr = extras.length ? " " + extras.join(" ") : "";
+            lines.push(`[${ref}] ${tagDesc} "${label}" (${cx},${cy})${extraStr}`);
+          }
+        }
+
+        if (node.shadowRoot) {
+          shadowRootCount++;
+          visit(node.shadowRoot, true, inFrame);
+        }
+
+        if (tag === "IFRAME") {
+          try {
+            if (node.contentDocument?.body) {
+              iframeCount++;
+              visit(node.contentDocument.body, inShadow, true);
+            }
+          } catch {
+            // cross-origin iframe
+          }
+          return;
+        }
+      }
+
+      const children = node.children || node.childNodes;
+      if (children) {
+        for (let i = 0; i < children.length && !truncated; i++) {
+          if (children[i].nodeType === 1) {
+            visit(children[i], inShadow, inFrame);
+          }
+        }
+      }
+    }
+
+    visit(root, false, false);
+
+    const header =
+      `# domSnapshot=d${snapshotVersion} url="${location.href}" title="${normalizeText(document.title, 80)}" ` +
+      `viewport=${vw}x${vh} scroll=${Math.round(window.scrollX)},${Math.round(window.scrollY)} ` +
+      `elements=${count} shadowRoots=${shadowRootCount} iframes=${iframeCount} truncated=${truncated}`;
+
+    const result = {
+      snapshotVersion,
+      url: location.href,
+      title: document.title,
+      elements: count,
+      shadowRoots: shadowRootCount,
+      iframes: iframeCount,
+      truncated,
+      snapshot: header + "\n" + lines.join("\n")
+    };
+
+    if (params.includeTextSummary) {
+      result.textSummary = collectDeepText(root, 1200);
+    }
+
+    return result;
+  }
+
+  function clickElement(params = {}) {
+    const el = resolveElement(params);
+    el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0 };
+
+    if (typeof el.focus === "function") el.focus({ preventScroll: true });
+    el.dispatchEvent(new PointerEvent("pointerdown", opts));
+    el.dispatchEvent(new MouseEvent("mousedown", opts));
+    el.dispatchEvent(new PointerEvent("pointerup", opts));
+    el.dispatchEvent(new MouseEvent("mouseup", opts));
+    el.click();
+
+    if (params.doubleClick) {
+      el.dispatchEvent(new MouseEvent("dblclick", opts));
+    }
+
+    return {
+      clicked: true,
+      tag: el.tagName.toLowerCase(),
+      text: normalizeText(el.innerText || el.textContent || el.getAttribute("aria-label") || "", 60),
+      url: location.href
+    };
+  }
+
+  function setNativeValue(el, value) {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : el instanceof HTMLInputElement
+          ? HTMLInputElement.prototype
+          : null;
+    const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
+    if (setter) {
+      setter.call(el, value);
+    } else {
+      el.value = value;
+    }
+  }
+
+  function typeIntoElement(params = {}) {
+    const el = resolveElement(params);
+    const text = String(params.text ?? "");
+    const clearFirst = params.clearFirst !== false;
+
+    el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    el.focus({ preventScroll: true });
+
+    if (el.isContentEditable) {
+      if (clearFirst) {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand("delete", false);
+      }
+      document.execCommand("insertText", false, text);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: text, inputType: "insertText" }));
+    } else {
+      const nextVal = clearFirst ? text : String(el.value || "") + text;
+      setNativeValue(el, nextVal);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: text, inputType: "insertText" }));
+      el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    }
+
+    if (params.submit) {
+      const keyOpts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+      el.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
+      el.dispatchEvent(new KeyboardEvent("keypress", keyOpts));
+      el.dispatchEvent(new KeyboardEvent("keyup", keyOpts));
+      if (el.form && typeof el.form.requestSubmit === "function") {
+        try {
+          el.form.requestSubmit();
+        } catch {
+          // ignore if form submission prevented
+        }
+      }
+    }
+
+    return {
+      typed: true,
+      tag: el.tagName.toLowerCase(),
+      value: el.isContentEditable ? normalizeText(el.innerText || "", 80) : normalizeText(el.value || "", 80),
+      submitted: Boolean(params.submit)
+    };
+  }
+
+  function selectOption(params = {}) {
+    const el = resolveElement(params);
+    if (el.tagName !== "SELECT") {
+      throw new Error(`目标元素不是 <select>，实际为 <${el.tagName.toLowerCase()}>`);
+    }
+    let matched = null;
+    for (const opt of el.options) {
+      if (params.value !== undefined && opt.value === String(params.value)) {
+        matched = opt;
+        break;
+      }
+      if (params.label !== undefined && normalizeText(opt.textContent, 100) === String(params.label).trim()) {
+        matched = opt;
+        break;
+      }
+    }
+    if (!matched) {
+      throw new Error(`未找到匹配选项 value=${params.value ?? ""} label=${params.label ?? ""}`);
+    }
+    el.value = matched.value;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return { selected: true, value: matched.value, label: normalizeText(matched.textContent, 80) };
+  }
+
+  function pressKey(params = {}) {
+    const key = String(params.key || "");
+    if (!key) throw new Error("缺少 key 参数");
+    const target = params.ref || params.selector ? resolveElement(params) : document.activeElement || document.body;
+    if (typeof target.focus === "function") target.focus({ preventScroll: true });
+    const opts = { key, code: key, bubbles: true, cancelable: true, composed: true };
+    target.dispatchEvent(new KeyboardEvent("keydown", opts));
+    target.dispatchEvent(new KeyboardEvent("keypress", opts));
+    target.dispatchEvent(new KeyboardEvent("keyup", opts));
+    return { pressed: true, key, targetTag: target.tagName?.toLowerCase() || "document" };
+  }
+
+  function scrollPage(params = {}) {
+    const target = params.ref || params.selector ? resolveElement(params) : null;
+    if (target) {
+      if (params.toBottom) target.scrollTop = target.scrollHeight;
+      else if (params.toTop) target.scrollTop = 0;
+      else target.scrollBy(Number(params.deltaX) || 0, Number(params.deltaY ?? 600));
+      target.dispatchEvent(new Event("scroll", { bubbles: false }));
+      return {
+        scrolled: true,
+        target: target.tagName.toLowerCase(),
+        scrollTop: Math.round(target.scrollTop),
+        scrollHeight: Math.round(target.scrollHeight)
+      };
+    }
+    if (params.toBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+    else if (params.toTop) window.scrollTo(0, 0);
+    else window.scrollBy(Number(params.deltaX) || 0, Number(params.deltaY ?? 600));
+    window.dispatchEvent(new Event("scroll"));
+    return {
+      scrolled: true,
+      scrollX: Math.round(window.scrollX),
+      scrollY: Math.round(window.scrollY),
+      scrollHeight: Math.round(document.documentElement.scrollHeight)
+    };
+  }
+
+  function waitForCondition(params = {}) {
+    const timeoutMs = Math.min(Math.max(Number(params.timeoutMs) || 10000, 200), 30000);
+    const state = params.state || "visible";
+    const idleMs = Number(params.idleMs) || 0;
+    const startTime = Date.now();
+
+    function checkPrimaryCondition() {
+      if (params.urlContains && !location.href.includes(params.urlContains)) {
+        return false;
+      }
+      if (params.selector) {
+        const el = deepQuerySelector(params.selector, document);
+        if (state === "attached" && !el) return false;
+        if (state === "visible" && (!el || !isElementVisible(el))) return false;
+        if (state === "detached" && el) return false;
+        if (state === "hidden" && el && isElementVisible(el)) return false;
+      }
+      if (params.text || params.goneText) {
+        const fullText = collectDeepText(document.body, 25000);
+        const compact = fullText.replace(/\s+/g, "");
+        if (params.text) {
+          const needle = String(params.text);
+          if (!fullText.includes(needle) && !compact.includes(needle.replace(/\s+/g, ""))) return false;
+        }
+        if (params.goneText) {
+          const gone = String(params.goneText);
+          if (fullText.includes(gone) || compact.includes(gone.replace(/\s+/g, ""))) return false;
+        }
+      }
+      return true;
+    }
+
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      let idleTimer = null;
+      let pollTimer = null;
+      let observer = null;
+
+      const cleanup = () => {
+        finished = true;
+        if (idleTimer) clearTimeout(idleTimer);
+        if (pollTimer) clearInterval(pollTimer);
+        if (observer) observer.disconnect();
+        clearTimeout(timeoutTimer);
+      };
+
+      const succeed = (reason) => {
+        if (finished) return;
+        cleanup();
+        resolve({
+          matched: true,
+          reason,
+          elapsedMs: Date.now() - startTime,
+          url: location.href,
+          title: document.title
+        });
+      };
+
+      const evaluate = (fromMutation = false) => {
+        if (finished) return;
+        if (!checkPrimaryCondition()) {
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
+          return;
+        }
+        if (idleMs > 0) {
+          if (fromMutation && idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
+          if (!idleTimer) {
+            idleTimer = setTimeout(() => succeed("condition_and_idle"), idleMs);
+          }
+        } else {
+          succeed("condition_matched");
+        }
+      };
+
+      observer = new MutationObserver(() => evaluate(true));
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true
+      });
+
+      // Fallback interval for URL/SPA pushState or Shadow DOM mutations (does NOT reset idleTimer)
+      pollTimer = setInterval(() => evaluate(false), 150);
+
+      const timeoutTimer = setTimeout(() => {
+        if (finished) return;
+        cleanup();
+        reject(new Error(`wait_for 超时 (${timeoutMs}ms)，当前 URL: ${location.href}`));
+      }, timeoutMs);
+
+      evaluate(false);
+    });
+  }
+
+  function getTextContent(params = {}) {
+    const maxChars = Math.min(Math.max(Number(params.maxChars) || 6000, 100), 30000);
+    const root = params.ref || params.selector ? resolveElement(params) : document.body;
+    const text = collectDeepText(root, maxChars);
+    return {
+      url: location.href,
+      title: document.title,
+      length: text.length,
+      text
+    };
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.__cmcp) return false;
+    if (msg.action === "__ping") {
+      sendResponse({ ok: true });
+      return true;
+    }
+
+    (async () => {
+      try {
+        let data;
+        switch (msg.action) {
+          case "get_dom_snapshot":
+            data = getDomSnapshot(msg.params);
+            break;
+          case "click":
+            data = clickElement(msg.params);
+            break;
+          case "type":
+            data = typeIntoElement(msg.params);
+            break;
+          case "select_option":
+            data = selectOption(msg.params);
+            break;
+          case "press_key":
+            data = pressKey(msg.params);
+            break;
+          case "scroll":
+            data = scrollPage(msg.params);
+            break;
+          case "wait_for":
+            data = await waitForCondition(msg.params);
+            break;
+          case "get_text":
+            data = getTextContent(msg.params);
+            break;
+          default:
+            throw new Error(`未知 content 动作: ${msg.action}`);
+        }
+        sendResponse({ ok: true, data });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err?.message || err) });
+      }
+    })();
+
+    return true;
+  });
+})();

@@ -1596,7 +1596,30 @@ public sealed class GuiServer
                                         "key_press",
                                         "wait_ms"
                                     }
-                                }
+                                },
+                                hwnd = new { type = "integer", description = "focus_window: 目标窗口 HWND。" },
+                                titleContains = new { type = "string", description = "focus_window: 窗口标题或进程名子串。" },
+                                elementId = new { type = "string", description = "click_element / type_into_element: 快照元素短 ID（如 '1' 或 'O1'）。" },
+                                snapshotId = new { type = "string", description = "click_element / type_into_element: 可选快照版本号。" },
+                                button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "click_element / mouse_click: 鼠标按键。" },
+                                doubleClick = new { type = "boolean", description = "click_element / mouse_click: 是否双击。" },
+                                autoRefocus = new { type = "boolean", description = "click_element / type_into_element: 前台窗口变化时自动置前重试。" },
+                                verifyVisualChange = new { type = "boolean", description = "click_element / mouse_click: 是否校验点击前后像素变化。" },
+                                x = new { type = "integer", description = "mouse_click / mouse_scroll: 物理像素 X 坐标。" },
+                                y = new { type = "integer", description = "mouse_click / mouse_scroll: 物理像素 Y 坐标。" },
+                                startX = new { type = "integer", description = "mouse_drag: 起点 X 坐标。" },
+                                startY = new { type = "integer", description = "mouse_drag: 起点 Y 坐标。" },
+                                endX = new { type = "integer", description = "mouse_drag: 终点 X 坐标。" },
+                                endY = new { type = "integer", description = "mouse_drag: 终点 Y 坐标。" },
+                                deltaX = new { type = "integer", description = "mouse_scroll: 水平滚动量。" },
+                                deltaY = new { type = "integer", description = "mouse_scroll: 垂直滚动量（正向上、负向下）。" },
+                                text = new { type = "string", description = "type_into_element / type_text: 输入文本。" },
+                                mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, description = "type_into_element / type_text: 输入模式。" },
+                                clearFirst = new { type = "boolean", description = "type_into_element: 是否先全选清空。" },
+                                submit = new { type = "boolean", description = "type_into_element: 末尾是否发送 Enter。" },
+                                key = new { type = "string", description = "key_press: 按键或热键组合（如 'ctrl+c'、'enter'）。" },
+                                keys = new { type = "array", items = new { type = "string" }, description = "key_press: 组合键数组。" },
+                                milliseconds = new { type = "integer", description = "wait_ms: 等待毫秒数（10-30000）。" }
                             }
                         }
                     },

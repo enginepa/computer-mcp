@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>ComputerMcp Browser Bridge</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      background: #111827;
+      color: #f3f4f6;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 10px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .ok { background: #166534; color: #dcfce7; }
+    .warn { background: #92400e; color: #fef3c7; }
+    .err { background: #991b1b; color: #fee2e2; }
+    .row { margin-bottom: 10px; }
+    label { display: block; font-size: 12px; color: #9ca3af; margin-bottom: 4px; }
+    input[type="text"], input[type="password"], input[type="number"], textarea {
+      width: 100%;
+      box-sizing: border-box;
+      background: #1f2937;
+      border: 1px solid #374151;
+      border-radius: 6px;
+      color: #f9fafb;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-family: Consolas, monospace;
+    }
+    textarea { min-height: 70px; resize: vertical; }
+    .toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .actions { display: flex; gap: 8px; margin-top: 10px; }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border: none;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .primary { background: #2563eb; color: white; }
+    .secondary { background: #374151; color: #e5e7eb; }
+    .hint { font-size: 11px; color: #9ca3af; margin-top: 8px; line-height: 1.4; }
+    .error-box { color: #fca5a5; font-size: 11px; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>ComputerMcp Bridge</span>
+    <span id="statusBadge" class="badge warn">检测中</span>
+  </h1>
+  <div id="errorBox" class="error-box"></div>
+
+  <div class="toggle">
+    <input type="checkbox" id="enabled" />
+    <label for="enabled" style="margin:0;color:#e5e7eb;">启用本机 DOM 桥接（无 CDP）</label>
+  </div>
+
+  <div class="row">
+    <label for="port">本机桥接端口 (127.0.0.1)</label>
+    <input type="number" id="port" min="1024" max="65535" />
+  </div>
+
+  <div class="row">
+    <label for="token">认证 Token（来自 %LOCALAPPDATA%\ComputerMcp\browser-bridge\token.json）</label>
+    <input type="password" id="token" placeholder="粘贴 64 位随机 Token" />
+  </div>
+
+  <div class="row">
+    <label for="denylist">敏感域名黑名单（每行一个域名）</label>
+    <textarea id="denylist"></textarea>
+  </div>
+
+  <div class="actions">
+    <button id="saveBtn" class="primary">保存并连接</button>
+    <button id="reconnectBtn" class="secondary">重连</button>
+  </div>
+
+  <div class="hint">
+    安全模式：零 chrome.debugger / 零远程调试端口，仅允许扩展 Origin 与随机 Token 连接本机。
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
