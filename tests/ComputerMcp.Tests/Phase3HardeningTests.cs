@@ -20,25 +20,26 @@ public sealed class Phase3HardeningTests
         Assert.True(palette.Primary.R + palette.Primary.G + palette.Primary.B > 350);
 
         // Verify exact mathematical continuity at the Top/Left corner seam (y = thickness - 1 vs y = thickness)
-        const int t = 36;
+        int t = EdgeGlowOverlay.ResolveStripThickness(1920, 1080);
+        Assert.InRange(t, 44, 72);
         double dTopSeam = EdgeGlowOverlay.ComputeCornerContinuousDistance(10, t - 1, 1920, 1080, t);
         double dLeftSeam = EdgeGlowOverlay.ComputeCornerContinuousDistance(10, t, 1920, 1080, t);
         Assert.True(Math.Abs(dTopSeam - dLeftSeam) < 0.05, $"Corner seam discontinuity: {dTopSeam} vs {dLeftSeam}");
 
-        // Verify multi-hue aurora spectrum produces distinct high-contrast colors around perimeter
-        var c0 = EdgeGlowOverlay.SampleAuroraColor(0.0, phase: 0.0);
-        var c1 = EdgeGlowOverlay.SampleAuroraColor(0.5, phase: 0.0);
-        int colorDelta = Math.Abs(c0.R - c1.R) + Math.Abs(c0.G - c1.G) + Math.Abs(c0.B - c1.B);
-        Assert.True(colorDelta > 120, $"Expected high-contrast aurora colors, got delta={colorDelta}");
+        // Verify DWM-accent luminous flow visibly modulates brightness between trough and crest
+        var trough = EdgeGlowOverlay.SampleAccentFlowColor(0.0, phase: 0.0, palette, energy: 0.25);
+        var crest = EdgeGlowOverlay.SampleAccentFlowColor(0.25, phase: 0.0, palette, energy: 1.0);
+        int lumDelta = (crest.R + crest.G + crest.B) - (trough.R + trough.G + trough.B);
+        Assert.True(lumDelta > 60, $"Expected visible crest luminance boost, got delta={lumDelta}");
 
         int[] pixels = EdgeGlowOverlay.BuildStripPixels(0, 0, 120, t, 1920, 1080, t, palette, phase: 0.5, masterScale: 1.0);
         Assert.Equal(120 * t, pixels.Length);
         uint outerPixel = unchecked((uint)pixels[60]);
         uint innerPixel = unchecked((uint)pixels[(t - 1) * 120 + 60]);
-        uint cornerInterior = unchecked((uint)pixels[12 * 120 + 12]);
-        Assert.True((outerPixel >> 24) > 220, "Outer rim should be strongly visible");
+        uint cornerInterior = unchecked((uint)pixels[20 * 120 + 20]);
+        Assert.True((outerPixel >> 24) > 130, "Outer ambient glow should be clearly visible");
         Assert.True((innerPixel >> 24) < 15, "Inner halo edge should feather near zero");
-        Assert.True((cornerInterior >> 24) < 120, "Corner interior (12,12) must not form a solid opaque wedge");
+        Assert.True((cornerInterior >> 24) < 120, "Corner interior (20,20) must not form a solid opaque wedge");
     }
 
     [Fact]

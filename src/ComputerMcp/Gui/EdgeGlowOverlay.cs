@@ -7,10 +7,10 @@ using Microsoft.Win32;
 namespace ComputerMcp.Gui;
 
 /// <summary>
-/// Clean-room Windows liquid-aurora edge-glow overlay and user input watchdog.
-/// - Renders 4 non-overlapping click-through, non-activating, topmost layered edge strips.
-/// - Animates a ~50 FPS clockwise multi-hue aurora spectrum with traveling liquid-width waves
-///   and clean 90-degree mitered corners (no solid corner blocks, no seam discontinuities).
+/// Clean-room Windows DWM accent-color ambient edge-glow overlay and user input watchdog.
+/// - Reads live Windows DWM accent color (HKCU\Software\Microsoft\Windows\DWM\AccentColor -> DwmGetColorizationColor -> fallback #0078D4).
+/// - Renders 4 non-overlapping click-through, non-activating, topmost layered edge strips with
+///   resolution-adaptive soft wide bloom (~44-72px) and cohesive DWM-accent luminous marquee flow (~50 FPS).
 /// - Detects recent physical user mouse/keyboard activity via GetLastInputInfo to yield control (ERR_USER_CONTROL).
 /// </summary>
 public static class UserInputWatchdog
@@ -79,9 +79,6 @@ public static class UserInputWatchdog
 
 public static class EdgeGlowOverlay
 {
-    private const int MaxStripThickness = 36;
-    private const byte HaloPeakAlpha = 215;
-    private const byte RimPeakAlpha = 255;
     private const uint WsPopup = 0x80000000;
     private const uint WsExLayered = 0x00080000;
     private const uint WsExTransparent = 0x00000020;
@@ -98,20 +95,7 @@ public static class EdgeGlowOverlay
     private const uint WmAppPulse = 0x8000 + 1;
     private const uint WmTimer = 0x0113;
     private const nuint AnimTimerId = 1;
-    private const uint AnimIntervalMs = 20; // ~50 FPS smooth liquid marquee
-
-    // High-contrast cyclic aurora spectrum (Cyan -> Azure -> Violet -> Magenta -> Coral -> Rose -> Indigo -> Cyan)
-    // Carefully ordered so every adjacent blend stays luminous with zero muddy green/gray transitions.
-    private static readonly (double R, double G, double B)[] AuroraStops =
-    [
-        (0.0, 229.0, 255.0),   // Electric Cyan
-        (48.0, 132.0, 255.0),  // Vivid Azure
-        (158.0, 78.0, 255.0),  // Luminous Violet
-        (255.0, 48.0, 150.0),  // Neon Magenta
-        (255.0, 122.0, 62.0),  // Warm Sunset Coral
-        (255.0, 74.0, 178.0),  // Hot Rose
-        (92.0, 118.0, 255.0),  // Indigo Bridge
-    ];
+    private const uint AnimIntervalMs = 20; // ~50 FPS smooth ambient glide
 
     private static readonly bool Enabled = ParseEnabled();
     private static readonly object StartLock = new();
@@ -119,9 +103,10 @@ public static class EdgeGlowOverlay
     private static bool _started;
 
     internal readonly record struct GlowPalette(
+        (byte R, byte G, byte B) DeepAccent,
         (byte R, byte G, byte B) Primary,
-        (byte R, byte G, byte B) Cool,
-        (byte R, byte G, byte B) Warm);
+        (byte R, byte G, byte B) CoolShimmer,
+        (byte R, byte G, byte B) BrightCore);
 
     private static bool ParseEnabled()
     {
@@ -174,19 +159,20 @@ public static class EdgeGlowOverlay
     }
 
     /// <summary>
-    /// Boosts dark or muted Windows accent colors into a luminous neon range and derives
-    /// harmonious cool/warm companion stops.
+    /// Derives a cohesive monochromatic + cool-analogous luminous palette strictly anchored
+    /// to the live Windows DWM accent hue (boosting dark accents into soft ambient glow range).
     /// </summary>
     internal static GlowPalette DeriveLuminousPalette((byte R, byte G, byte B) accent)
     {
         var (h, s, l) = RgbToHsl(accent.R, accent.G, accent.B);
-        double sat = Math.Clamp(Math.Max(s, 0.88), 0.88, 1.0);
-        double lit = Math.Clamp(l < 0.56 ? 0.62 : l, 0.58, 0.70);
+        double baseSat = Math.Clamp(Math.Max(s, 0.76), 0.76, 0.92);
+        double primaryLit = Math.Clamp(l < 0.52 ? 0.60 : l, 0.56, 0.66);
 
-        var primary = HslToRgb(h, sat, lit);
-        var cool = HslToRgb((h + 324.0) % 360.0, Math.Min(1.0, sat + 0.05), Math.Min(0.72, lit + 0.04));
-        var warm = HslToRgb((h + 44.0) % 360.0, Math.Min(1.0, sat + 0.05), Math.Min(0.72, lit + 0.03));
-        return new GlowPalette(primary, cool, warm);
+        var deep = HslToRgb(h, baseSat, Math.Max(0.46, primaryLit - 0.12));
+        var primary = HslToRgb(h, Math.Min(0.96, baseSat + 0.08), primaryLit);
+        var coolShimmer = HslToRgb((h + 338.0) % 360.0, Math.Min(0.95, baseSat + 0.06), Math.Min(0.76, primaryLit + 0.12));
+        var brightCore = HslToRgb((h + 12.0) % 360.0, Math.Clamp(baseSat * 0.85, 0.65, 0.85), 0.86);
+        return new GlowPalette(deep, primary, coolShimmer, brightCore);
     }
 
     private static (double H, double S, double L) RgbToHsl(byte rByte, byte gByte, byte bByte)
@@ -270,10 +256,11 @@ public static class EdgeGlowOverlay
                     int holdMs = (int)Math.Clamp((long)msg.wParam, 200, 15000);
                     lastW = GetSystemMetrics(SmCxScreen);
                     lastH = GetSystemMetrics(SmCyScreen);
+                    palette = DeriveLuminousPalette(ResolveSystemAccentColor());
 
                     if (!visible)
                     {
-                        currentOpacity = 0.35; // smooth rapid fade-in
+                        currentOpacity = 0.28; // gentle silky fade-in
                         RenderAllStrips(strips, buffers, lastW, lastH, palette, phase, currentOpacity);
                         foreach (IntPtr hwnd in strips)
                         {
@@ -291,21 +278,21 @@ public static class EdgeGlowOverlay
                 {
                     if (!visible) continue;
                     long now = Environment.TickCount64;
-                    // ~0.011 per 20ms frame => ~0.55 full perimeter revolutions/sec for brisk flowing marquee
-                    phase += 0.011;
+                    // ~0.0062 per 20ms frame => calm ~3.2s per full clockwise revolution
+                    phase += 0.0062;
                     if (phase > 1000.0) phase -= 1000.0;
 
                     if (now < hideDeadlineMs)
                     {
                         if (currentOpacity < 1.0)
                         {
-                            currentOpacity = Math.Min(1.0, currentOpacity + 0.12);
+                            currentOpacity = Math.Min(1.0, currentOpacity + 0.09);
                         }
                         RenderAllStrips(strips, buffers, lastW, lastH, palette, phase, currentOpacity);
                     }
                     else
                     {
-                        currentOpacity -= 0.045; // ~440ms smooth fade-out
+                        currentOpacity -= 0.038; // ~520ms silky fade-out
                         if (currentOpacity <= 0.0)
                         {
                             currentOpacity = 0.0;
@@ -354,6 +341,12 @@ public static class EdgeGlowOverlay
         return hwnds;
     }
 
+    internal static int ResolveStripThickness(int screenW, int screenH)
+    {
+        int adaptive = Math.Clamp(screenH / 18, 44, 72);
+        return Math.Min(adaptive, Math.Min(screenW / 4, screenH / 4));
+    }
+
     private static void RenderAllStrips(
         IntPtr[] strips,
         int[]?[] buffers,
@@ -364,7 +357,7 @@ public static class EdgeGlowOverlay
         double masterScale)
     {
         if (screenW <= 0 || screenH <= 0) return;
-        int t = Math.Min(MaxStripThickness, Math.Min(screenW / 4, screenH / 4));
+        int t = ResolveStripThickness(screenW, screenH);
         if (t <= 2) return;
 
         // 4 non-overlapping strips:
@@ -421,29 +414,30 @@ public static class EdgeGlowOverlay
         return t - Math.Floor(t);
     }
 
-    internal static (byte R, byte G, byte B) SampleAuroraColor(double tPerim, double phase)
+    internal static (byte R, byte G, byte B) SampleAccentFlowColor(double tPerim, double phase, GlowPalette palette, double energy)
     {
-        // Shift spectrum clockwise around perimeter
-        double pos = tPerim - phase * 0.85;
-        pos -= Math.Floor(pos);
+        // Smooth analogous shimmer wave anchored strictly to the Windows DWM accent palette
+        double shimmer = 0.5 + 0.5 * Math.Sin((tPerim * 2.0 - phase * 1.15) * Math.PI * 2.0);
+        // Base blends DeepAccent -> Primary -> CoolShimmer
+        double br = palette.DeepAccent.R + (palette.Primary.R - palette.DeepAccent.R) * (0.45 + 0.55 * energy);
+        double bg = palette.DeepAccent.G + (palette.Primary.G - palette.DeepAccent.G) * (0.45 + 0.55 * energy);
+        double bb = palette.DeepAccent.B + (palette.Primary.B - palette.DeepAccent.B) * (0.45 + 0.55 * energy);
 
-        int count = AuroraStops.Length;
-        double scaled = pos * count;
-        int idx0 = (int)scaled % count;
-        int idx1 = (idx0 + 1) % count;
-        double frac = scaled - Math.Floor(scaled);
-        // Smoothstep interpolation between color stops
-        double smooth = frac * frac * (3.0 - 2.0 * frac);
+        double coolMix = shimmer * 0.42;
+        br += (palette.CoolShimmer.R - br) * coolMix;
+        bg += (palette.CoolShimmer.G - bg) * coolMix;
+        bb += (palette.CoolShimmer.B - bb) * coolMix;
 
-        var c0 = AuroraStops[idx0];
-        var c1 = AuroraStops[idx1];
-        double r = c0.R + (c1.R - c0.R) * smooth;
-        double g = c0.G + (c1.G - c0.G) * smooth;
-        double b = c0.B + (c1.B - c0.B) * smooth;
+        // Luminous traveling crest shifts gently toward BrightCore (soft accent-tinted white)
+        double crestLift = Math.Pow(Math.Clamp((energy - 0.35) / 0.65, 0.0, 1.0), 1.6) * 0.58;
+        br += (palette.BrightCore.R - br) * crestLift;
+        bg += (palette.BrightCore.G - bg) * crestLift;
+        bb += (palette.BrightCore.B - bb) * crestLift;
+
         return (
-            (byte)Math.Clamp((int)Math.Round(r), 0, 255),
-            (byte)Math.Clamp((int)Math.Round(g), 0, 255),
-            (byte)Math.Clamp((int)Math.Round(b), 0, 255));
+            (byte)Math.Clamp((int)Math.Round(br), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(bg), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(bb), 0, 255));
     }
 
     internal static int[] BuildStripPixels(
@@ -466,8 +460,6 @@ public static class EdgeGlowOverlay
         double clampedScale = Math.Clamp(masterScale, 0.0, 1.0);
         const double twoPi = Math.PI * 2.0;
 
-        // Precompute 1D color + liquid-wave thickness along the main axis of the strip
-        // (and refine corner pixels via exact per-pixel perimeter T for seamless corner flow).
         bool horizontal = width >= height;
         int mainLen = horizontal ? width : height;
         var axisColors = new (byte R, byte G, byte B)[mainLen];
@@ -479,7 +471,7 @@ public static class EdgeGlowOverlay
             int sxEdge = horizontal ? offsetX + i : (offsetX == 0 ? 0 : screenW - 1);
             int syEdge = horizontal ? (offsetY == 0 ? 0 : screenH - 1) : offsetY + i;
             double tPerim = ComputePerimeterT(sxEdge, syEdge, screenW, screenH);
-            ComputeWaveAtPerimeter(tPerim, phase, thickness, twoPi, out var col, out double localThick, out double energy);
+            ComputeWaveAtPerimeter(tPerim, phase, thickness, palette, twoPi, out var col, out double localThick, out double energy);
             axisColors[i] = col;
             axisThickness[i] = localThick;
             axisEnergy[i] = energy;
@@ -501,12 +493,11 @@ public static class EdgeGlowOverlay
                 double localThick;
                 double energy;
 
-                // In corner squares (both dxMin < thickness && dyMin < thickness), sample exact
-                // per-pixel perimeter T so color & wave thickness flow seamlessly across y=T / y=H-T.
+                // In corner squares, sample exact per-pixel perimeter T for seamless corner flow
                 if (dxMin < thickness && dyMin < thickness)
                 {
                     double tPerim = ComputePerimeterT(sx, sy, screenW, screenH);
-                    ComputeWaveAtPerimeter(tPerim, phase, thickness, twoPi, out col, out localThick, out energy);
+                    ComputeWaveAtPerimeter(tPerim, phase, thickness, palette, twoPi, out col, out localThick, out energy);
                 }
                 else
                 {
@@ -523,14 +514,14 @@ public static class EdgeGlowOverlay
                     continue;
                 }
 
-                // Soft liquid halo + crisp luminous 2.5px outer light tube
+                // Wide, silky ambient glass-bloom diffusion (no harsh 2px laser wire)
                 double invU = 1.0 - u;
-                double halo = invU * invU * invU; // cubic smooth feathering -> silky inward fade
-                double rim = d <= 4.5 ? Math.Exp(-(d * d) / 4.2) : 0.0;
+                double halo = Math.Pow(invU, 1.75);
+                double softBezel = d <= 16.0 ? Math.Exp(-(d * d) / 30.0) : 0.0;
                 double combinedAlpha = Math.Min(
                     1.0,
-                    (HaloPeakAlpha / 255.0) * halo * (0.65 + 0.35 * energy) +
-                    (RimPeakAlpha / 255.0) * rim * (0.72 + 0.28 * energy));
+                    0.74 * halo * (0.42 + 0.58 * energy) +
+                    0.30 * softBezel * (0.35 + 0.65 * energy));
 
                 byte a = (byte)Math.Clamp((int)Math.Round(combinedAlpha * clampedScale * 255.0), 0, 255);
                 if (a == 0)
@@ -539,11 +530,11 @@ public static class EdgeGlowOverlay
                     continue;
                 }
 
-                // Subtle white-hot core on the outermost 2px rim where wave crests pass
-                double whiteMix = rim * (0.28 + 0.26 * energy);
-                double cr = col.R + (255.0 - col.R) * whiteMix;
-                double cg = col.G + (255.0 - col.G) * whiteMix;
-                double cb = col.B + (255.0 - col.B) * whiteMix;
+                // Gentle inner-bezel highlight on passing crests
+                double highlightMix = softBezel * energy * 0.24;
+                double cr = col.R + (255.0 - col.R) * highlightMix;
+                double cg = col.G + (255.0 - col.G) * highlightMix;
+                double cb = col.B + (255.0 - col.B) * highlightMix;
 
                 // Premultiplied BGRA for UpdateLayeredWindow (AC_SRC_ALPHA)
                 byte pr = (byte)Math.Clamp((int)Math.Round((cr * a) / 255.0), 0, 255);
@@ -561,20 +552,20 @@ public static class EdgeGlowOverlay
         double tPerim,
         double phase,
         int maxThickness,
+        GlowPalette palette,
         double twoPi,
         out (byte R, byte G, byte B) color,
         out double localThickness,
         out double energy)
     {
-        color = SampleAuroraColor(tPerim, phase);
-        // Two traveling crests gliding clockwise + subtle counter-drifting ripple for liquid motion
-        double wave1 = 0.5 + 0.5 * Math.Sin((tPerim * 2.0 - phase * 1.65) * twoPi);
-        double wave2 = 0.5 + 0.5 * Math.Sin((tPerim * 3.0 + phase * 0.95) * twoPi);
-        // Sharpen crest contrast so bright ribbons visibly chase around the edges
+        // Two smooth luminous crests gliding clockwise + gentle secondary drift
+        double wave1 = 0.5 + 0.5 * Math.Sin((tPerim * 2.0 - phase * 1.45) * twoPi);
+        double wave2 = 0.5 + 0.5 * Math.Sin((tPerim * 1.0 - phase * 0.72 + 0.35) * twoPi);
         double crest = wave1 * wave1;
-        energy = Math.Clamp(0.28 + 0.56 * crest + 0.16 * wave2, 0.25, 1.0);
-        double minT = Math.Max(8.0, maxThickness * 0.30);
+        energy = Math.Clamp(0.24 + 0.62 * crest + 0.14 * wave2, 0.24, 1.0);
+        double minT = Math.Max(22.0, maxThickness * 0.44);
         localThickness = minT + (maxThickness - minT) * energy;
+        color = SampleAccentFlowColor(tPerim, phase, palette, energy);
     }
 
     private static void UpdateStrip(
