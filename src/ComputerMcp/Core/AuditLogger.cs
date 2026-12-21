@@ -25,8 +25,16 @@ public sealed class AuditLogger
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex BearerValueRegex = new(
-        @"\b(Bearer)\s+(?:""[^""]*""|'[^']*'|[^\s""',;]+)",
+        @"\b(Bearer|Basic)\s+(?:""[^""]*""|'[^']*'|[^\s""',;]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex HeaderApiKeyRegex = new(
+        @"\b(x-api-key\s*[:=]\s*)(?:""[^""]*""|'[^']*'|[^\s""',;]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex BareProviderKeyRegex = new(
+        @"\b(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
+        RegexOptions.Compiled);
 
     private static readonly Regex EnvAssignmentSecretRegex = new(
         @"(\b[A-Z0-9_]*(?:MCP_PROXY_PASSWORD|API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE|CREDENTIAL)\s*=\s*)(?:""[^""]*""|'[^']*'|[^\s&;""',}]+)",
@@ -164,7 +172,9 @@ public sealed class AuditLogger
         string redacted = InlineJsonSecretRegex.Replace(text, "$1\"[REDACTED]\"");
         redacted = CliSecretFlagRegex.Replace(redacted, "$1$2[REDACTED]");
         redacted = EnvAssignmentSecretRegex.Replace(redacted, "$1[REDACTED]");
+        redacted = HeaderApiKeyRegex.Replace(redacted, "$1[REDACTED]");
         redacted = BearerValueRegex.Replace(redacted, "$1 [REDACTED]");
+        redacted = BareProviderKeyRegex.Replace(redacted, "[REDACTED_KEY]");
         return redacted;
     }
 

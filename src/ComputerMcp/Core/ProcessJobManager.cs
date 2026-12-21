@@ -315,6 +315,30 @@ public sealed class ProcessJobManager
         }
     }
 
+    public int KillAllActive(string reason = "paused")
+    {
+        int killedCount = 0;
+        foreach (var job in _jobs.Values)
+        {
+            if (job.Status != JobStatus.Running) continue;
+            try
+            {
+                if (!job.Process.HasExited)
+                {
+                    job.Process.Kill(entireProcessTree: true);
+                }
+                job.Status = JobStatus.Killed;
+                job.EndedAt = DateTimeOffset.UtcNow;
+                killedCount++;
+            }
+            catch
+            {
+                // Best-effort process tree termination
+            }
+        }
+        return killedCount;
+    }
+
     public object ListJobs()
     {
         return new

@@ -70,6 +70,13 @@ public sealed class McpServer
         _envProbe = envProbe ?? EnvironmentProbe.Current;
         _settings = settings ?? RuntimeSettings.Current;
         _workerBindings = workerBindings ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath());
+        _settings.Changed += data =>
+        {
+            if (data.Paused)
+            {
+                _jobManager.KillAllActive("runtime_paused");
+            }
+        };
         _tokenMetrics.RecordRouteSchema("/computer", GetAllToolDefinitions());
     }
 
@@ -98,7 +105,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.3.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.3.1" },
                     instructions = $"Prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) -> L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard). Workspace rules auto-inject once per dir. {envSummary}",
                 }) : null;
             }
@@ -242,7 +249,7 @@ public sealed class McpServer
 
             object payload = name switch
             {
-                "run_cmd" => await HandleRunCmdAsync(args),
+                "run_cmd" => await HandleRunCmdAsync(args, sessionId),
                 "job_ctl" => await HandleJobCtlAsync(args),
                 "read_file" => HandleReadFile(args),
                 "write_file" => HandleWriteFile(args),
@@ -257,10 +264,11 @@ public sealed class McpServer
             };
 
             sw.Stop();
+            bool execOk = IsPayloadExecutionOk(payload);
             JsonObject l1Resp = Ok(idNode, FormatL1Result(payload, injectedRules));
             var (l1TextTok, l1ImgTok) = TokenEstimator.EstimateMcpResponseTokens(l1Resp);
-            _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: true, estInTokens, l1TextTok, l1ImgTok);
-            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: true, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
+            _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: execOk, estInTokens, l1TextTok, l1ImgTok);
+            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: execOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
             return l1Resp;
         }
         catch (Exception ex)
@@ -285,7 +293,33 @@ public sealed class McpServer
         }
     }
 
-    private async Task<object> HandleRunCmdAsync(JsonObject args)
+    internal static bool IsPayloadExecutionOk(object? payload)
+    {
+        if (payload is null) return true;
+        if (payload is CommandRunResult cmdRes)
+        {
+            return !string.Equals(cmdRes.Status, "failed", StringComparison.OrdinalIgnoreCase)
+                && (cmdRes.ExitCode is null || cmdRes.ExitCode == 0);
+        }
+
+        var type = payload.GetType();
+        var statusProp = type.GetProperty("status");
+        if (statusProp?.GetValue(payload) is string status &&
+            string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var okProp = type.GetProperty("ok");
+        if (okProp?.GetValue(payload) is bool okVal && !okVal)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private async Task<object> HandleRunCmdAsync(JsonObject args, string sessionId)
     {
         string command = RequireString(args, "command");
         var check = SafetyGuard.CheckCommand(command);
@@ -294,7 +328,9 @@ public sealed class McpServer
             throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
         }
 
-        var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", command, GetString(args, "confirmToken"));
+        string? cwd = GetString(args, "cwd");
+        string effectiveCwd = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd;
+        var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", command, GetString(args, "confirmToken"), sessionId, effectiveCwd);
         if (!confirmCheck.Allowed)
         {
             throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
@@ -302,7 +338,6 @@ public sealed class McpServer
 
         string? explicitShell = GetString(args, "shell");
         string shell = string.IsNullOrWhiteSpace(explicitShell) ? _settings.DefaultShell : explicitShell;
-        string? cwd = GetString(args, "cwd");
         int timeoutMs = GetInt(args, "timeoutMs", ProcessJobManager.DefaultTimeoutMs);
         bool background = GetBool(args, "background", false);
 

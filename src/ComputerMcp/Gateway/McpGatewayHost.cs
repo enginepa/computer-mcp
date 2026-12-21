@@ -215,7 +215,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.3.0",
+                version = "1.3.1",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -229,7 +229,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.3.0",
+                version = "1.3.1",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,
@@ -637,6 +637,12 @@ public sealed class McpGatewayHost
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/settings", checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
             RuntimeSettingsPatch? patch;
             try
             {
@@ -675,6 +681,12 @@ public sealed class McpGatewayHost
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/notify", checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, dispatched = 0, results = Array.Empty<object>(), error = "Content-Type must be application/json" });
+                return;
+            }
 
             NotifyRequest? body;
             try
@@ -799,7 +811,7 @@ public sealed class McpGatewayHost
                 health = new
                 {
                     status = "ok",
-                    version = "1.3.0",
+                    version = "1.3.1",
                     uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                     listen = _config.Listen,
                     externalUrl = _config.ExternalUrl,
@@ -841,16 +853,25 @@ public sealed class McpGatewayHost
         return true;
     }
 
+    internal static bool HasJsonContentType(HttpContext ctx)
+    {
+        string? ct = ctx.Request.ContentType;
+        return !string.IsNullOrWhiteSpace(ct)
+            && ct.Contains("application/json", StringComparison.OrdinalIgnoreCase);
+    }
+
     private bool AuthorizeLocalUiOrBearer(HttpContext ctx, string routePath, bool checkOrigin = false)
     {
         if (IsDirectLoopbackRequest(ctx))
         {
             if (checkOrigin && ctx.Request.Headers.TryGetValue("Origin", out var originVals))
             {
-                string? origin = originVals.FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(origin)
-                    && Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri)
-                    && !IsLoopbackHostName(originUri.Host))
+                string? origin = originVals.FirstOrDefault()?.Trim();
+                // Fail closed on missing/blank/null/malformed/non-loopback Origin header
+                if (string.IsNullOrWhiteSpace(origin)
+                    || string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase)
+                    || !Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri)
+                    || !IsLoopbackHostName(originUri.Host))
                 {
                     ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
                     return false;

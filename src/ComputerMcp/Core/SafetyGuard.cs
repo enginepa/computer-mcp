@@ -54,7 +54,12 @@ public static class SafetyGuard
     private static readonly ConcurrentDictionary<string, PendingConfirmation> PendingConfirmations = new(StringComparer.Ordinal);
     private static readonly TimeSpan ConfirmTtl = TimeSpan.FromSeconds(60);
 
-    public static SafetyCheckResult CheckHighRiskConfirmation(string tool, string targetOrCommand, string? confirmToken)
+    public static SafetyCheckResult CheckHighRiskConfirmation(
+        string tool,
+        string targetOrCommand,
+        string? confirmToken,
+        string? sessionId = null,
+        string? cwd = null)
     {
         if (!RuntimeSettings.Current.HighRiskConfirmEnabled)
         {
@@ -85,7 +90,14 @@ public static class SafetyGuard
             return SafetyCheckResult.Ok();
         }
 
-        string fingerprint = $"{tool.ToLowerInvariant()}|{targetOrCommand.Trim()}";
+        string normSession = string.IsNullOrWhiteSpace(sessionId) ? "*" : sessionId.Trim();
+        string normCwd = "*";
+        if (!string.IsNullOrWhiteSpace(cwd))
+        {
+            try { normCwd = Path.GetFullPath(cwd).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToLowerInvariant(); }
+            catch { normCwd = cwd.Trim().ToLowerInvariant(); }
+        }
+        string fingerprint = $"{normSession}|{normCwd}|{tool.ToLowerInvariant()}|{targetOrCommand.Trim()}";
         if (!string.IsNullOrWhiteSpace(confirmToken) &&
             PendingConfirmations.TryRemove(confirmToken.Trim(), out PendingConfirmation? pending) &&
             pending.ExpiresAtUtc >= DateTimeOffset.UtcNow &&
@@ -146,12 +158,23 @@ public static class SafetyGuard
             return SafetyCheckResult.Deny("INVALID_PATH", $"路径非法: {ex.Message}", "请检查路径格式。");
         }
 
+        // Resolve symlinks / NTFS junctions on target or nearest existing ancestor
+        string? resolved = ResolveRealPath(full);
+        string[] candidates = resolved is not null && !string.Equals(resolved, full, StringComparison.OrdinalIgnoreCase)
+            ? [full, resolved]
+            : [full];
+
         // Protect Windows system directories from direct mutation
         string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        if (!string.IsNullOrEmpty(winDir) &&
-            full.StartsWith(winDir, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(winDir))
         {
-            return SafetyCheckResult.Deny("SYSTEM_DIR_PROTECTED", $"禁止对系统目录执行 {operation}: {full}", "请将操作限定在用户工作区内。");
+            foreach (string candidate in candidates)
+            {
+                if (IsSameOrSubPath(candidate, winDir))
+                {
+                    return SafetyCheckResult.Deny("SYSTEM_DIR_PROTECTED", $"禁止对系统目录执行 {operation}: {candidate}", "请将操作限定在用户工作区内。");
+                }
+            }
         }
 
         // Protect portable app runtime data directories (configurable via COMPUTER_MCP_PROTECTED_PATHS and RuntimeSettings.ProtectedDirectories)
@@ -169,10 +192,12 @@ public static class SafetyGuard
             try
             {
                 string protectedFull = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (full.Equals(protectedFull, StringComparison.OrdinalIgnoreCase) ||
-                    full.StartsWith(protectedFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                foreach (string candidate in candidates)
                 {
-                    return SafetyCheckResult.Deny("PROTECTED_DATA_DIR", $"受保护目录禁止执行 {operation}: {full}", "请勿修改受保护的运行态用户数据目录。");
+                    if (IsSameOrSubPath(candidate, protectedFull))
+                    {
+                        return SafetyCheckResult.Deny("PROTECTED_DATA_DIR", $"受保护目录禁止执行 {operation}: {candidate}", "请勿修改受保护的运行态用户数据目录。");
+                    }
                 }
             }
             catch
@@ -182,6 +207,61 @@ public static class SafetyGuard
         }
 
         return SafetyCheckResult.Ok();
+    }
+
+    internal static bool IsSameOrSubPath(string candidatePath, string rootPath)
+    {
+        string normCand = candidatePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normRoot = rootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return normCand.Equals(normRoot, StringComparison.OrdinalIgnoreCase)
+            || normCand.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string? ResolveRealPath(string fullPath)
+    {
+        try
+        {
+            // Walk up every ancestor to resolve intermediate junctions/symlinks (e.g. D:\Work\junc\sub\file.txt)
+            var trailingSegments = new Stack<string>();
+            string? current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            while (!string.IsNullOrEmpty(current))
+            {
+                if (File.Exists(current))
+                {
+                    FileSystemInfo? target = File.ResolveLinkTarget(current, returnFinalTarget: true);
+                    if (target is not null)
+                    {
+                        return trailingSegments.Count == 0
+                            ? target.FullName
+                            : Path.Combine([target.FullName, .. trailingSegments]);
+                    }
+                }
+                else if (Directory.Exists(current))
+                {
+                    FileSystemInfo? target = Directory.ResolveLinkTarget(current, returnFinalTarget: true);
+                    if (target is not null)
+                    {
+                        return trailingSegments.Count == 0
+                            ? target.FullName
+                            : Path.Combine([target.FullName, .. trailingSegments]);
+                    }
+                }
+
+                string? parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                string name = Path.GetFileName(current);
+                if (!string.IsNullOrEmpty(name)) trailingSegments.Push(name);
+                current = parent;
+            }
+        }
+        catch
+        {
+            // Fall back to logical path on inaccessible reparse points
+        }
+        return null;
     }
 
     public static SafetyCheckResult CheckWorkerSpec(string taskSpec, IEnumerable<string>? allowedPaths)

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
@@ -13,6 +14,11 @@ public static class FileTools
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
     }
+
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> FileLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    private static SemaphoreSlim GetFileLock(string fullPath) =>
+        FileLocks.GetOrAdd(fullPath, _ => new SemaphoreSlim(1, 1));
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly UTF8Encoding Utf8WithBom = new(true);
@@ -113,23 +119,32 @@ public static class FileTools
         string? dir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
 
-        if (append)
+        SemaphoreSlim fileLock = GetFileLock(fullPath);
+        fileLock.Wait();
+        try
         {
-            File.AppendAllText(fullPath, content, Utf8NoBom);
+            if (append)
+            {
+                File.AppendAllText(fullPath, content, Utf8NoBom);
+            }
+            else
+            {
+                string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
+                try
+                {
+                    File.WriteAllText(tmpPath, content, Utf8NoBom);
+                    File.Move(tmpPath, fullPath, overwrite: true);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    throw;
+                }
+            }
         }
-        else
+        finally
         {
-            string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
-            try
-            {
-                File.WriteAllText(tmpPath, content, Utf8NoBom);
-                File.Move(tmpPath, fullPath, overwrite: true);
-            }
-            catch
-            {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                throw;
-            }
+            fileLock.Release();
         }
 
         int lineCount = content.Replace("\r\n", "\n").Split('\n').Length;
@@ -160,52 +175,7 @@ public static class FileTools
             throw new ArgumentException("edits 不能为空");
         }
 
-        string fullPath = Path.GetFullPath(path);
-        if (!File.Exists(fullPath))
-        {
-            throw new FileNotFoundException($"文件不存在: {fullPath}");
-        }
-
-        var (rawText, encodingName, writeEncoding) = ReadTextSmartWithEncoding(fullPath);
-        bool useCrlf = rawText.Contains("\r\n", StringComparison.Ordinal);
-        string working = rawText.Replace("\r\n", "\n");
-
-        int totalReplacements = 0;
-        for (int i = 0; i < edits.Count; i++)
-        {
-            var hunk = edits[i];
-            if (string.IsNullOrEmpty(hunk.OldText))
-            {
-                throw new ArgumentException($"edits[{i}].oldText 不能为空");
-            }
-
-            string normOld = hunk.OldText.Replace("\r\n", "\n");
-            string normNew = (hunk.NewText ?? string.Empty).Replace("\r\n", "\n");
-            int found = CountOccurrences(working, normOld);
-            if (found != hunk.ExpectedOccurrences)
-            {
-                throw new InvalidOperationException(
-                    $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。");
-            }
-
-            working = working.Replace(normOld, normNew, StringComparison.Ordinal);
-            totalReplacements += found;
-        }
-
-        string finalContent = useCrlf ? working.Replace("\n", "\r\n") : working;
-        string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
-        try
-        {
-            File.WriteAllText(tmpPath, finalContent, writeEncoding);
-            File.Move(tmpPath, fullPath, overwrite: true);
-        }
-        catch
-        {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            throw;
-        }
-
-        CommandRunResult? verifyResult = null;
+        // Validate verifyCmd BEFORE mutating the file on disk (both blocklist and high-risk gate)
         if (!string.IsNullOrWhiteSpace(verifyCmd))
         {
             var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
@@ -213,6 +183,72 @@ public static class FileTools
             {
                 throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
             }
+            var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
+            if (!confirmCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{confirmCheck.Code}] verifyCmd 不允许直接执行高危确认命令：{confirmCheck.Reason} 请改用 run_cmd 单独执行并确认。");
+            }
+        }
+
+        string fullPath = Path.GetFullPath(path);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"文件不存在: {fullPath}");
+        }
+
+        string encodingName;
+        int totalReplacements = 0;
+        SemaphoreSlim fileLock = GetFileLock(fullPath);
+        await fileLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var (rawText, encName, writeEncoding) = ReadTextSmartWithEncoding(fullPath);
+            encodingName = encName;
+            bool useCrlf = rawText.Contains("\r\n", StringComparison.Ordinal);
+            string working = rawText.Replace("\r\n", "\n");
+
+            for (int i = 0; i < edits.Count; i++)
+            {
+                var hunk = edits[i];
+                if (string.IsNullOrEmpty(hunk.OldText))
+                {
+                    throw new ArgumentException($"edits[{i}].oldText 不能为空");
+                }
+
+                string normOld = hunk.OldText.Replace("\r\n", "\n");
+                string normNew = (hunk.NewText ?? string.Empty).Replace("\r\n", "\n");
+                int found = CountOccurrences(working, normOld);
+                if (found != hunk.ExpectedOccurrences)
+                {
+                    throw new InvalidOperationException(
+                        $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。");
+                }
+
+                working = working.Replace(normOld, normNew, StringComparison.Ordinal);
+                totalReplacements += found;
+            }
+
+            string finalContent = useCrlf ? working.Replace("\n", "\r\n") : working;
+            string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
+            try
+            {
+                File.WriteAllText(tmpPath, finalContent, writeEncoding);
+                File.Move(tmpPath, fullPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+        }
+        finally
+        {
+            fileLock.Release();
+        }
+
+        CommandRunResult? verifyResult = null;
+        if (!string.IsNullOrWhiteSpace(verifyCmd))
+        {
             string verifyCwd = string.IsNullOrWhiteSpace(cwd) ? (Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory) : cwd;
             verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: verifyCwd);
         }

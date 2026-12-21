@@ -75,7 +75,7 @@ public sealed class JobNotifier : IDisposable
         _toastHandler = showToast;
         _httpClient = httpHandler is not null
             ? new HttpClient(httpHandler, disposeHandler: false)
-            : new HttpClient();
+            : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true);
         _httpClient.Timeout = Timeout.InfiniteTimeSpan;
         _logError = logError ?? (msg => Console.Error.WriteLine(msg));
         _timeout = timeout ?? DefaultTimeout;
@@ -460,20 +460,27 @@ public sealed class JobNotifier : IDisposable
         if (!string.IsNullOrWhiteSpace(ch.AuthEnv))
         {
             string envName = ch.AuthEnv.Trim();
-            string? secret = Environment.GetEnvironmentVariable(envName);
-            if (!string.IsNullOrWhiteSpace(secret))
+            if (!IsAllowedNotifyEnvVar(envName))
             {
-                string headerName = string.IsNullOrWhiteSpace(ch.AuthHeaderName)
-                    ? "Authorization"
-                    : ch.AuthHeaderName.Trim();
-                string prefix = (ch.AuthPrefix ?? string.Empty).Trim();
-                string headerVal = prefix.Length > 0 ? $"{prefix} {secret}" : secret;
-                req.Headers.Remove(headerName);
-                req.Headers.TryAddWithoutValidation(headerName, headerVal);
+                SafeLogError($"[JobNotifier] Channel '{ch.Id}' ({type}) authEnv '{envName}' rejected: only CMCP_* or COMPUTER_MCP_NOTIFY_* env vars are permitted.");
             }
             else
             {
-                SafeLogError($"[JobNotifier] Channel '{ch.Id}' ({type}) authEnv '{envName}' is not set; sending without auth header.");
+                string? secret = Environment.GetEnvironmentVariable(envName);
+                if (!string.IsNullOrWhiteSpace(secret))
+                {
+                    string headerName = string.IsNullOrWhiteSpace(ch.AuthHeaderName)
+                        ? "Authorization"
+                        : ch.AuthHeaderName.Trim();
+                    string prefix = (ch.AuthPrefix ?? string.Empty).Trim();
+                    string headerVal = prefix.Length > 0 ? $"{prefix} {secret}" : secret;
+                    req.Headers.Remove(headerName);
+                    req.Headers.TryAddWithoutValidation(headerName, headerVal);
+                }
+                else
+                {
+                    SafeLogError($"[JobNotifier] Channel '{ch.Id}' ({type}) authEnv '{envName}' is not set; sending without auth header.");
+                }
             }
         }
 
@@ -498,6 +505,13 @@ public sealed class JobNotifier : IDisposable
         return new NotificationChannelResult(ch.Id, type, false, statusCode, errMsg);
     }
 
+    internal static bool IsAllowedNotifyEnvVar(string varName)
+    {
+        if (string.IsNullOrWhiteSpace(varName)) return false;
+        return varName.StartsWith("CMCP_", StringComparison.OrdinalIgnoreCase)
+            || varName.StartsWith("COMPUTER_MCP_NOTIFY_", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string? ResolveEnvValue(string? rawValue)
     {
         if (rawValue is null) return null;
@@ -505,7 +519,7 @@ public sealed class JobNotifier : IDisposable
         if (trimmed.StartsWith("env:", StringComparison.OrdinalIgnoreCase))
         {
             string varName = trimmed[4..].Trim();
-            if (varName.Length == 0) return null;
+            if (!IsAllowedNotifyEnvVar(varName)) return null;
             string? val = Environment.GetEnvironmentVariable(varName);
             return string.IsNullOrEmpty(val) ? null : val;
         }

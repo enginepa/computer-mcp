@@ -193,7 +193,7 @@ internal static class SettingsUiPage
           <header>
             <h1>
               <span>ComputerMcp 控制台</span>
-              <span id="hdrVersion" class="badge">v1.3.0</span>
+              <span id="hdrVersion" class="badge">v1.3.1</span>
               <span id="hdrIl" class="badge">IL</span>
               <span id="hdrState" class="badge ok">运行中</span>
             </h1>
@@ -733,7 +733,7 @@ internal static class SettingsUiPage
               const totals = tok.totals || {};
               const schema = tok.schemaOverhead || {};
 
-              document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.3.0');
+              document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.3.1');
               const il = document.getElementById('hdrIl');
               il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
               il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');

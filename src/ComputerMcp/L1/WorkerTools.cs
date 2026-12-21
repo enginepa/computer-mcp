@@ -140,6 +140,17 @@ public static class WorkerTools
                 continue;
             }
 
+            string? preRunGitStatus = null;
+            if (normalizedBinding is not null &&
+                activeStore is not null &&
+                string.Equals(ch, "agy", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(effectiveResumeId) &&
+                string.IsNullOrWhiteSpace(resumeSessionId))
+            {
+                var preGit = await jobManager.RunAsync("git status --short", shell: "cmd", cwd: fullWorkDir, timeoutMs: 10_000);
+                preRunGitStatus = preGit.Stdout;
+            }
+
             var run = await jobManager.RunAsync(
                 command: cmd,
                 shell: "cmd",
@@ -180,7 +191,7 @@ public static class WorkerTools
                 resumed = !string.IsNullOrWhiteSpace(effectiveResumeId),
             });
 
-            // Auto-invalidate and retry once cleanly if bound agy --resume fails (not rate-limited)
+            // Auto-invalidate and retry once cleanly ONLY when resume failed cleanly (session error or unchanged git tree)
             if (run.ExitCode != 0 &&
                 !hitRateLimit &&
                 normalizedBinding is not null &&
@@ -189,31 +200,42 @@ public static class WorkerTools
                 !string.IsNullOrWhiteSpace(effectiveResumeId) &&
                 string.IsNullOrWhiteSpace(resumeSessionId))
             {
-                activeStore.Invalidate(normalizedBinding);
-                retriedFreshAfterResumeFailure = true;
-                var (freshCmd, freshEnv, freshAvail, _) = BuildWorkerInvocation(ch, specFile, model, resumeSessionId: null);
-                if (freshAvail)
+                bool isResumeSessionError = LooksLikeResumeSessionError(run.Stdout, run.Stderr);
+                bool workspaceUnchanged = false;
+                if (!isResumeSessionError && preRunGitStatus is not null)
                 {
-                    var retryRun = await jobManager.RunAsync(
-                        command: freshCmd,
-                        shell: "cmd",
-                        cwd: fullWorkDir,
-                        timeoutMs: timeoutMs,
-                        background: false,
-                        extraEnv: freshEnv,
-                        label: $"worker:{ch}:fresh");
-                    bool retryRateLimit = RateLimitRegex.IsMatch(retryRun.Stdout) || RateLimitRegex.IsMatch(retryRun.Stderr);
-                    attempts.Add(new
+                    var postGit = await jobManager.RunAsync("git status --short", shell: "cmd", cwd: fullWorkDir, timeoutMs: 10_000);
+                    workspaceUnchanged = string.Equals(preRunGitStatus, postGit.Stdout, StringComparison.Ordinal);
+                }
+
+                if (isResumeSessionError || workspaceUnchanged)
+                {
+                    activeStore.Invalidate(normalizedBinding);
+                    retriedFreshAfterResumeFailure = true;
+                    var (freshCmd, freshEnv, freshAvail, _) = BuildWorkerInvocation(ch, specFile, model, resumeSessionId: null);
+                    if (freshAvail)
                     {
-                        channel = ch,
-                        exitCode = retryRun.ExitCode,
-                        durationMs = retryRun.DurationMs,
-                        rateLimited = retryRateLimit,
-                        resumed = false,
-                        retryAfterResumeFailure = true,
-                    });
-                    run = retryRun;
-                    hitRateLimit = retryRateLimit;
+                        var retryRun = await jobManager.RunAsync(
+                            command: freshCmd,
+                            shell: "cmd",
+                            cwd: fullWorkDir,
+                            timeoutMs: timeoutMs,
+                            background: false,
+                            extraEnv: freshEnv,
+                            label: $"worker:{ch}:fresh");
+                        bool retryRateLimit = RateLimitRegex.IsMatch(retryRun.Stdout) || RateLimitRegex.IsMatch(retryRun.Stderr);
+                        attempts.Add(new
+                        {
+                            channel = ch,
+                            exitCode = retryRun.ExitCode,
+                            durationMs = retryRun.DurationMs,
+                            rateLimited = retryRateLimit,
+                            resumed = false,
+                            retryAfterResumeFailure = true,
+                        });
+                        run = retryRun;
+                        hitRateLimit = retryRateLimit;
+                    }
                 }
             }
 
@@ -248,12 +270,25 @@ public static class WorkerTools
         var outOfScopeFiles = ComputeOutOfScopeFiles(changedFiles, allowedPaths);
 
         CommandRunResult? verifyResult = null;
+        string? verifyBlocked = null;
         if (!string.IsNullOrWhiteSpace(verifyCmd))
         {
             var verifyGuard = SafetyGuard.CheckCommand(verifyCmd);
-            if (verifyGuard.Allowed)
+            if (!verifyGuard.Allowed)
             {
-                verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000);
+                verifyBlocked = $"[{verifyGuard.Code}] {verifyGuard.Reason}";
+            }
+            else
+            {
+                var confirmGuard = SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
+                if (!confirmGuard.Allowed)
+                {
+                    verifyBlocked = $"[{confirmGuard.Code}] verifyCmd 不允许直接执行高危确认命令：{confirmGuard.Reason}";
+                }
+                else
+                {
+                    verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000);
+                }
             }
         }
 
@@ -331,6 +366,7 @@ public static class WorkerTools
             outOfScopeFiles,
             diffStat = gitDiffStatRun.Stdout.Trim(),
             verifyResult,
+            verifyBlocked,
             conversationId = agyMeta?.ConversationId,
             binding = bindingSummary,
             agyUsage = agyMeta is null ? null : new
@@ -528,6 +564,14 @@ public static class WorkerTools
         ["http_proxy"] = string.Empty,
         ["https_proxy"] = string.Empty,
     };
+
+    private static readonly Regex ResumeSessionErrorRegex = new(
+        @"(session|conversation|resume).{0,40}(not\s+found|invalid|expired|unknown|cannot\s+resume|does\s+not\s+exist)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static bool LooksLikeResumeSessionError(string? stdout, string? stderr) =>
+        (!string.IsNullOrEmpty(stdout) && ResumeSessionErrorRegex.IsMatch(stdout)) ||
+        (!string.IsNullOrEmpty(stderr) && ResumeSessionErrorRegex.IsMatch(stderr));
 
     public static List<string> ParseGitStatusPaths(string gitStatusOutput)
     {

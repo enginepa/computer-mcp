@@ -2,6 +2,22 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.3.1] - 2026-12-22
+
+### Security & Hardening
+- **Loopback CSRF & Notification Secret Exfiltration Defense (`McpGatewayHost` & `JobNotifier`)**: Fail closed on `Origin: null` / blank / malformed `Origin` headers for mutating local APIs; enforce `Content-Type: application/json` (`415` otherwise) on `POST /api/settings` and `POST /api/notify`; disable HTTP auto-redirects in `JobNotifier` and restrict `authEnv` / `env:<VAR>` resolution strictly to `CMCP_*` and `COMPUTER_MCP_NOTIFY_*` prefixes.
+- **Pre-Mutation `verifyCmd` Gate (`FileTools` & `WorkerTools`)**: Validate `verifyCmd` against both `SafetyGuard.CheckCommand` and `CheckHighRiskConfirmation` *before* writing/moving files on disk in `edit_file`, and surface `verifyBlocked` in `dispatch_worker` instead of silently skipping blocked commands.
+- **Scoped High-Risk Confirmation & Symlink/Junction Path Defense (`SafetyGuard`)**: Bind `sessionId` and normalized `cwd` into `confirmToken` fingerprints; fix `C:\Windows` prefix boundary check (`IsSameOrSubPath`) and resolve ancestor symlinks / NTFS junctions (`ResolveRealPath`) before authorizing file mutations.
+- **Global Rules Budget Protection (`WorkspaceRulesInjector`)**: Reserve a dedicated budget slice for global `GEMINI.md` so oversized project/untrusted workspace rules can never starve global rules.
+- **Expanded Audit Redaction (`AuditLogger`)**: Extend `RedactSensitiveText` to redact `Basic <base64>`, `X-API-Key` headers, and bare provider key prefixes (`ghp_`, `github_pat_`, `sk-`, `AIza`, `xox*`).
+
+### Fixed
+- **Concurrent `edit_file` Lost-Update Race (`FileTools`)**: Serialize `EditFileAsync` and `WriteFile` per normalized file path with `SemaphoreSlim` so concurrent edits on the same file do not silently overwrite each other.
+- **Accurate Audit & Telemetry Status (`McpServer`)**: Inspect structured result payloads (`CommandRunResult`, `status: "failed"`, `ok: false`) so failed commands/workers are accurately recorded as `ok: false` in audit logs and token metrics.
+- **Active Background Job Kill on Pause (`ProcessJobManager` & `McpServer`)**: Added `KillAllActive` and wired `RuntimeSettings.Changed` so enabling `Paused = true` immediately terminates active background jobs.
+- **Safer Bound `agy --resume` Retry (`WorkerTools`)**: Only auto-invalidate and cold-retry after a bound `agy --resume` failure when the output indicates a session/resume error or the Git working tree is unchanged, avoiding duplicate side effects on dirty workspaces.
+- **Phase 5 Efficiency & Session Hygiene**: Includes session prune cleanup (`ClearSession`), `read_file` rule self-dedup, minified `grep_code` line truncation, unnamed UIA container filtering, `run_steps` diff-by-default snapshots, and `agy` persistent conversation bindings (`WorkerBindingStore`).
+
 ## [1.3.0] - 2026-12-21
 
 ### Added

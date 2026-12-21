@@ -56,27 +56,30 @@ public sealed class WorkspaceRulesInjector
         HashSet<string>? excluded)
     {
         var sb = new StringBuilder();
-        int remaining = _maxBytes;
+        // Reserve a dedicated budget slice for global GEMINI.md so oversized untrusted workspace rules can never starve global rules.
+        int globalReserve = Math.Min(4096, _maxBytes / 3);
+        int projectRemaining = Math.Max(1024, _maxBytes - globalReserve);
 
         // Priority order (nearest to farthest) so project-level rules are never truncated by global rules:
         // 1. Current project & ancestor AGENTS.md / GEMINI.md / .agents/rules/*.md (closest directory first)
         var chainNearestFirst = BuildDirectoryChainNearestFirst(startDir);
         foreach (string dir in chainNearestFirst)
         {
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref remaining, excluded);
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref remaining, excluded);
+            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref projectRemaining, excluded);
+            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref projectRemaining, excluded);
 
             string rulesDir = Path.Combine(dir, ".agents", "rules");
             if (Directory.Exists(rulesDir))
             {
                 foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
-                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref remaining, excluded);
+                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref projectRemaining, excluded);
                 }
             }
         }
 
-        // 2. Global GEMINI.md
+        // 2. Global GEMINI.md (guaranteed at least globalReserve bytes + any unused project budget)
+        int remaining = globalReserve + projectRemaining;
         string? globalRulesPath = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
         if (string.IsNullOrWhiteSpace(globalRulesPath))
         {
