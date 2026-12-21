@@ -15,12 +15,22 @@ public sealed class Phase3HardeningTests
         var (r, g, b) = EdgeGlowOverlay.ResolveSystemAccentColor();
         Assert.True(r + g + b > 24, $"Expected non-black accent color, got ({r},{g},{b})");
 
-        int[] pixels = EdgeGlowOverlay.BuildStripPixels(16, 24, EdgeGlowOverlay.EdgeSide.Top, (r, g, b), 255);
-        Assert.Equal(16 * 24, pixels.Length);
-        uint outerPixel = unchecked((uint)pixels[0]);
-        uint innerPixel = unchecked((uint)pixels[^1]);
-        Assert.True((outerPixel >> 24) > 200, "Outer edge should be strongly visible");
-        Assert.Equal(0u, innerPixel >> 24);
+        var palette = EdgeGlowOverlay.DeriveLuminousPalette((0x52, 0x39, 0x7D));
+        // Dark accent must be boosted into luminous range
+        Assert.True(palette.Primary.R + palette.Primary.G + palette.Primary.B > 350);
+
+        // Verify exact mathematical continuity at the Top/Left corner seam (y = thickness - 1 vs y = thickness)
+        const int t = 48;
+        double dTopSeam = EdgeGlowOverlay.ComputeCornerContinuousDistance(10, t - 1, 1920, 1080, t);
+        double dLeftSeam = EdgeGlowOverlay.ComputeCornerContinuousDistance(10, t, 1920, 1080, t);
+        Assert.True(Math.Abs(dTopSeam - dLeftSeam) < 0.05, $"Corner seam discontinuity: {dTopSeam} vs {dLeftSeam}");
+
+        int[] pixels = EdgeGlowOverlay.BuildStripPixels(0, 0, 120, t, 1920, 1080, t, palette, phase: 0.5, masterScale: 1.0);
+        Assert.Equal(120 * t, pixels.Length);
+        uint outerPixel = unchecked((uint)pixels[60]);
+        uint innerPixel = unchecked((uint)pixels[(t - 1) * 120 + 60]);
+        Assert.True((outerPixel >> 24) > 220, "Outer rim should be strongly visible");
+        Assert.True((innerPixel >> 24) < 15, "Inner halo edge should feather near zero");
     }
 
     [Fact]

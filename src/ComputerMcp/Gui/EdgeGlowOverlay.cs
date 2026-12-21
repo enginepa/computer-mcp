@@ -78,8 +78,9 @@ public static class UserInputWatchdog
 
 public static class EdgeGlowOverlay
 {
-    private const int StripThickness = 24;
-    private const byte PeakAlpha = 225;
+    private const int StripThickness = 48;
+    private const byte HaloPeakAlpha = 230;
+    private const byte RimPeakAlpha = 255;
     private const uint WsPopup = 0x80000000;
     private const uint WsExLayered = 0x00080000;
     private const uint WsExTransparent = 0x00000020;
@@ -95,7 +96,8 @@ public static class EdgeGlowOverlay
     private const int SmCyScreen = 1;
     private const uint WmAppPulse = 0x8001;
     private const uint WmTimer = 0x0113;
-    private const nuint FadeTimerId = 1;
+    private const nuint AnimTimerId = 1;
+    private const uint AnimIntervalMs = 40; // ~25 FPS smooth flowing aura
 
     private static readonly bool Disabled =
         string.Equals(Environment.GetEnvironmentVariable("COMPUTER_MCP_EDGE_GLOW"), "0", StringComparison.OrdinalIgnoreCase);
@@ -147,11 +149,71 @@ public static class EdgeGlowOverlay
         return (0x00, 0x78, 0xD4);
     }
 
+    internal readonly record struct GlowPalette(
+        (byte R, byte G, byte B) Primary,
+        (byte R, byte G, byte B) Cool,
+        (byte R, byte G, byte B) Warm);
+
+    /// <summary>
+    /// Boosts dark or muted system accent colors into a luminous Apple-Intelligence / HyperOS-style
+    /// 3-stop analogous aura palette so the glow stays vivid on both dark and light desktops.
+    /// </summary>
+    internal static GlowPalette DeriveLuminousPalette((byte R, byte G, byte B) rawAccent)
+    {
+        var (h, s, l) = RgbToHsl(rawAccent.R, rawAccent.G, rawAccent.B);
+        double sat = Math.Clamp(Math.Max(s * 1.25, 0.88), 0.78, 1.0);
+        double light = Math.Clamp(Math.Max(l, 0.62), 0.58, 0.70);
+
+        var primary = HslToRgb(h, sat, light);
+        var cool = HslToRgb((h - 36.0 + 360.0) % 360.0, Math.Min(1.0, sat + 0.05), Math.Min(0.74, light + 0.04));
+        var warm = HslToRgb((h + 44.0) % 360.0, Math.Min(1.0, sat + 0.05), Math.Min(0.74, light + 0.04));
+        return new GlowPalette(primary, cool, warm);
+    }
+
+    private static (double H, double S, double L) RgbToHsl(byte rByte, byte gByte, byte bByte)
+    {
+        double r = rByte / 255.0;
+        double g = gByte / 255.0;
+        double b = bByte / 255.0;
+        double max = Math.Max(r, Math.Max(g, b));
+        double min = Math.Min(r, Math.Min(g, b));
+        double l = (max + min) * 0.5;
+        double d = max - min;
+        if (d < 1e-6) return (210.0, 0.0, l);
+
+        double s = l > 0.5 ? d / (2.0 - max - min) : d / (max + min);
+        double h;
+        if (Math.Abs(max - r) < 1e-6) h = ((g - b) / d) + (g < b ? 6.0 : 0.0);
+        else if (Math.Abs(max - g) < 1e-6) h = ((b - r) / d) + 2.0;
+        else h = ((r - g) / d) + 4.0;
+        h *= 60.0;
+        return (h, s, l);
+    }
+
+    private static (byte R, byte G, byte B) HslToRgb(double h, double s, double l)
+    {
+        double c = (1.0 - Math.Abs(2.0 * l - 1.0)) * s;
+        double x = c * (1.0 - Math.Abs(((h / 60.0) % 2.0) - 1.0));
+        double m = l - c * 0.5;
+        double r1, g1, b1;
+        if (h < 60) (r1, g1, b1) = (c, x, 0);
+        else if (h < 120) (r1, g1, b1) = (x, c, 0);
+        else if (h < 180) (r1, g1, b1) = (0, c, x);
+        else if (h < 240) (r1, g1, b1) = (0, x, c);
+        else if (h < 300) (r1, g1, b1) = (x, 0, c);
+        else (r1, g1, b1) = (c, 0, x);
+
+        return (
+            (byte)Math.Clamp((int)Math.Round((r1 + m) * 255.0), 0, 255),
+            (byte)Math.Clamp((int)Math.Round((g1 + m) * 255.0), 0, 255),
+            (byte)Math.Clamp((int)Math.Round((b1 + m) * 255.0), 0, 255));
+    }
+
     /// <summary>
     /// Lights up the screen-edge accent glow for the given hold duration (ms), then smoothly fades out.
     /// Completely non-blocking, click-through, and focus-free.
     /// </summary>
-    public static void Pulse(int holdMs = 1500)
+    public static void Pulse(int holdMs = 1800)
     {
         if (Disabled) return;
         try
@@ -160,7 +222,7 @@ public static class EdgeGlowOverlay
             uint tid = _uiThreadId;
             if (tid != 0)
             {
-                PostThreadMessage(tid, WmAppPulse, (nuint)Math.Clamp(holdMs, 200, 10000), 0);
+                PostThreadMessage(tid, WmAppPulse, (nuint)Math.Clamp(holdMs, 200, 15000), 0);
             }
         }
         catch
@@ -191,14 +253,14 @@ public static class EdgeGlowOverlay
     private static void RunOverlayLoop(ManualResetEventSlim ready)
     {
         _uiThreadId = GetCurrentThreadId();
-        // Force creation of the thread message queue before signaling ready.
         PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
 
         IntPtr[] strips = CreateEdgeWindows();
         long hideDeadlineMs = 0;
-        byte currentOpacity = 0;
+        double currentOpacity = 0.0; // 0..1
+        double phase = 0.0;
         bool visible = false;
-        (byte R, byte G, byte B) lastAccent = (0, 0, 0);
+        GlowPalette palette = DeriveLuminousPalette(ResolveSystemAccentColor());
         int lastW = 0, lastH = 0;
 
         ready.Set();
@@ -209,22 +271,15 @@ public static class EdgeGlowOverlay
             {
                 if (msg.message == WmAppPulse)
                 {
-                    int holdMs = (int)Math.Clamp((long)msg.wParam, 200, 10000);
-                    int w = GetSystemMetrics(SmCxScreen);
-                    int h = GetSystemMetrics(SmCyScreen);
-                    var accent = ResolveSystemAccentColor();
+                    int holdMs = (int)Math.Clamp((long)msg.wParam, 200, 15000);
+                    lastW = GetSystemMetrics(SmCxScreen);
+                    lastH = GetSystemMetrics(SmCyScreen);
+                    palette = DeriveLuminousPalette(ResolveSystemAccentColor());
 
-                    if (accent != lastAccent || w != lastW || h != lastH || currentOpacity < 255)
-                    {
-                        RenderAllStrips(strips, w, h, accent, 255);
-                        lastAccent = accent;
-                        lastW = w;
-                        lastH = h;
-                    }
-
-                    currentOpacity = 255;
                     if (!visible)
                     {
+                        currentOpacity = 0.45; // smooth quick ramp-in
+                        RenderAllStrips(strips, lastW, lastH, palette, phase, currentOpacity);
                         foreach (IntPtr hwnd in strips)
                         {
                             if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwShowNoActivate);
@@ -232,8 +287,8 @@ public static class EdgeGlowOverlay
                         visible = true;
                     }
 
-                    hideDeadlineMs = Environment.TickCount64 + holdMs;
-                    SetTimer(IntPtr.Zero, FadeTimerId, 40, IntPtr.Zero);
+                    hideDeadlineMs = Math.Max(hideDeadlineMs, Environment.TickCount64 + holdMs);
+                    SetTimer(IntPtr.Zero, AnimTimerId, AnimIntervalMs, IntPtr.Zero);
                     continue;
                 }
 
@@ -241,22 +296,34 @@ public static class EdgeGlowOverlay
                 {
                     if (!visible) continue;
                     long now = Environment.TickCount64;
-                    if (now >= hideDeadlineMs)
+                    phase += 0.13; // ~1 full flowing rotation every ~1.9s
+                    if (phase > Math.PI * 200.0) phase -= Math.PI * 200.0;
+
+                    if (now < hideDeadlineMs)
                     {
-                        int next = currentOpacity - 24;
-                        if (next <= 0)
+                        if (currentOpacity < 1.0)
                         {
-                            currentOpacity = 0;
+                            currentOpacity = Math.Min(1.0, currentOpacity + 0.18);
+                        }
+                        double breath = 0.88 + 0.12 * Math.Sin(phase * 1.35);
+                        RenderAllStrips(strips, lastW, lastH, palette, phase, currentOpacity * breath);
+                    }
+                    else
+                    {
+                        currentOpacity -= 0.075; // ~520ms smooth fade-out
+                        if (currentOpacity <= 0.0)
+                        {
+                            currentOpacity = 0.0;
                             foreach (IntPtr hwnd in strips)
                             {
                                 if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwHide);
                             }
                             visible = false;
+                            KillTimer(IntPtr.Zero, AnimTimerId);
                         }
                         else
                         {
-                            currentOpacity = (byte)next;
-                            RenderAllStrips(strips, lastW, lastH, lastAccent, currentOpacity);
+                            RenderAllStrips(strips, lastW, lastH, palette, phase, currentOpacity);
                         }
                     }
                     continue;
@@ -292,52 +359,152 @@ public static class EdgeGlowOverlay
         return hwnds;
     }
 
-    private static void RenderAllStrips(IntPtr[] strips, int screenW, int screenH, (byte R, byte G, byte B) accent, byte masterOpacity)
+    private static void RenderAllStrips(IntPtr[] strips, int screenW, int screenH, GlowPalette palette, double phase, double masterScale)
     {
         if (screenW <= 0 || screenH <= 0) return;
-        int t = StripThickness;
-        // 0: Top, 1: Bottom, 2: Left, 3: Right
-        UpdateStrip(strips[0], 0, 0, screenW, t, EdgeSide.Top, accent, masterOpacity);
-        UpdateStrip(strips[1], 0, Math.Max(0, screenH - t), screenW, t, EdgeSide.Bottom, accent, masterOpacity);
-        UpdateStrip(strips[2], 0, t, t, Math.Max(1, screenH - t * 2), EdgeSide.Left, accent, masterOpacity);
-        UpdateStrip(strips[3], Math.Max(0, screenW - t), t, t, Math.Max(1, screenH - t * 2), EdgeSide.Right, accent, masterOpacity);
+        int t = Math.Min(StripThickness, Math.Min(screenW / 4, screenH / 4));
+        if (t <= 2) return;
+
+        // 0: Top [0..W, 0..T], 1: Bottom [0..W, H-T..H], 2: Left [0..T, T..H-T], 3: Right [W-T..W, T..H-T]
+        // Zero overlap; rounded-corner SDF guarantees exact pixel-level continuity across all 4 seams.
+        UpdateStrip(strips[0], 0, 0, screenW, t, screenW, screenH, t, palette, phase, masterScale);
+        UpdateStrip(strips[1], 0, screenH - t, screenW, t, screenW, screenH, t, palette, phase, masterScale);
+        UpdateStrip(strips[2], 0, t, t, screenH - t * 2, screenW, screenH, t, palette, phase, masterScale);
+        UpdateStrip(strips[3], screenW - t, t, t, screenH - t * 2, screenW, screenH, t, palette, phase, masterScale);
     }
 
-    internal enum EdgeSide { Top, Bottom, Left, Right }
+    /// <summary>
+    /// Computes the inward distance from the screen perimeter with smooth circular inner corners
+    /// of radius T. Continuous across the y=T and y=H-T seams between Top/Bottom and Left/Right strips.
+    /// </summary>
+    internal static double ComputeCornerContinuousDistance(int sx, int sy, int screenW, int screenH, int thickness)
+    {
+        double cx = Math.Min(sx, screenW - 1 - sx);
+        double cy = Math.Min(sy, screenH - 1 - sy);
 
-    internal static int[] BuildStripPixels(int width, int height, EdgeSide side, (byte R, byte G, byte B) accent, byte masterOpacity)
+        if (cx < thickness && cy < thickness)
+        {
+            double dx = thickness - cx;
+            double dy = thickness - cy;
+            double distToInnerCornerCenter = Math.Sqrt(dx * dx + dy * dy);
+            return Math.Max(0.0, thickness - distToInnerCornerCenter);
+        }
+
+        return Math.Min(cx, cy);
+    }
+
+    private static (byte R, byte G, byte B) SampleFlowColor(double angle, double phase, GlowPalette palette)
+    {
+        // 3-stop smooth cyclic blend around the screen perimeter
+        double w1 = 0.5 + 0.5 * Math.Sin(angle * 2.0 + phase);
+        double w2 = 0.5 + 0.5 * Math.Cos(angle * 2.0 - phase * 0.75 + 1.1);
+        double w0 = Math.Max(0.15, 1.4 - (w1 + w2) * 0.65);
+        double sum = w0 + w1 + w2;
+        double r = (palette.Primary.R * w0 + palette.Cool.R * w1 + palette.Warm.R * w2) / sum;
+        double g = (palette.Primary.G * w0 + palette.Cool.G * w1 + palette.Warm.G * w2) / sum;
+        double b = (palette.Primary.B * w0 + palette.Cool.B * w1 + palette.Warm.B * w2) / sum;
+        return (
+            (byte)Math.Clamp((int)Math.Round(r), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(g), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(b), 0, 255));
+    }
+
+    internal static int[] BuildStripPixels(
+        int offsetX,
+        int offsetY,
+        int width,
+        int height,
+        int screenW,
+        int screenH,
+        int thickness,
+        GlowPalette palette,
+        double phase,
+        double masterScale)
     {
         int pixelCount = width * height;
         int[] pixels = new int[pixelCount];
-        double scale = masterOpacity / 255.0;
+        double halfW = screenW * 0.5;
+        double halfH = screenH * 0.5;
+        double invT = 1.0 / Math.Max(1, thickness);
+        double clampedScale = Math.Clamp(masterScale, 0.0, 1.0);
+
+        bool horizontal = width >= height;
+        var edgeColors = new (byte R, byte G, byte B)[horizontal ? width : height];
+        if (horizontal)
+        {
+            double syMid = offsetY == 0 ? 0.0 : screenH - 1.0;
+            for (int px = 0; px < width; px++)
+            {
+                double angle = Math.Atan2(syMid - halfH, (offsetX + px) - halfW);
+                edgeColors[px] = SampleFlowColor(angle, phase, palette);
+            }
+        }
+        else
+        {
+            double sxMid = offsetX == 0 ? 0.0 : screenW - 1.0;
+            for (int py = 0; py < height; py++)
+            {
+                double angle = Math.Atan2((offsetY + py) - halfH, sxMid - halfW);
+                edgeColors[py] = SampleFlowColor(angle, phase, palette);
+            }
+        }
 
         for (int py = 0; py < height; py++)
         {
+            int sy = offsetY + py;
+            int rowOffset = py * width;
             for (int px = 0; px < width; px++)
             {
-                double distRatio = side switch
+                int sx = offsetX + px;
+                double d = ComputeCornerContinuousDistance(sx, sy, screenW, screenH, thickness);
+                double u = d * invT;
+                if (u >= 1.0)
                 {
-                    EdgeSide.Top => (double)py / Math.Max(1, height - 1),
-                    EdgeSide.Bottom => (double)(height - 1 - py) / Math.Max(1, height - 1),
-                    EdgeSide.Left => (double)px / Math.Max(1, width - 1),
-                    EdgeSide.Right => (double)(width - 1 - px) / Math.Max(1, width - 1),
-                    _ => 1.0,
-                };
-                // Smooth luminous falloff from outer screen edge to inner transparent edge
-                double falloff = Math.Pow(Math.Clamp(1.0 - distRatio, 0.0, 1.0), 1.6);
-                byte a = (byte)Math.Clamp((int)Math.Round(PeakAlpha * falloff * scale), 0, 255);
-                byte pr = (byte)((accent.R * a) / 255);
-                byte pg = (byte)((accent.G * a) / 255);
-                byte pb = (byte)((accent.B * a) / 255);
+                    pixels[rowOffset + px] = 0;
+                    continue;
+                }
+
+                // Wide luminous halo + crisp white-tinted outer light-tube rim
+                double halo = Math.Pow(1.0 - u, 2.15);
+                double rim = d <= 6.0 ? Math.Exp(-(d * d) / 10.5) : 0.0;
+                double combinedAlpha = Math.Min(1.0, (HaloPeakAlpha / 255.0) * halo + (RimPeakAlpha / 255.0) * rim * 0.65);
+                byte a = (byte)Math.Clamp((int)Math.Round(combinedAlpha * clampedScale * 255.0), 0, 255);
+                if (a == 0)
+                {
+                    pixels[rowOffset + px] = 0;
+                    continue;
+                }
+
+                var col = horizontal ? edgeColors[px] : edgeColors[py];
+                double whiteMix = rim * 0.48;
+                double cr = col.R + (255.0 - col.R) * whiteMix;
+                double cg = col.G + (255.0 - col.G) * whiteMix;
+                double cb = col.B + (255.0 - col.B) * whiteMix;
+
+                // Premultiplied BGRA for UpdateLayeredWindow (AC_SRC_ALPHA)
+                byte pr = (byte)Math.Clamp((int)Math.Round((cr * a) / 255.0), 0, 255);
+                byte pg = (byte)Math.Clamp((int)Math.Round((cg * a) / 255.0), 0, 255);
+                byte pb = (byte)Math.Clamp((int)Math.Round((cb * a) / 255.0), 0, 255);
                 uint argb = ((uint)a << 24) | ((uint)pr << 16) | ((uint)pg << 8) | pb;
-                pixels[py * width + px] = unchecked((int)argb);
+                pixels[rowOffset + px] = unchecked((int)argb);
             }
         }
 
         return pixels;
     }
 
-    private static void UpdateStrip(IntPtr hwnd, int x, int y, int width, int height, EdgeSide side, (byte R, byte G, byte B) accent, byte masterOpacity)
+    private static void UpdateStrip(
+        IntPtr hwnd,
+        int x,
+        int y,
+        int width,
+        int height,
+        int screenW,
+        int screenH,
+        int thickness,
+        GlowPalette palette,
+        double phase,
+        double masterScale)
     {
         if (hwnd == IntPtr.Zero || width <= 0 || height <= 0) return;
 
@@ -364,7 +531,7 @@ public static class EdgeGlowOverlay
             hBitmap = CreateDIBSection(screenDc, ref bmi, 0, out IntPtr bits, IntPtr.Zero, 0);
             if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero) return;
 
-            int[] pixels = BuildStripPixels(width, height, side, accent, masterOpacity);
+            int[] pixels = BuildStripPixels(x, y, width, height, screenW, screenH, thickness, palette, phase, masterScale);
             Marshal.Copy(pixels, 0, bits, pixels.Length);
             oldBitmap = SelectObject(memDc, hBitmap);
 
@@ -443,6 +610,7 @@ public static class EdgeGlowOverlay
     [DllImport("user32.dll")] private static extern bool TranslateMessage(ref MSG lpMsg);
     [DllImport("user32.dll")] private static extern nint DispatchMessage(ref MSG lpMsg);
     [DllImport("user32.dll")] private static extern nuint SetTimer(IntPtr hWnd, nuint nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+    [DllImport("user32.dll")] private static extern bool KillTimer(IntPtr hWnd, nuint uIDEvent);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("user32.dll")] private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, int dwFlags);
