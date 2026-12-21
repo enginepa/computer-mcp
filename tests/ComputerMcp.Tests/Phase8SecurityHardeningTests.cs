@@ -294,4 +294,73 @@ public sealed class Phase8SecurityHardeningTests
         Assert.Contains("ComputerMcp Console", SettingsUiPage.Html);
         Assert.Contains("ComputerMcp 控制台", SettingsUiPage.Html);
     }
+
+    [Fact]
+    public async Task EditFileMismatchIncludesNearbyLineContextAndMultiMatchLines()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-p8-hint-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string filePath = Path.Combine(tempDir, "demo.cs");
+        File.WriteAllText(filePath, string.Join("\n", [
+            "line 1 alpha",
+            "line 2 beta",
+            "public void ComputeOrderTotal(int count, decimal price)",
+            "{",
+            "    return;",
+            "}",
+            "dup_token",
+            "dup_token",
+        ]), Encoding.UTF8);
+
+        try
+        {
+            var jm = new ProcessJobManager();
+
+            // 1. 0 matches -> includes nearby numbered lines around closest anchor
+            var ex0 = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await FileTools.EditFileAsync(
+                    filePath,
+                    [new FileEditHunk("public void ComputeOrderTotal(int count, double wrongType)\n{\n    return;\n}", "x", 1)],
+                    verifyCmd: null,
+                    cwd: tempDir,
+                    jobManager: jm));
+            Assert.Contains("最接近位置参考", ex0.Message);
+            Assert.Contains("ComputeOrderTotal(int count, decimal price)", ex0.Message);
+
+            // 2. Multiple matches -> includes exact 1-based line numbers
+            var ex2 = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await FileTools.EditFileAsync(
+                    filePath,
+                    [new FileEditHunk("dup_token", "replaced", 1)],
+                    verifyCmd: null,
+                    cwd: tempDir,
+                    jobManager: jm));
+            Assert.Contains("命中行号: [7, 8]", ex2.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task GrepCodeBatchRunsMultiplePatternsInSingleCall()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-p8-grep-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "a.txt"), "alpha_symbol_111\nbeta_symbol_222\n", Encoding.UTF8);
+
+        try
+        {
+            object res = await SearchTools.GrepCodeBatchAsync(["alpha_symbol_111", "beta_symbol_222"], tempDir);
+            string json = System.Text.Json.JsonSerializer.Serialize(res);
+            Assert.Contains("\"patternCount\":2", json);
+            Assert.Contains("alpha_symbol_111", json);
+            Assert.Contains("beta_symbol_222", json);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

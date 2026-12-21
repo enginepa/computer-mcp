@@ -143,7 +143,7 @@ public sealed class McpServer
         ["write_file"] = ["path", "content", "append"],
         ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "verifyCmd", "verify_cmd", "cwd"],
         ["list_dir"] = ["path", "depth", "includeIgnored", "maxEntries"],
-        ["grep_code"] = ["pattern", "path", "glob", "ignoreCase", "maxResults"],
+        ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
         ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs"],
@@ -419,11 +419,21 @@ public sealed class McpServer
 
     private static async Task<object> HandleGrepCodeAsync(JsonObject args)
     {
-        string pattern = RequireString(args, "pattern");
         string path = RequireString(args, "path");
         string? glob = GetString(args, "glob");
         bool ignoreCase = GetBool(args, "ignoreCase", true);
         int maxResults = GetInt(args, "maxResults", 100);
+
+        if (args["patterns"] is JsonArray patArr && patArr.Count > 0)
+        {
+            var patterns = patArr
+                .Select(n => n?.GetValue<string>() ?? string.Empty)
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .ToList();
+            return await SearchTools.GrepCodeBatchAsync(patterns, path, glob, ignoreCase, maxResults);
+        }
+
+        string pattern = RequireString(args, "pattern");
         return await SearchTools.GrepCodeAsync(pattern, path, glob, ignoreCase, maxResults);
     }
 
@@ -945,15 +955,16 @@ public sealed class McpServer
         new
         {
             name = "grep_code",
-            description = "Search code (rg/regex).",
+            description = "Search code (rg/regex; supports pattern or patterns[]).",
             annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
-                required = new[] { "pattern", "path" },
+                required = new[] { "path" },
                 properties = new
                 {
                     pattern = new { type = "string" },
+                    patterns = new { type = "array", items = new { type = "string" } },
                     path = new { type = "string" },
                     glob = new { type = "string" },
                     ignoreCase = new { type = "boolean" },

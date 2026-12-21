@@ -7,6 +7,37 @@ namespace ComputerMcp.L1;
 
 public static class SearchTools
 {
+    public static async Task<object> GrepCodeBatchAsync(
+        IReadOnlyList<string> patterns,
+        string path,
+        string? glob = null,
+        bool ignoreCase = true,
+        int maxResults = 100)
+    {
+        string[] cleaned = patterns
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Take(10)
+            .ToArray();
+        if (cleaned.Length == 0)
+        {
+            throw new ArgumentException("patterns 不能为空");
+        }
+
+        int perPatternCap = Math.Clamp(maxResults / cleaned.Length, 10, 100);
+        Task<object>[] tasks = cleaned
+            .Select(p => GrepCodeAsync(p, path, glob, ignoreCase, perPatternCap))
+            .ToArray();
+        object[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        return new
+        {
+            path = Path.GetFullPath(path),
+            patternCount = cleaned.Length,
+            results,
+        };
+    }
+
     public static async Task<object> GrepCodeAsync(
         string pattern,
         string path,

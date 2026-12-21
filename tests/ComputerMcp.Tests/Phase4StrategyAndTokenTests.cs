@@ -7,7 +7,7 @@ using Xunit;
 
 namespace ComputerMcp.Tests;
 
-public sealed class Phase4SkydiveAndTokenTests
+public sealed class Phase4StrategyAndTokenTests
 {
     [Fact]
     public void TokenEstimator_HandlesTextCjkImagesAndSchemas()

@@ -220,8 +220,9 @@ public static class FileTools
                 int found = CountOccurrences(working, normOld);
                 if (found != hunk.ExpectedOccurrences)
                 {
+                    string hint = BuildMismatchContextHint(working, normOld, found);
                     throw new InvalidOperationException(
-                        $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。");
+                        $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。{hint}");
                 }
 
                 working = working.Replace(normOld, normNew, StringComparison.Ordinal);
@@ -484,6 +485,94 @@ public static class FileTools
             idx += value.Length;
         }
         return count;
+    }
+
+    internal static string BuildMismatchContextHint(string working, string normOld, int found)
+    {
+        string[] fileLines = working.Split('\n');
+        if (fileLines.Length == 0) return string.Empty;
+
+        // If matched multiple times, report exact 1-based line numbers of occurrences
+        if (found > 1)
+        {
+            var matchLines = new List<int>();
+            int idx = 0;
+            while (matchLines.Count < 8 && (idx = working.IndexOf(normOld, idx, StringComparison.Ordinal)) >= 0)
+            {
+                int lineNo = 1;
+                for (int c = 0; c < idx; c++)
+                {
+                    if (working[c] == '\n') lineNo++;
+                }
+                matchLines.Add(lineNo);
+                idx += normOld.Length;
+            }
+            return matchLines.Count > 0
+                ? $" 命中行号: [{string.Join(", ", matchLines)}]。请扩大 oldText 上下文或显式指定 expectedOccurrences。"
+                : string.Empty;
+        }
+
+        // If 0 matches, find the closest anchor line from oldText and return up to 15 numbered lines
+        string? anchor = normOld
+            .Split('\n')
+            .Select(l => l.Trim())
+            .OrderByDescending(l => l.Length)
+            .FirstOrDefault(l => l.Length >= 4);
+
+        if (string.IsNullOrEmpty(anchor)) return string.Empty;
+
+        int bestIdx = -1;
+        for (int i = 0; i < fileLines.Length; i++)
+        {
+            if (fileLines[i].Contains(anchor, StringComparison.OrdinalIgnoreCase))
+            {
+                bestIdx = i;
+                break;
+            }
+        }
+
+        if (bestIdx < 0)
+        {
+            string[] tokens = anchor.Split([' ', '\t', '(', ')', '{', '}', ';', '.', ',', '"', '\''], StringSplitOptions.RemoveEmptyEntries)
+                .Where(t => t.Length >= 3)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (tokens.Length > 0)
+            {
+                int bestScore = 0;
+                for (int i = 0; i < fileLines.Length; i++)
+                {
+                    int score = 0;
+                    foreach (string tok in tokens)
+                    {
+                        if (fileLines[i].Contains(tok, StringComparison.OrdinalIgnoreCase)) score++;
+                    }
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestIdx = i;
+                    }
+                }
+                if (bestScore < Math.Min(2, tokens.Length)) bestIdx = -1;
+            }
+        }
+
+        if (bestIdx < 0) return string.Empty;
+
+        int start = Math.Max(0, bestIdx - 6);
+        int end = Math.Min(fileLines.Length - 1, start + 14);
+        var sb = new StringBuilder();
+        sb.AppendLine();
+        sb.AppendLine($"最接近位置参考（L{start + 1}-L{end + 1}）：");
+        int charBudget = 1400;
+        for (int i = start; i <= end; i++)
+        {
+            string line = fileLines[i].Length > 180 ? fileLines[i][..180] + "…" : fileLines[i];
+            string entry = $"{i + 1,5} | {line}\n";
+            if (sb.Length + entry.Length > charBudget) break;
+            sb.Append(entry);
+        }
+        return sb.ToString().TrimEnd();
     }
 
     public static List<FileEditHunk> ParseEdits(JsonObject args)
