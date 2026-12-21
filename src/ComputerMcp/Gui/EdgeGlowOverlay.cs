@@ -49,9 +49,10 @@ public static class UserInputWatchdog
         if (idleMs >= guardMs) return;
 
         uint lastAgent = unchecked((uint)Interlocked.Read(ref _lastAgentInputTick));
-        uint sinceAgent = unchecked(lastInput.Value - lastAgent);
-        // If last system input timestamp occurred within the agent echo window after our own SendInput, allow continuation.
-        if (lastAgent != 0 && sinceAgent <= AgentEchoWindowMs) return;
+        int deltaFromAgent = unchecked((int)(lastInput.Value - lastAgent));
+        // If last system input timestamp occurred within the agent echo window around our own SendInput
+        // (either slightly before MarkAgentInput or slightly after), allow continuation.
+        if (lastAgent != 0 && Math.Abs((long)deltaFromAgent) <= AgentEchoWindowMs) return;
 
         throw new SnapshotException(
             SnapshotErrorCodes.UserControl,
@@ -77,8 +78,8 @@ public static class UserInputWatchdog
 
 public static class EdgeGlowOverlay
 {
-    private const int StripThickness = 14;
-    private const byte PeakAlpha = 185;
+    private const int StripThickness = 24;
+    private const byte PeakAlpha = 225;
     private const uint WsPopup = 0x80000000;
     private const uint WsExLayered = 0x00080000;
     private const uint WsExTransparent = 0x00000020;
@@ -204,67 +205,70 @@ public static class EdgeGlowOverlay
 
         while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
         {
-            if (msg.message == WmAppPulse)
+            try
             {
-                int holdMs = (int)Math.Clamp((long)msg.wParam, 200, 10000);
-                int w = GetSystemMetrics(SmCxScreen);
-                int h = GetSystemMetrics(SmCyScreen);
-                var accent = ResolveSystemAccentColor();
+                if (msg.message == WmAppPulse)
+                {
+                    int holdMs = (int)Math.Clamp((long)msg.wParam, 200, 10000);
+                    int w = GetSystemMetrics(SmCxScreen);
+                    int h = GetSystemMetrics(SmCyScreen);
+                    var accent = ResolveSystemAccentColor();
 
-                if (accent != lastAccent || w != lastW || h != lastH)
-                {
-                    RenderAllStrips(strips, w, h, accent, 255);
-                    lastAccent = accent;
-                    lastW = w;
-                    lastH = h;
-                }
-                else if (currentOpacity < 255)
-                {
-                    RenderAllStrips(strips, w, h, accent, 255);
-                }
-
-                currentOpacity = 255;
-                if (!visible)
-                {
-                    foreach (IntPtr hwnd in strips)
+                    if (accent != lastAccent || w != lastW || h != lastH || currentOpacity < 255)
                     {
-                        if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwShowNoActivate);
+                        RenderAllStrips(strips, w, h, accent, 255);
+                        lastAccent = accent;
+                        lastW = w;
+                        lastH = h;
                     }
-                    visible = true;
-                }
 
-                hideDeadlineMs = Environment.TickCount64 + holdMs;
-                SetTimer(IntPtr.Zero, FadeTimerId, 40, IntPtr.Zero);
-                continue;
-            }
-
-            if (msg.message == WmTimer)
-            {
-                if (!visible) continue;
-                long now = Environment.TickCount64;
-                if (now >= hideDeadlineMs)
-                {
-                    int next = currentOpacity - 32;
-                    if (next <= 0)
+                    currentOpacity = 255;
+                    if (!visible)
                     {
-                        currentOpacity = 0;
                         foreach (IntPtr hwnd in strips)
                         {
-                            if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwHide);
+                            if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwShowNoActivate);
                         }
-                        visible = false;
+                        visible = true;
                     }
-                    else
-                    {
-                        currentOpacity = (byte)next;
-                        RenderAllStrips(strips, lastW, lastH, lastAccent, currentOpacity);
-                    }
-                }
-                continue;
-            }
 
-            TranslateMessage(ref msg);
-            DispatchMessage(ref msg);
+                    hideDeadlineMs = Environment.TickCount64 + holdMs;
+                    SetTimer(IntPtr.Zero, FadeTimerId, 40, IntPtr.Zero);
+                    continue;
+                }
+
+                if (msg.message == WmTimer)
+                {
+                    if (!visible) continue;
+                    long now = Environment.TickCount64;
+                    if (now >= hideDeadlineMs)
+                    {
+                        int next = currentOpacity - 24;
+                        if (next <= 0)
+                        {
+                            currentOpacity = 0;
+                            foreach (IntPtr hwnd in strips)
+                            {
+                                if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwHide);
+                            }
+                            visible = false;
+                        }
+                        else
+                        {
+                            currentOpacity = (byte)next;
+                            RenderAllStrips(strips, lastW, lastH, lastAccent, currentOpacity);
+                        }
+                    }
+                    continue;
+                }
+
+                TranslateMessage(ref msg);
+                DispatchMessage(ref msg);
+            }
+            catch
+            {
+                // Keep overlay UI thread alive on transient GDI/display errors
+            }
         }
     }
 
@@ -299,7 +303,39 @@ public static class EdgeGlowOverlay
         UpdateStrip(strips[3], Math.Max(0, screenW - t), t, t, Math.Max(1, screenH - t * 2), EdgeSide.Right, accent, masterOpacity);
     }
 
-    private enum EdgeSide { Top, Bottom, Left, Right }
+    internal enum EdgeSide { Top, Bottom, Left, Right }
+
+    internal static int[] BuildStripPixels(int width, int height, EdgeSide side, (byte R, byte G, byte B) accent, byte masterOpacity)
+    {
+        int pixelCount = width * height;
+        int[] pixels = new int[pixelCount];
+        double scale = masterOpacity / 255.0;
+
+        for (int py = 0; py < height; py++)
+        {
+            for (int px = 0; px < width; px++)
+            {
+                double distRatio = side switch
+                {
+                    EdgeSide.Top => (double)py / Math.Max(1, height - 1),
+                    EdgeSide.Bottom => (double)(height - 1 - py) / Math.Max(1, height - 1),
+                    EdgeSide.Left => (double)px / Math.Max(1, width - 1),
+                    EdgeSide.Right => (double)(width - 1 - px) / Math.Max(1, width - 1),
+                    _ => 1.0,
+                };
+                // Smooth luminous falloff from outer screen edge to inner transparent edge
+                double falloff = Math.Pow(Math.Clamp(1.0 - distRatio, 0.0, 1.0), 1.6);
+                byte a = (byte)Math.Clamp((int)Math.Round(PeakAlpha * falloff * scale), 0, 255);
+                byte pr = (byte)((accent.R * a) / 255);
+                byte pg = (byte)((accent.G * a) / 255);
+                byte pb = (byte)((accent.B * a) / 255);
+                uint argb = ((uint)a << 24) | ((uint)pr << 16) | ((uint)pg << 8) | pb;
+                pixels[py * width + px] = unchecked((int)argb);
+            }
+        }
+
+        return pixels;
+    }
 
     private static void UpdateStrip(IntPtr hwnd, int x, int y, int width, int height, EdgeSide side, (byte R, byte G, byte B) accent, byte masterOpacity)
     {
@@ -328,33 +364,8 @@ public static class EdgeGlowOverlay
             hBitmap = CreateDIBSection(screenDc, ref bmi, 0, out IntPtr bits, IntPtr.Zero, 0);
             if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero) return;
 
-            int pixelCount = width * height;
-            uint[] pixels = new uint[pixelCount];
-            double scale = masterOpacity / 255.0;
-
-            for (int py = 0; py < height; py++)
-            {
-                for (int px = 0; px < width; px++)
-                {
-                    double distRatio = side switch
-                    {
-                        EdgeSide.Top => (double)py / Math.Max(1, height - 1),
-                        EdgeSide.Bottom => (double)(height - 1 - py) / Math.Max(1, height - 1),
-                        EdgeSide.Left => (double)px / Math.Max(1, width - 1),
-                        EdgeSide.Right => (double)(width - 1 - px) / Math.Max(1, width - 1),
-                        _ => 1.0,
-                    };
-                    // Quadratic falloff from outer screen edge to inner transparent edge
-                    double falloff = (1.0 - distRatio) * (1.0 - distRatio);
-                    byte a = (byte)Math.Clamp((int)Math.Round(PeakAlpha * falloff * scale), 0, 255);
-                    byte pr = (byte)((accent.R * a) / 255);
-                    byte pg = (byte)((accent.G * a) / 255);
-                    byte pb = (byte)((accent.B * a) / 255);
-                    pixels[py * width + px] = ((uint)a << 24) | ((uint)pr << 16) | ((uint)pg << 8) | pb;
-                }
-            }
-
-            Marshal.Copy(unchecked((int[])(object)pixels), 0, bits, pixelCount);
+            int[] pixels = BuildStripPixels(width, height, side, accent, masterOpacity);
+            Marshal.Copy(pixels, 0, bits, pixels.Length);
             oldBitmap = SelectObject(memDc, hBitmap);
 
             var ptDst = new POINT { X = x, Y = y };

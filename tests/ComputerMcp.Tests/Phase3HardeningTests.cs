@@ -14,6 +14,13 @@ public sealed class Phase3HardeningTests
     {
         var (r, g, b) = EdgeGlowOverlay.ResolveSystemAccentColor();
         Assert.True(r + g + b > 24, $"Expected non-black accent color, got ({r},{g},{b})");
+
+        int[] pixels = EdgeGlowOverlay.BuildStripPixels(16, 24, EdgeGlowOverlay.EdgeSide.Top, (r, g, b), 255);
+        Assert.Equal(16 * 24, pixels.Length);
+        uint outerPixel = unchecked((uint)pixels[0]);
+        uint innerPixel = unchecked((uint)pixels[^1]);
+        Assert.True((outerPixel >> 24) > 200, "Outer edge should be strongly visible");
+        Assert.Equal(0u, innerPixel >> 24);
     }
 
     [Fact]
@@ -39,6 +46,13 @@ public sealed class Phase3HardeningTests
             now = 99_650;
             UserInputWatchdog.MarkAgentInput();
             now = 100_000;
+            UserInputWatchdog.EnsureUserIdle(force: false, overrideGuardMs: 1500);
+
+            // SendInput updated lastInput slightly BEFORE MarkAgentInput (99_695 vs 99_700) -> still within echo window -> allowed
+            now = 99_700;
+            UserInputWatchdog.MarkAgentInput();
+            lastInput = 99_695;
+            now = 100_500;
             UserInputWatchdog.EnsureUserIdle(force: false, overrideGuardMs: 1500);
 
             // Idle longer than guard -> allowed
