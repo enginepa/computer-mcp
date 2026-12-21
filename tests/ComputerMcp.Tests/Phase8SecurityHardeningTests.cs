@@ -285,4 +285,13 @@ public sealed class Phase8SecurityHardeningTests
         Assert.True(WorkerTools.LooksLikeResumeSessionError("conversation expired", ""));
         Assert.False(WorkerTools.LooksLikeResumeSessionError("Build FAILED. 2 Error(s)", "CS1002: ; expected"));
     }
+
+    [Fact]
+    public void SettingsUiContainsBilingualI18nToggleAndDictionary()
+    {
+        Assert.Contains("id=\"btnLang\"", SettingsUiPage.Html);
+        Assert.Contains("const I18N =", SettingsUiPage.Html);
+        Assert.Contains("ComputerMcp Console", SettingsUiPage.Html);
+        Assert.Contains("ComputerMcp 控制台", SettingsUiPage.Html);
+    }
 }

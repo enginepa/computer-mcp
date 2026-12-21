@@ -192,14 +192,15 @@ internal static class SettingsUiPage
         <body>
           <header>
             <h1>
-              <span>ComputerMcp 控制台</span>
+              <span data-i18n="title">ComputerMcp 控制台</span>
               <span id="hdrVersion" class="badge">v1.3.1</span>
               <span id="hdrIl" class="badge">IL</span>
-              <span id="hdrState" class="badge ok">运行中</span>
+              <span id="hdrState" class="badge ok" data-i18n="stateRunning">运行中</span>
             </h1>
             <div class="actions">
-              <button id="btnPause" class="btn warn" onclick="togglePause()">暂停执行</button>
-              <button class="btn" onclick="refreshAll()">刷新状态</button>
+              <button id="btnLang" class="btn small" onclick="toggleLang()">EN</button>
+              <button id="btnPause" class="btn warn" onclick="togglePause()" data-i18n="btnPause">暂停执行</button>
+              <button class="btn" onclick="refreshAll()" data-i18n="btnRefresh">刷新状态</button>
             </div>
           </header>
 
@@ -208,27 +209,27 @@ internal static class SettingsUiPage
             <section class="card">
               <div class="card-head">
                 <div>
-                  <h2>环境三层面板（Shell / CLI / Tools）</h2>
-                  <div id="envSummary" class="sub">正在加载探测结果...</div>
+                  <h2 data-i18n="secEnvTitle">环境三层面板（Shell / CLI / Tools）</h2>
+                  <div id="envSummary" class="sub" data-i18n="loadingProbe">正在加载探测结果...</div>
                 </div>
-                <button class="btn primary" onclick="refreshEnv()">重新探测</button>
+                <button class="btn primary" onclick="refreshEnv()" data-i18n="btnReprobe">重新探测</button>
               </div>
               <div class="grid-3">
                 <div class="subbox">
-                  <h3>Shell (sh 执行载体)</h3>
+                  <h3 data-i18n="subShell">Shell (sh 执行载体)</h3>
                   <div id="shellRadios" class="radio-list"></div>
-                  <h3>首选脚本运行时</h3>
+                  <h3 data-i18n="subRuntime">首选脚本运行时</h3>
                   <div id="runtimeRadios" class="radio-list"></div>
-                  <div class="sub">切换后立即热生效，缺失项已自动灰显。</div>
+                  <div class="sub" data-i18n="shellHint">切换后立即热生效，缺失项已自动灰显。</div>
                 </div>
                 <div class="subbox">
-                  <h3>CLI (能力工具 / Worker 池)</h3>
+                  <h3 data-i18n="subCli">CLI (能力工具 / Worker 池)</h3>
                   <div id="workerPools" class="sub" style="margin-bottom:6px"></div>
-                  <table id="cliTable"><thead><tr><th>名称</th><th>状态</th><th>版本</th></tr></thead><tbody></tbody></table>
+                  <table id="cliTable"><thead><tr><th data-i18n="thName">名称</th><th data-i18n="thStatus">状态</th><th data-i18n="thVersion">版本</th></tr></thead><tbody></tbody></table>
                 </div>
                 <div class="subbox">
-                  <h3>Tools (加速工具与降级影响)</h3>
-                  <table id="toolsTable"><thead><tr><th>工具</th><th>状态</th><th>缺失影响 / 安装</th></tr></thead><tbody></tbody></table>
+                  <h3 data-i18n="subTools">Tools (加速工具与降级影响)</h3>
+                  <table id="toolsTable"><thead><tr><th data-i18n="thTool">工具</th><th data-i18n="thStatus">状态</th><th data-i18n="thImpact">缺失影响 / 安装</th></tr></thead><tbody></tbody></table>
                 </div>
               </div>
             </section>
@@ -237,31 +238,31 @@ internal static class SettingsUiPage
             <section class="card">
               <div class="card-head">
                 <div>
-                  <h2>安全与视觉设置 + StrategyCache</h2>
-                  <div class="sub">修改立即持久化至 runtime-settings.json 并内存热生效</div>
+                  <h2 data-i18n="secSafetyTitle">安全与视觉设置 + StrategyCache</h2>
+                  <div class="sub" data-i18n="secSafetySub">修改立即持久化至 runtime-settings.json 并内存热生效</div>
                 </div>
-                <button class="btn primary" onclick="saveSettings()">保存设置</button>
+                <button class="btn primary" onclick="saveSettings()" data-i18n="btnSaveSettings">保存设置</button>
               </div>
               <div class="grid-2">
                 <div class="subbox">
-                  <h3>运行开关</h3>
-                  <div class="switch-row"><label for="optHighRisk">高危确认门禁（HKLM / 防火墙 / 递归删除）</label><input id="optHighRisk" type="checkbox" /></div>
-                  <div class="switch-row"><label for="optDoubleEsc">双击 Esc 全局急停（run_steps / wait_for_ui）</label><input id="optDoubleEsc" type="checkbox" /></div>
-                  <div class="switch-row"><label for="optEdgeGlow">边缘呼吸灯（EdgeGlowOverlay）</label><input id="optEdgeGlow" type="checkbox" /></div>
-                  <div class="switch-row"><label for="optCoachOverlay">引导标注浮层（CoachOverlay）</label><input id="optCoachOverlay" type="checkbox" /></div>
-                  <div class="switch-row"><label for="optHoldMs">默认点击驻留 holdMs (0-500)</label><input id="optHoldMs" type="number" min="0" max="500" style="width:90px" /></div>
+                  <h3 data-i18n="subSwitches">运行开关</h3>
+                  <div class="switch-row"><label for="optHighRisk" data-i18n="lblHighRisk">高危确认门禁（HKLM / 防火墙 / 递归删除）</label><input id="optHighRisk" type="checkbox" /></div>
+                  <div class="switch-row"><label for="optDoubleEsc" data-i18n="lblDoubleEsc">双击 Esc 全局急停（run_steps / wait_for_ui）</label><input id="optDoubleEsc" type="checkbox" /></div>
+                  <div class="switch-row"><label for="optEdgeGlow" data-i18n="lblEdgeGlow">边缘呼吸灯（EdgeGlowOverlay）</label><input id="optEdgeGlow" type="checkbox" /></div>
+                  <div class="switch-row"><label for="optCoachOverlay" data-i18n="lblCoachOverlay">引导标注浮层（CoachOverlay）</label><input id="optCoachOverlay" type="checkbox" /></div>
+                  <div class="switch-row"><label for="optHoldMs" data-i18n="lblHoldMs">默认点击驻留 holdMs (0-500)</label><input id="optHoldMs" type="number" min="0" max="500" style="width:90px" /></div>
                   <div style="margin-top:10px">
-                    <div class="sub" style="margin-bottom:4px">受保护目录（每行一个路径，阻止写入/删除）：</div>
-                    <textarea id="optProtectedDirs" placeholder="例如: C:\Data\Important"></textarea>
+                    <div class="sub" style="margin-bottom:4px" data-i18n="lblProtectedDirs">受保护目录（每行一个路径，阻止写入/删除）：</div>
+                    <textarea id="optProtectedDirs" placeholder="e.g. C:\Data\Important"></textarea>
                   </div>
                 </div>
                 <div class="subbox">
                   <div class="card-head" style="margin-bottom:8px">
-                    <h3 style="margin:0">StrategyCache 策略缓存 (<span id="stratCount">0</span>)</h3>
-                    <button class="btn danger small" onclick="clearStrategyCache()">一键清空</button>
+                    <h3 style="margin:0"><span data-i18n="subStratCache">StrategyCache 策略缓存</span> (<span id="stratCount">0</span>)</h3>
+                    <button class="btn danger small" onclick="clearStrategyCache()" data-i18n="btnClearCache">一键清空</button>
                   </div>
                   <div style="max-height:240px;overflow:auto">
-                    <table id="stratTable"><thead><tr><th>窗口特征</th><th>holdMs</th><th>层级统计</th></tr></thead><tbody></tbody></table>
+                    <table id="stratTable"><thead><tr><th data-i18n="thWinSig">窗口特征</th><th>holdMs</th><th data-i18n="thTierStats">层级统计</th></tr></thead><tbody></tbody></table>
                   </div>
                 </div>
               </div>
@@ -271,27 +272,27 @@ internal static class SettingsUiPage
             <section class="card">
               <div class="card-head">
                 <div>
-                  <h2>多通道出站通知</h2>
-                  <div class="sub">支持 toast / mcp / webhook / http 适配器。凭据仅填写环境变量名（authEnv）或在请求头中使用 env:VAR_NAME。</div>
+                  <h2 data-i18n="secNotifyTitle">多通道出站通知</h2>
+                  <div class="sub" data-i18n="secNotifySub">支持 toast / mcp / webhook / http 适配器。凭据仅填写环境变量名（authEnv）或在请求头中使用 env:VAR_NAME。</div>
                 </div>
                 <div class="actions">
-                  <button class="btn" onclick="addNotifyChannel()">+ 添加通道</button>
-                  <button class="btn" onclick="sendTestNotifyAll()">测试全部启用</button>
-                  <button class="btn primary" onclick="saveNotifySettings()">保存通知设置</button>
+                  <button class="btn" onclick="addNotifyChannel()" data-i18n="btnAddChannel">+ 添加通道</button>
+                  <button class="btn" onclick="sendTestNotifyAll()" data-i18n="btnTestAll">测试全部启用</button>
+                  <button class="btn primary" onclick="saveNotifySettings()" data-i18n="btnSaveNotify">保存通知设置</button>
                 </div>
               </div>
               <div class="grid-2">
                 <div class="subbox">
-                  <div class="switch-row"><label for="optNotifyEnabled">启用自动出站通知</label><input id="optNotifyEnabled" type="checkbox" /></div>
-                  <div class="switch-row"><label for="optNotifyMinSec">最小耗时阈值（秒，0-86400）</label><input id="optNotifyMinSec" type="number" min="0" max="86400" style="width:100px" /></div>
+                  <div class="switch-row"><label for="optNotifyEnabled" data-i18n="lblNotifyEnabled">启用自动出站通知</label><input id="optNotifyEnabled" type="checkbox" /></div>
+                  <div class="switch-row"><label for="optNotifyMinSec" data-i18n="lblNotifyMinSec">最小耗时阈值（秒，0-86400）</label><input id="optNotifyMinSec" type="number" min="0" max="86400" style="width:100px" /></div>
                 </div>
                 <div class="subbox">
-                  <h3>触发事件</h3>
+                  <h3 data-i18n="subEvents">触发事件</h3>
                   <div class="event-checks">
-                    <label><input id="evtJobCompleted" type="checkbox" value="job_completed" /><span>job_completed（任务完成）</span></label>
-                    <label><input id="evtJobFailed" type="checkbox" value="job_failed" /><span>job_failed（任务失败/终止）</span></label>
+                    <label><input id="evtJobCompleted" type="checkbox" value="job_completed" /><span data-i18n="evtCompleted">job_completed（任务完成）</span></label>
+                    <label><input id="evtJobFailed" type="checkbox" value="job_failed" /><span data-i18n="evtFailed">job_failed（任务失败/终止）</span></label>
                   </div>
-                  <div class="sub" style="margin-top:8px">通道列表为空或全部禁用时静默跳过，不会回退到任何默认外部路由。</div>
+                  <div class="sub" style="margin-top:8px" data-i18n="notifyHint">通道列表为空或全部禁用时静默跳过，不会回退到任何默认外部路由。</div>
                 </div>
               </div>
               <div id="notifyChannels" class="channel-list"></div>
@@ -301,26 +302,26 @@ internal static class SettingsUiPage
             <section class="card">
               <div class="card-head">
                 <div>
-                  <h2>Token 与路由监控</h2>
-                  <div class="sub">聚合 /metrics/tokens 与各上游路由实时状态</div>
+                  <h2 data-i18n="secMetricsTitle">Token 与路由监控</h2>
+                  <div class="sub" data-i18n="secMetricsSub">聚合 /metrics/tokens 与各上游路由实时状态</div>
                 </div>
                 <span id="metricsUpdated" class="sub"></span>
               </div>
               <div class="kpi-grid">
-                <div class="kpi"><div class="label">累计调用</div><div id="kpiCalls" class="val">0</div></div>
-                <div class="kpi"><div class="label">错误数</div><div id="kpiErrors" class="val">0</div></div>
-                <div class="kpi"><div class="label">估算总 Token</div><div id="kpiTotalTok" class="val">0</div></div>
-                <div class="kpi"><div class="label">省下图像 Token</div><div id="kpiSavedTok" class="val ok">0</div></div>
-                <div class="kpi"><div class="label">Schema 静态开销</div><div id="kpiSchemaTok" class="val">0</div></div>
+                <div class="kpi"><div class="label" data-i18n="kpiCalls">累计调用</div><div id="kpiCalls" class="val">0</div></div>
+                <div class="kpi"><div class="label" data-i18n="kpiErrors">错误数</div><div id="kpiErrors" class="val">0</div></div>
+                <div class="kpi"><div class="label" data-i18n="kpiTotalTok">估算总 Token</div><div id="kpiTotalTok" class="val">0</div></div>
+                <div class="kpi"><div class="label" data-i18n="kpiSavedTok">省下图像 Token</div><div id="kpiSavedTok" class="val ok">0</div></div>
+                <div class="kpi"><div class="label" data-i18n="kpiSchemaTok">Schema 静态开销</div><div id="kpiSchemaTok" class="val">0</div></div>
               </div>
               <div class="grid-2">
                 <div class="subbox">
-                  <h3>路由健康状态</h3>
-                  <table id="routesTable"><thead><tr><th>路径</th><th>ID</th><th>模式</th><th>状态</th></tr></thead><tbody></tbody></table>
+                  <h3 data-i18n="subRoutes">路由健康状态</h3>
+                  <table id="routesTable"><thead><tr><th data-i18n="thPath">路径</th><th>ID</th><th data-i18n="thMode">模式</th><th data-i18n="thStatus">状态</th></tr></thead><tbody></tbody></table>
                 </div>
                 <div class="subbox">
-                  <h3>按路由 Token 统计</h3>
-                  <table id="routeTokTable"><thead><tr><th>路由</th><th>调用</th><th>入 / 出 / 图像</th><th>省流</th></tr></thead><tbody></tbody></table>
+                  <h3 data-i18n="subRouteTok">按路由 Token 统计</h3>
+                  <table id="routeTokTable"><thead><tr><th data-i18n="thRoute">路由</th><th data-i18n="thCalls">调用</th><th data-i18n="thIoTok">入 / 出 / 图像</th><th data-i18n="thSaved">省流</th></tr></thead><tbody></tbody></table>
                 </div>
               </div>
             </section>
@@ -329,6 +330,91 @@ internal static class SettingsUiPage
           <div id="toast" class="toast"></div>
 
           <script>
+            const I18N = {
+              zh: {
+                title: 'ComputerMcp 控制台', stateRunning: '运行中', statePaused: '已暂停',
+                btnPause: '暂停执行', btnResume: '恢复执行', btnRefresh: '刷新状态',
+                secEnvTitle: '环境三层面板（Shell / CLI / Tools）', loadingProbe: '正在加载探测结果...', btnReprobe: '重新探测',
+                subShell: 'Shell (sh 执行载体)', subRuntime: '首选脚本运行时', shellHint: '切换后立即热生效，缺失项已自动灰显。',
+                subCli: 'CLI (能力工具 / Worker 池)', subTools: 'Tools (加速工具与降级影响)',
+                thName: '名称', thStatus: '状态', thVersion: '版本', thTool: '工具', thImpact: '缺失影响 / 安装',
+                secSafetyTitle: '安全与视觉设置 + StrategyCache', secSafetySub: '修改立即持久化至 runtime-settings.json 并内存热生效',
+                btnSaveSettings: '保存设置', subSwitches: '运行开关',
+                lblHighRisk: '高危确认门禁（HKLM / 防火墙 / 递归删除）',
+                lblDoubleEsc: '双击 Esc 全局急停（run_steps / wait_for_ui）',
+                lblEdgeGlow: '边缘呼吸灯（EdgeGlowOverlay）', lblCoachOverlay: '引导标注浮层（CoachOverlay）',
+                lblHoldMs: '默认点击驻留 holdMs (0-500)', lblProtectedDirs: '受保护目录（每行一个路径，阻止写入/删除）：',
+                subStratCache: 'StrategyCache 策略缓存', btnClearCache: '一键清空', thWinSig: '窗口特征', thTierStats: '层级统计',
+                secNotifyTitle: '多通道出站通知',
+                secNotifySub: '支持 toast / mcp / webhook / http 适配器。凭据仅填写环境变量名（authEnv）或在请求头中使用 env:VAR_NAME（仅限 CMCP_* / COMPUTER_MCP_NOTIFY_*）。',
+                btnAddChannel: '+ 添加通道', btnTestAll: '测试全部启用', btnSaveNotify: '保存通知设置',
+                lblNotifyEnabled: '启用自动出站通知', lblNotifyMinSec: '最小耗时阈值（秒，0-86400）',
+                subEvents: '触发事件', evtCompleted: 'job_completed（任务完成）', evtFailed: 'job_failed（任务失败/终止）',
+                notifyHint: '通道列表为空或全部禁用时静默跳过，不会回退到任何默认外部路由。',
+                secMetricsTitle: 'Token 与路由监控', secMetricsSub: '聚合 /metrics/tokens 与各上游路由实时状态',
+                kpiCalls: '累计调用', kpiErrors: '错误数', kpiTotalTok: '估算总 Token', kpiSavedTok: '省下图像 Token', kpiSchemaTok: 'Schema 静态开销',
+                subRoutes: '路由健康状态', subRouteTok: '按路由 Token 统计',
+                thPath: '路径', thMode: '模式', thRoute: '路由', thCalls: '调用', thIoTok: '入 / 出 / 图像', thSaved: '省流',
+                updatedAt: '更新于 ',
+              },
+              en: {
+                title: 'ComputerMcp Console', stateRunning: 'Running', statePaused: 'Paused',
+                btnPause: 'Pause', btnResume: 'Resume', btnRefresh: 'Refresh',
+                secEnvTitle: '3-Tier Environment (Shell / CLI / Tools)', loadingProbe: 'Loading probe report...', btnReprobe: 'Re-probe',
+                subShell: 'Shell (Default Executor)', subRuntime: 'Preferred Script Runtime', shellHint: 'Changes apply live; unavailable options are disabled.',
+                subCli: 'CLI Tools / Worker Pools', subTools: 'Acceleration Tools & Fallbacks',
+                thName: 'Name', thStatus: 'Status', thVersion: 'Version', thTool: 'Tool', thImpact: 'Missing Impact / Install',
+                secSafetyTitle: 'Safety, Visuals & StrategyCache', secSafetySub: 'Changes persist immediately to runtime-settings.json and hot-reload in memory',
+                btnSaveSettings: 'Save Settings', subSwitches: 'Runtime Toggles',
+                lblHighRisk: 'High-Risk Confirmation Gate (HKLM / Firewall / Recursive Delete)',
+                lblDoubleEsc: 'Double-Esc Global Abort (run_steps / wait_for_ui)',
+                lblEdgeGlow: 'Edge Glow Overlay (EdgeGlowOverlay)', lblCoachOverlay: 'Coach Annotation Overlay (CoachOverlay)',
+                lblHoldMs: 'Default Click Hold ms (0-500)', lblProtectedDirs: 'Protected Directories (one path per line; blocks write/delete):',
+                subStratCache: 'StrategyCache Profiles', btnClearCache: 'Clear All', thWinSig: 'Window Signature', thTierStats: 'Tier Stats',
+                secNotifyTitle: 'Multi-Channel Outbound Notifications',
+                secNotifySub: 'Supports toast / mcp / webhook / http adapters. Reference secrets via authEnv or env:VAR_NAME (restricted to CMCP_* / COMPUTER_MCP_NOTIFY_*).',
+                btnAddChannel: '+ Add Channel', btnTestAll: 'Test All Enabled', btnSaveNotify: 'Save Notifications',
+                lblNotifyEnabled: 'Enable Automatic Outbound Notifications', lblNotifyMinSec: 'Min Elapsed Threshold (sec, 0-86400)',
+                subEvents: 'Trigger Events', evtCompleted: 'job_completed (Succeeded)', evtFailed: 'job_failed (Failed / Killed)',
+                notifyHint: 'Silently skipped when no channels are enabled; never falls back to external routes.',
+                secMetricsTitle: 'Token & Route Telemetry', secMetricsSub: 'Aggregated /metrics/tokens and live upstream route health',
+                kpiCalls: 'Total Calls', kpiErrors: 'Errors', kpiTotalTok: 'Est. Total Tokens', kpiSavedTok: 'Saved Image Tokens', kpiSchemaTok: 'Schema Overhead',
+                subRoutes: 'Route Health', subRouteTok: 'Tokens by Route',
+                thPath: 'Path', thMode: 'Mode', thRoute: 'Route', thCalls: 'Calls', thIoTok: 'In / Out / Img', thSaved: 'Saved',
+                updatedAt: 'Updated ',
+              }
+            };
+
+            let curLang = (localStorage.getItem('cmcp_lang') || ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'));
+            if (!I18N[curLang]) curLang = 'en';
+
+            function t(key) {
+              return (I18N[curLang] && I18N[curLang][key]) || (I18N.en && I18N.en[key]) || key;
+            }
+
+            function applyI18n() {
+              document.documentElement.lang = curLang === 'zh' ? 'zh-CN' : 'en';
+              document.title = t('title');
+              document.querySelectorAll('[data-i18n]').forEach(el => {
+                const k = el.getAttribute('data-i18n');
+                if (k) el.textContent = t(k);
+              });
+              const btnLang = document.getElementById('btnLang');
+              if (btnLang) btnLang.textContent = curLang === 'zh' ? 'EN' : '中文';
+              if (curSettings) {
+                const st = document.getElementById('hdrState');
+                const bp = document.getElementById('btnPause');
+                if (st) st.textContent = curSettings.paused ? t('statePaused') : t('stateRunning');
+                if (bp) bp.textContent = curSettings.paused ? t('btnResume') : t('btnPause');
+              }
+            }
+
+            function toggleLang() {
+              curLang = curLang === 'zh' ? 'en' : 'zh';
+              localStorage.setItem('cmcp_lang', curLang);
+              applyI18n();
+            }
+
             let curSettings = null;
             let curEnv = null;
             let draftChannels = [];
@@ -743,7 +829,7 @@ internal static class SettingsUiPage
               document.getElementById('kpiTotalTok').textContent = totals.totalTokens ?? 0;
               document.getElementById('kpiSavedTok').textContent = totals.savedImageTokens ?? 0;
               document.getElementById('kpiSchemaTok').textContent = `${schema.totalEstimatedTokens ?? 0} (${schema.context200kPercent ?? 0}%)`;
-              document.getElementById('metricsUpdated').textContent = '更新于 ' + new Date().toLocaleTimeString();
+              document.getElementById('metricsUpdated').textContent = t('updatedAt') + new Date().toLocaleTimeString();
 
               const routes = Object.entries(health.routes || {});
               document.querySelector('#routesTable tbody').innerHTML = routes.map(([p, r]) =>
@@ -779,6 +865,7 @@ internal static class SettingsUiPage
               }
             }
 
+            applyI18n();
             refreshAll();
             setInterval(loadOverview, 5000);
           </script>

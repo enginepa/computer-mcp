@@ -1,5 +1,7 @@
 # ComputerMcp
 
+**English** | [简体中文](README.zh-CN.md)
+
 A unified, native Windows **Model Context Protocol (MCP)** runtime built on `.NET 11` (`net11.0-windows10.0.19041.0`), combining high-efficiency coding/CLI primitives (`L1`), Text-First Windows GUI automation (`L2-L4`), a non-CDP browser bridge extension, and a single-port multi-path MCP gateway (`--gateway`) in a single executable.
 
 ## Why ComputerMcp?
