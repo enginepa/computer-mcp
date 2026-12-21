@@ -46,6 +46,7 @@ public sealed class McpServer
     private readonly IReadOnlyDictionary<string, IMcpUpstream> _upstreams;
     private readonly EnvironmentProbe _envProbe;
     private readonly RuntimeSettings _settings;
+    private readonly WorkerBindingStore _workerBindings;
     private int _activeCallCount;
 
     public McpServer(
@@ -56,7 +57,8 @@ public sealed class McpServer
         IReadOnlyDictionary<string, IMcpUpstream>? upstreams = null,
         TokenMetricsCollector? tokenMetrics = null,
         EnvironmentProbe? envProbe = null,
-        RuntimeSettings? settings = null)
+        RuntimeSettings? settings = null,
+        WorkerBindingStore? workerBindings = null)
     {
         _jobManager = jobManager ?? new ProcessJobManager();
         _rulesInjector = rulesInjector ?? new WorkspaceRulesInjector();
@@ -67,12 +69,14 @@ public sealed class McpServer
         _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
         _envProbe = envProbe ?? EnvironmentProbe.Current;
         _settings = settings ?? RuntimeSettings.Current;
+        _workerBindings = workerBindings ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath());
         _tokenMetrics.RecordRouteSchema("/computer", GetAllToolDefinitions());
     }
 
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
     public int ActiveCallCount => Volatile.Read(ref _activeCallCount);
     public StrategyCache StrategyCache => _guiServer.SnapshotEngine.StrategyCache;
+    public WorkerBindingStore WorkerBindings => _workerBindings;
 
     public void ClearSession(string sessionId) => _rulesInjector.ClearSession(sessionId);
 
@@ -135,7 +139,7 @@ public sealed class McpServer
         ["grep_code"] = ["pattern", "path", "glob", "ignoreCase", "maxResults"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
-        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "timeoutMs"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs"],
         ["upstream_tools"] = ["route", "filter", "includeSchema"],
         ["upstream_call"] = ["route", "tool", "arguments"],
     };
@@ -231,7 +235,10 @@ public sealed class McpServer
 
             // L1 tools with automatic session-deduplicated workspace rule injection
             string? contextPath = ExtractContextPath(name, args);
-            string? injectedRules = _rulesInjector.CollectNewRulesForPath(sessionId, contextPath);
+            IEnumerable<string>? excludeRulePaths = string.Equals(name, "read_file", StringComparison.Ordinal)
+                ? ExtractReadFileTargets(args)
+                : null;
+            string? injectedRules = _rulesInjector.CollectNewRulesForPath(sessionId, contextPath, excludeRulePaths);
 
             object payload = name switch
             {
@@ -431,6 +438,7 @@ public sealed class McpServer
         string channel = GetString(args, "channel") ?? "auto";
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
+        string? binding = GetString(args, "binding");
         int timeoutMs = GetInt(args, "timeoutMs", ProcessJobManager.DefaultTimeoutMs);
 
         return await WorkerTools.DispatchWorkerAsync(
@@ -442,7 +450,26 @@ public sealed class McpServer
             timeoutMs,
             _jobManager,
             model,
-            resumeSessionId);
+            resumeSessionId,
+            binding,
+            _workerBindings,
+            _settings.WorkerBindings);
+    }
+
+    private static List<string> ExtractReadFileTargets(JsonObject args)
+    {
+        var list = new List<string>();
+        string? single = GetString(args, "path");
+        if (!string.IsNullOrWhiteSpace(single)) list.Add(single);
+        if (args["paths"] is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                string? s = item?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(s)) list.Add(s);
+            }
+        }
+        return list;
     }
 
     private IMcpUpstream ResolveUpstream(string route)
@@ -955,6 +982,7 @@ public sealed class McpServer
                     channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh-1214", "dsh", "opencode", "claude" } },
                     model = new { type = "string" },
                     resumeSessionId = new { type = "string" },
+                    binding = new { type = "string" },
                     timeoutMs = new { type = "integer" },
                 }
             }

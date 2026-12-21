@@ -708,7 +708,8 @@ public sealed class SnapshotEngine
                                    !double.IsNaN(rw) && !double.IsNaN(rh);
                 bool hasArea = validNumber && rw > 0 && rh > 0 && w > 0 && h > 0;
                 bool hasText = !string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(value);
-                keep = !node.IsOffscreen && hasArea && (interactive || hasText);
+                bool isUnnamedPureContainer = !hasText && ContainerRoles.Contains(role) && !InteractiveRoles.Contains(role);
+                keep = !node.IsOffscreen && hasArea && (interactive || hasText) && !isUnnamedPureContainer;
             }
             catch
             {

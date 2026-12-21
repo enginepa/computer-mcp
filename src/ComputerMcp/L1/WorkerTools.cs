@@ -43,7 +43,10 @@ public static class WorkerTools
         int timeoutMs,
         ProcessJobManager jobManager,
         string? model = null,
-        string? resumeSessionId = null)
+        string? resumeSessionId = null,
+        string? binding = null,
+        WorkerBindingStore? bindingStore = null,
+        WorkerBindingSettings? bindingSettings = null)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -57,6 +60,23 @@ public static class WorkerTools
             throw new DirectoryNotFoundException($"工作目录不存在: {fullWorkDir}");
         }
 
+        string? normalizedBinding = string.IsNullOrWhiteSpace(binding)
+            ? null
+            : WorkerBindingStore.NormalizeAndValidateAlias(binding);
+        WorkerBindingStore? activeStore = normalizedBinding is not null
+            ? (bindingStore ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath()))
+            : null;
+        IDisposable? bindingLease = null;
+        if (normalizedBinding is not null && activeStore is not null)
+        {
+            if (!activeStore.TryAcquire(normalizedBinding, out bindingLease))
+            {
+                throw new InvalidOperationException($"Worker 绑定 '{normalizedBinding}' 正在执行中，禁止并发复用同一会话；请等待当前任务结束或使用不同 binding 别名。");
+            }
+        }
+
+        try
+        {
         string tempRoot = Environment.GetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR") ?? Path.GetTempPath();
         Directory.CreateDirectory(tempRoot);
         string specFile = Path.Combine(tempRoot, $"worker-spec-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Random.Shared.Next(1000, 9999)}.md");
@@ -76,8 +96,10 @@ public static class WorkerTools
         }
         File.WriteAllText(specFile, fullSpec.ToString(), Utf8NoBom);
 
-        string[] channelOrder = (channel ?? "auto").Trim().ToLowerInvariant() switch
+        string normalizedChannel = (channel ?? "auto").Trim().ToLowerInvariant();
+        string[] channelOrder = normalizedChannel switch
         {
+            "auto" when normalizedBinding is not null => ["agy", "dsh-1214", "dsh", "opencode", "claude"],
             "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
             "agy" => ["agy"],
             "dsh" => ["dsh"],
@@ -90,10 +112,28 @@ public static class WorkerTools
         var attempts = new List<object>();
         CommandRunResult? finalRun = null;
         string? channelUsed = null;
+        WorkerBindingDecision? bindingDecision = null;
+        bool retriedFreshAfterResumeFailure = false;
 
         foreach (string ch in channelOrder)
         {
-            var (cmd, env, available, skipReason) = BuildWorkerInvocation(ch, specFile, model, resumeSessionId);
+            string? effectiveResumeId = resumeSessionId;
+            if (normalizedBinding is not null &&
+                activeStore is not null &&
+                string.IsNullOrWhiteSpace(effectiveResumeId) &&
+                string.Equals(ch, "agy", StringComparison.OrdinalIgnoreCase))
+            {
+                string resolvedAgyModel = ResolveAgyModel(model);
+                bindingDecision = activeStore.EvaluateReuse(
+                    normalizedBinding,
+                    "agy",
+                    resolvedAgyModel,
+                    fullWorkDir,
+                    bindingSettings);
+                effectiveResumeId = bindingDecision.ResumeSessionId;
+            }
+
+            var (cmd, env, available, skipReason) = BuildWorkerInvocation(ch, specFile, model, effectiveResumeId);
             if (!available)
             {
                 attempts.Add(new { channel = ch, skipped = true, reason = skipReason });
@@ -118,6 +158,12 @@ public static class WorkerTools
                     channelUsed = ch,
                     jobId = run.JobId,
                     specFile,
+                    binding = normalizedBinding is null ? null : new
+                    {
+                        alias = normalizedBinding,
+                        status = bindingDecision?.Status ?? "running",
+                        rotatedReason = bindingDecision?.RotatedReason,
+                    },
                     stdoutTail = run.Stdout,
                     stderrTail = run.Stderr,
                     note = "Worker 已转入后台执行，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。",
@@ -131,7 +177,45 @@ public static class WorkerTools
                 exitCode = run.ExitCode,
                 durationMs = run.DurationMs,
                 rateLimited = hitRateLimit,
+                resumed = !string.IsNullOrWhiteSpace(effectiveResumeId),
             });
+
+            // Auto-invalidate and retry once cleanly if bound agy --resume fails (not rate-limited)
+            if (run.ExitCode != 0 &&
+                !hitRateLimit &&
+                normalizedBinding is not null &&
+                activeStore is not null &&
+                string.Equals(ch, "agy", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(effectiveResumeId) &&
+                string.IsNullOrWhiteSpace(resumeSessionId))
+            {
+                activeStore.Invalidate(normalizedBinding);
+                retriedFreshAfterResumeFailure = true;
+                var (freshCmd, freshEnv, freshAvail, _) = BuildWorkerInvocation(ch, specFile, model, resumeSessionId: null);
+                if (freshAvail)
+                {
+                    var retryRun = await jobManager.RunAsync(
+                        command: freshCmd,
+                        shell: "cmd",
+                        cwd: fullWorkDir,
+                        timeoutMs: timeoutMs,
+                        background: false,
+                        extraEnv: freshEnv,
+                        label: $"worker:{ch}:fresh");
+                    bool retryRateLimit = RateLimitRegex.IsMatch(retryRun.Stdout) || RateLimitRegex.IsMatch(retryRun.Stderr);
+                    attempts.Add(new
+                    {
+                        channel = ch,
+                        exitCode = retryRun.ExitCode,
+                        durationMs = retryRun.DurationMs,
+                        rateLimited = retryRateLimit,
+                        resumed = false,
+                        retryAfterResumeFailure = true,
+                    });
+                    run = retryRun;
+                    hitRateLimit = retryRateLimit;
+                }
+            }
 
             if (run.ExitCode == 0 && !hitRateLimit)
             {
@@ -177,6 +261,64 @@ public static class WorkerTools
             ? TryParseAgyJsonOutput(finalRun.Stdout)
             : null;
 
+        object? bindingSummary = null;
+        if (normalizedBinding is not null && activeStore is not null)
+        {
+            if (string.Equals(channelUsed, "agy", StringComparison.OrdinalIgnoreCase))
+            {
+                string finalStatus = retriedFreshAfterResumeFailure
+                    ? "rotated_resume_failed"
+                    : (bindingDecision?.Status ?? "cold_start");
+                string? finalRotatedReason = retriedFreshAfterResumeFailure
+                    ? "上次 --resume 失败，已自动丢弃旧会话并冷启重跑。"
+                    : bindingDecision?.RotatedReason;
+
+                if (finalRun.ExitCode == 0 && !string.IsNullOrWhiteSpace(agyMeta?.ConversationId))
+                {
+                    bool wasReused = !retriedFreshAfterResumeFailure &&
+                                     string.Equals(bindingDecision?.Status, "reused", StringComparison.Ordinal);
+                    WorkerBindingEntry saved = activeStore.RecordSuccess(
+                        normalizedBinding,
+                        "agy",
+                        ResolveAgyModel(model),
+                        fullWorkDir,
+                        agyMeta.ConversationId!,
+                        agyMeta.Usage?.InputTokens,
+                        agyMeta.Usage?.CacheReadTokens,
+                        wasReused);
+                    bindingSummary = new
+                    {
+                        alias = saved.Alias,
+                        status = finalStatus,
+                        rotatedReason = finalRotatedReason,
+                        sessionId = saved.SessionId,
+                        dispatchCount = saved.DispatchCount,
+                        lastInputTokens = saved.LastInputTokens,
+                        lastCacheReadTokens = saved.LastCacheReadTokens,
+                    };
+                }
+                else
+                {
+                    bindingSummary = new
+                    {
+                        alias = normalizedBinding,
+                        status = finalStatus,
+                        rotatedReason = finalRotatedReason,
+                        persisted = false,
+                    };
+                }
+            }
+            else
+            {
+                bindingSummary = new
+                {
+                    alias = normalizedBinding,
+                    status = "unsupported_channel",
+                    note = $"通道 '{channelUsed}' 暂不支持持久对话绑定，本次已降级为无状态执行（当前仅 agy 支持）。",
+                };
+            }
+        }
+
         return new
         {
             status = finalRun.ExitCode == 0 ? "completed" : "failed",
@@ -190,6 +332,7 @@ public static class WorkerTools
             diffStat = gitDiffStatRun.Stdout.Trim(),
             verifyResult,
             conversationId = agyMeta?.ConversationId,
+            binding = bindingSummary,
             agyUsage = agyMeta is null ? null : new
             {
                 status = agyMeta.Status,
@@ -204,6 +347,11 @@ public static class WorkerTools
             workerStdout = finalRun.Stdout,
             workerStderr = finalRun.Stderr,
         };
+        }
+        finally
+        {
+            bindingLease?.Dispose();
+        }
     }
 
     public static string ResolveAgyModel(string? explicitModel = null)

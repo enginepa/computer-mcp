@@ -52,7 +52,7 @@ public static class SearchTools
 
             var (stdout, stderr, exitCode) = await RunQuickProcessAsync(psi, 15_000);
             var lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                .Select(l => l.TrimEnd('\r'))
+                .Select(l => TruncateGrepMatchLine(l.TrimEnd('\r'), pattern, ignoreCase))
                 .ToList();
             bool truncated = lines.Count > cap;
             if (truncated) lines = lines.Take(cap).ToList();
@@ -89,7 +89,7 @@ public static class SearchTools
                     lineNo++;
                     if (regex.IsMatch(line))
                     {
-                        fallbackMatches.Add($"{f}:{lineNo}:{line.TrimEnd()}");
+                        fallbackMatches.Add(TruncateGrepMatchLine($"{f}:{lineNo}:{line.TrimEnd()}", pattern, ignoreCase));
                         if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
                     }
                 }
@@ -109,6 +109,63 @@ public static class SearchTools
             truncated = fbTruncated,
             matches = fallbackMatches,
         };
+    }
+
+    private static readonly Regex GrepPrefixRegex = new(@"^(?:[A-Za-z]:)?[^:\r\n]*:\d+:", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Truncates overlong single-line grep matches (e.g., minified JS bundles) around the first match
+    /// while preserving the file:line: prefix.
+    /// </summary>
+    public static string TruncateGrepMatchLine(string rawLine, string pattern, bool ignoreCase, int maxContentChars = 320)
+    {
+        if (string.IsNullOrEmpty(rawLine) || maxContentChars < 40) return rawLine;
+
+        Match prefixMatch = GrepPrefixRegex.Match(rawLine);
+        string prefix = prefixMatch.Success ? prefixMatch.Value : string.Empty;
+        string content = prefixMatch.Success ? rawLine[prefix.Length..] : rawLine;
+
+        if (content.Length <= maxContentChars) return rawLine;
+
+        int matchIndex = -1;
+        int matchLen = 0;
+        if (!string.IsNullOrEmpty(pattern))
+        {
+            try
+            {
+                var rx = new Regex(pattern, ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None, TimeSpan.FromMilliseconds(50));
+                Match m = rx.Match(content);
+                if (m.Success)
+                {
+                    matchIndex = m.Index;
+                    matchLen = m.Length;
+                }
+            }
+            catch
+            {
+                matchIndex = content.IndexOf(pattern, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+                matchLen = matchIndex >= 0 ? pattern.Length : 0;
+            }
+        }
+
+        int start = 0;
+        if (matchIndex >= 0)
+        {
+            int lead = Math.Min(120, maxContentChars / 3);
+            start = Math.Max(0, matchIndex - lead);
+            if (start + maxContentChars > content.Length)
+            {
+                start = Math.Max(0, content.Length - maxContentChars);
+            }
+            // Ensure match start is always inside the window even for very long matchLen
+            if (matchIndex < start) start = matchIndex;
+        }
+
+        int sliceLen = Math.Min(maxContentChars, content.Length - start);
+        string snippet = content.Substring(start, sliceLen);
+        string leftEllipsis = start > 0 ? "..." : string.Empty;
+        string rightEllipsis = (start + sliceLen) < content.Length ? "..." : string.Empty;
+        return $"{prefix}{leftEllipsis}{snippet}{rightEllipsis}";
     }
 
     public static async Task<object> FindFilesAsync(

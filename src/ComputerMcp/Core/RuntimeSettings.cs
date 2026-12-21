@@ -77,6 +77,20 @@ public sealed class NotificationSettings
     };
 }
 
+public sealed class WorkerBindingSettings
+{
+    public int IdleTtlMinutes { get; set; } = 10;
+    public long MaxInputTokens { get; set; } = 80_000;
+    public int MaxDispatches { get; set; } = 8;
+
+    public WorkerBindingSettings Clone() => new()
+    {
+        IdleTtlMinutes = IdleTtlMinutes,
+        MaxInputTokens = MaxInputTokens,
+        MaxDispatches = MaxDispatches,
+    };
+}
+
 public sealed class RuntimeSettingsData
 {
     public string DefaultShell { get; set; } = "bash";
@@ -89,6 +103,7 @@ public sealed class RuntimeSettingsData
     public int DefaultClickHoldMs { get; set; } = 35;
     public bool Paused { get; set; } = false;
     public NotificationSettings Notifications { get; set; } = new();
+    public WorkerBindingSettings WorkerBindings { get; set; } = new();
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 
     public RuntimeSettingsData Clone() => new()
@@ -103,6 +118,7 @@ public sealed class RuntimeSettingsData
         DefaultClickHoldMs = DefaultClickHoldMs,
         Paused = Paused,
         Notifications = (Notifications ?? new NotificationSettings()).Clone(),
+        WorkerBindings = (WorkerBindings ?? new WorkerBindingSettings()).Clone(),
         UpdatedAtUtc = UpdatedAtUtc,
     };
 }
@@ -119,6 +135,7 @@ public sealed class RuntimeSettingsPatch
     public int? DefaultClickHoldMs { get; set; }
     public bool? Paused { get; set; }
     public NotificationSettings? Notifications { get; set; }
+    public WorkerBindingSettings? WorkerBindings { get; set; }
 }
 
 /// <summary>
@@ -225,6 +242,11 @@ public sealed class RuntimeSettings
         get { lock (_gate) return _data.Notifications.Clone(); }
     }
 
+    public WorkerBindingSettings WorkerBindings
+    {
+        get { lock (_gate) return _data.WorkerBindings.Clone(); }
+    }
+
     public RuntimeSettingsData ApplyPatch(RuntimeSettingsPatch patch, bool validateStrict = true)
     {
         RuntimeSettingsData snapshot;
@@ -270,6 +292,10 @@ public sealed class RuntimeSettings
             if (patch.Notifications is not null)
             {
                 next.Notifications = NormalizeNotifications(patch.Notifications, validateStrict);
+            }
+            if (patch.WorkerBindings is not null)
+            {
+                next.WorkerBindings = NormalizeWorkerBindings(patch.WorkerBindings);
             }
 
             if (patch.ProtectedDirectories is not null)
@@ -349,7 +375,19 @@ public sealed class RuntimeSettings
             DefaultClickHoldMs = Math.Clamp(data.DefaultClickHoldMs, 0, 500),
             Paused = data.Paused,
             Notifications = NormalizeNotifications(data.Notifications, validateStrict: false),
+            WorkerBindings = NormalizeWorkerBindings(data.WorkerBindings),
             UpdatedAtUtc = data.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : data.UpdatedAtUtc,
+        };
+    }
+
+    private static WorkerBindingSettings NormalizeWorkerBindings(WorkerBindingSettings? src)
+    {
+        if (src is null) return new WorkerBindingSettings();
+        return new WorkerBindingSettings
+        {
+            IdleTtlMinutes = Math.Clamp(src.IdleTtlMinutes, 1, 1440),
+            MaxInputTokens = Math.Clamp(src.MaxInputTokens, 4_000, 1_000_000),
+            MaxDispatches = Math.Clamp(src.MaxDispatches, 1, 100),
         };
     }
 

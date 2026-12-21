@@ -17,22 +17,43 @@ public sealed class WorkspaceRulesInjector
         _maxBytes = Math.Max(2048, maxBytes);
     }
 
-    public string? CollectNewRulesForPath(string sessionId, string? targetPath)
+    public string? CollectNewRulesForPath(
+        string sessionId,
+        string? targetPath,
+        IEnumerable<string>? excludeRulePaths = null)
     {
         if (string.IsNullOrWhiteSpace(targetPath)) return null;
 
         string? startDir = ResolveDirectory(targetPath);
         if (string.IsNullOrEmpty(startDir)) return null;
 
+        HashSet<string>? excluded = null;
+        if (excludeRulePaths is not null)
+        {
+            foreach (string raw in excludeRulePaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                try
+                {
+                    excluded ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    excluded.Add(Path.GetFullPath(raw));
+                }
+                catch { }
+            }
+        }
+
         var seen = _sessionInjected.GetOrAdd(sessionId, _ => new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
         object sessionLock = _sessionLocks.GetOrAdd(sessionId, _ => new object());
         lock (sessionLock)
         {
-            return CollectNewRulesLocked(startDir, seen);
+            return CollectNewRulesLocked(startDir, seen, excluded);
         }
     }
 
-    private string? CollectNewRulesLocked(string startDir, ConcurrentDictionary<string, string> seen)
+    private string? CollectNewRulesLocked(
+        string startDir,
+        ConcurrentDictionary<string, string> seen,
+        HashSet<string>? excluded)
     {
         var sb = new StringBuilder();
         int remaining = _maxBytes;
@@ -42,15 +63,15 @@ public sealed class WorkspaceRulesInjector
         var chainNearestFirst = BuildDirectoryChainNearestFirst(startDir);
         foreach (string dir in chainNearestFirst)
         {
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref remaining);
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref remaining);
+            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref remaining, excluded);
+            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref remaining, excluded);
 
             string rulesDir = Path.Combine(dir, ".agents", "rules");
             if (Directory.Exists(rulesDir))
             {
                 foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
-                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref remaining);
+                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref remaining, excluded);
                 }
             }
         }
@@ -68,7 +89,7 @@ public sealed class WorkspaceRulesInjector
 
         if (!string.IsNullOrWhiteSpace(globalRulesPath) && File.Exists(globalRulesPath))
         {
-            TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref remaining);
+            TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref remaining, excluded);
         }
 
         // 3. Skills index (project-local nearest first, then global; name + description only)
@@ -93,6 +114,8 @@ public sealed class WorkspaceRulesInjector
 
         return sb.Length > 0 ? sb.ToString().TrimEnd() : null;
     }
+
+    public int TrackedSessionCount => _sessionInjected.Count;
 
     public void ClearSession(string sessionId)
     {
@@ -163,7 +186,8 @@ public sealed class WorkspaceRulesInjector
         ConcurrentDictionary<string, string> seen,
         string filePath,
         string tag,
-        ref int remaining)
+        ref int remaining,
+        HashSet<string>? excluded = null)
     {
         if (remaining <= 128 || !File.Exists(filePath)) return;
 
@@ -175,6 +199,10 @@ public sealed class WorkspaceRulesInjector
             string fingerprint = $"{mtimeTicks}|{ComputeShortHash(content)}";
 
             if (!TryClaimVersion(seen, fullPath, fingerprint)) return;
+
+            // Target file is already being read verbatim by read_file; claim its version to prevent
+            // duplicate injection on the next call while skipping redundant echo in this response.
+            if (excluded is not null && excluded.Contains(fullPath)) return;
 
             string header = $"<!-- [{tag}] {filePath} -->\n";
             string body = content.Trim();

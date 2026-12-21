@@ -1419,7 +1419,16 @@ public sealed class GuiServer
         string? snapshotText = null;
         if (allOk && includeSnapshotAfter)
         {
-            object snapOut = HandleScreenSnapshot(snapshotOpts ?? new JsonObject());
+            JsonObject afterOpts = snapshotOpts is not null
+                ? (JsonObject)snapshotOpts.DeepClone()
+                : new JsonObject();
+            if (!afterOpts.ContainsKey("diffFromLast") &&
+                !afterOpts.ContainsKey("diffMode") &&
+                _snapshotEngine.LastSession is not null)
+            {
+                afterOpts["diffFromLast"] = true;
+            }
+            object snapOut = HandleScreenSnapshot(afterOpts);
             snapshotText = ExtractStepText(snapOut);
         }
 

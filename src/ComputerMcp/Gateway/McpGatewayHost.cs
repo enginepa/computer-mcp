@@ -939,13 +939,19 @@ public sealed class McpGatewayHost
         var now = DateTimeOffset.UtcNow;
         foreach (var kv in _sessions)
         {
-            if (now - kv.Value > SessionIdleTtl) _sessions.TryRemove(kv.Key, out _);
+            if (now - kv.Value > SessionIdleTtl && _sessions.TryRemove(kv.Key, out _))
+            {
+                _computerServer.ClearSession(kv.Key);
+            }
         }
         if (_sessions.Count > MaxSessions)
         {
             foreach (var old in _sessions.OrderBy(kv => kv.Value).Take(_sessions.Count - MaxSessions))
             {
-                _sessions.TryRemove(old.Key, out _);
+                if (_sessions.TryRemove(old.Key, out _))
+                {
+                    _computerServer.ClearSession(old.Key);
+                }
             }
         }
     }
