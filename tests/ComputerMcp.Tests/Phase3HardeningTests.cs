@@ -20,17 +20,25 @@ public sealed class Phase3HardeningTests
         Assert.True(palette.Primary.R + palette.Primary.G + palette.Primary.B > 350);
 
         // Verify exact mathematical continuity at the Top/Left corner seam (y = thickness - 1 vs y = thickness)
-        const int t = 48;
+        const int t = 36;
         double dTopSeam = EdgeGlowOverlay.ComputeCornerContinuousDistance(10, t - 1, 1920, 1080, t);
         double dLeftSeam = EdgeGlowOverlay.ComputeCornerContinuousDistance(10, t, 1920, 1080, t);
         Assert.True(Math.Abs(dTopSeam - dLeftSeam) < 0.05, $"Corner seam discontinuity: {dTopSeam} vs {dLeftSeam}");
+
+        // Verify multi-hue aurora spectrum produces distinct high-contrast colors around perimeter
+        var c0 = EdgeGlowOverlay.SampleAuroraColor(0.0, phase: 0.0);
+        var c1 = EdgeGlowOverlay.SampleAuroraColor(0.5, phase: 0.0);
+        int colorDelta = Math.Abs(c0.R - c1.R) + Math.Abs(c0.G - c1.G) + Math.Abs(c0.B - c1.B);
+        Assert.True(colorDelta > 120, $"Expected high-contrast aurora colors, got delta={colorDelta}");
 
         int[] pixels = EdgeGlowOverlay.BuildStripPixels(0, 0, 120, t, 1920, 1080, t, palette, phase: 0.5, masterScale: 1.0);
         Assert.Equal(120 * t, pixels.Length);
         uint outerPixel = unchecked((uint)pixels[60]);
         uint innerPixel = unchecked((uint)pixels[(t - 1) * 120 + 60]);
+        uint cornerInterior = unchecked((uint)pixels[12 * 120 + 12]);
         Assert.True((outerPixel >> 24) > 220, "Outer rim should be strongly visible");
         Assert.True((innerPixel >> 24) < 15, "Inner halo edge should feather near zero");
+        Assert.True((cornerInterior >> 24) < 120, "Corner interior (12,12) must not form a solid opaque wedge");
     }
 
     [Fact]
