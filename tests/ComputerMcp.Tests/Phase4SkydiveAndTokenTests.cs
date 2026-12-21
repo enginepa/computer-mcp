@@ -54,7 +54,7 @@ public sealed class Phase4SkydiveAndTokenTests
         {
             var collector = new TokenMetricsCollector(ledgerPath);
             collector.RecordToolCall("/computer", "get_screen_snapshot", "sess-1", "remote", 42, true, 18, 210, 0, savedImageTokens: 1105);
-            collector.RecordToolCall("/upstream", "send_message", "sess-1", "remote", 15, false, 30, 12, 0, savedImageTokens: 0);
+            collector.RecordToolCall("/tools", "notify_event", "sess-1", "remote", 15, false, 30, 12, 0, savedImageTokens: 0);
 
             string json = JsonSerializer.Serialize(collector.GetSnapshot());
             using var doc = JsonDocument.Parse(json);

@@ -89,12 +89,12 @@ public sealed class McpServer
             {
                 string reqVer = paramsObj?["protocolVersion"]?.GetValue<string>() ?? string.Empty;
                 string ver = SupportedProtocolVersions.Contains(reqVer) ? reqVer : "2025-03-26";
-                string envSummary = _envProbe.BuildCompactSummary();
+                string envSummary = _envProbe.BuildCompactSummary(_settings);
                 return hasId ? Ok(idNode!, new
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.2.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.3.0" },
                     instructions = $"Prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) -> L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard). Workspace rules auto-inject once per dir. {envSummary}",
                 }) : null;
             }
@@ -135,7 +135,7 @@ public sealed class McpServer
         ["grep_code"] = ["pattern", "path", "glob", "ignoreCase", "maxResults"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
-        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "timeoutMs"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "timeoutMs"],
         ["upstream_tools"] = ["route", "filter", "includeSchema"],
         ["upstream_call"] = ["route", "tool", "arguments"],
     };
@@ -429,9 +429,20 @@ public sealed class McpServer
         }
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         string channel = GetString(args, "channel") ?? "auto";
+        string? model = GetString(args, "model");
+        string? resumeSessionId = GetString(args, "resumeSessionId");
         int timeoutMs = GetInt(args, "timeoutMs", ProcessJobManager.DefaultTimeoutMs);
 
-        return await WorkerTools.DispatchWorkerAsync(workdir, taskSpec, allowedPaths, verifyCmd, channel, timeoutMs, _jobManager);
+        return await WorkerTools.DispatchWorkerAsync(
+            workdir,
+            taskSpec,
+            allowedPaths,
+            verifyCmd,
+            channel,
+            timeoutMs,
+            _jobManager,
+            model,
+            resumeSessionId);
     }
 
     private IMcpUpstream ResolveUpstream(string route)
@@ -736,12 +747,15 @@ public sealed class McpServer
         idempotentHint = idempotent,
     };
 
-    private static object[] GetL1ToolDefinitions() =>
-    [
+    private object[] GetL1ToolDefinitions()
+    {
+        string shortHint = _envProbe.BuildShortRuntimeHint(_settings);
+        return
+        [
         new
         {
             name = "run_cmd",
-            description = "Run shell cmd (UTF-8, auto-bg).",
+            description = $"Run shell cmd (UTF-8, auto-bg). [{shortHint}]",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
@@ -926,7 +940,7 @@ public sealed class McpServer
         new
         {
             name = "dispatch_worker",
-            description = "Run CLI worker (dsh/opencode/claude).",
+            description = "Run CLI worker (agy/dsh/opencode/claude).",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
@@ -938,12 +952,15 @@ public sealed class McpServer
                     taskSpec = new { type = "string" },
                     allowedPaths = new { type = "array", items = new { type = "string" } },
                     verifyCmd = new { type = "string" },
-                    channel = new { type = "string", @enum = new[] { "auto", "dsh-1214", "dsh", "opencode", "claude" } },
+                    channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh-1214", "dsh", "opencode", "claude" } },
+                    model = new { type = "string" },
+                    resumeSessionId = new { type = "string" },
                     timeoutMs = new { type = "integer" },
                 }
             }
         },
-    ];
+        ];
+    }
 
     private object[] GetUpstreamBridgeToolDefinitions()
     {

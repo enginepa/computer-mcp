@@ -312,10 +312,9 @@ public sealed class SnapshotEngine
 
         string uiaDigest = ComputeUiaDigest(uiaElements);
         if (canShortCircuit &&
-            !currentDHash.HasValue &&
+            (!currentDHash.HasValue || !previous!.VisualHash.HasValue) &&
             !uiaFailed &&
-            previous!.OcrCount == 0 &&
-            string.Equals(previous.UiaDigest, uiaDigest, StringComparison.Ordinal))
+            string.Equals(previous!.UiaDigest, uiaDigest, StringComparison.Ordinal))
         {
             return BuildUnchangedResult(previous);
         }

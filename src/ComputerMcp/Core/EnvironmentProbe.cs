@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace ComputerMcp.Core;
@@ -36,7 +37,8 @@ public sealed record EnvironmentReport(
     IReadOnlyList<CliProbeEntry> Clis,
     IReadOnlyList<string> AvailableWorkerPools,
     IReadOnlyList<ToolProbeEntry> Tools,
-    string CompactSummary);
+    string CompactSummary,
+    string OsSummary = "");
 
 /// <summary>
 /// Three-layer local environment probe:
@@ -81,7 +83,95 @@ public sealed class EnvironmentProbe
         }
     }
 
-    public string BuildCompactSummary() => GetReport().CompactSummary;
+    public string OsSummary
+    {
+        get
+        {
+            string os = GetReport().OsSummary;
+            return !string.IsNullOrWhiteSpace(os) ? os : DetectOsSummary();
+        }
+    }
+
+    public string BuildCompactSummary(RuntimeSettings? settings = null)
+    {
+        EnvironmentReport report = GetReport();
+        RuntimeSettings effective = settings ?? RuntimeSettings.Current;
+        string os = !string.IsNullOrWhiteSpace(report.OsSummary) ? report.OsSummary : DetectOsSummary();
+        return BuildCompactSummary(
+            report.Shells,
+            report.ScriptRuntimes,
+            report.Clis,
+            report.AvailableWorkerPools,
+            report.Tools,
+            os,
+            effective.DefaultShell,
+            effective.PreferredScriptRuntime);
+    }
+
+    public string BuildShortRuntimeHint(RuntimeSettings? settings = null)
+    {
+        EnvironmentReport report = GetReport();
+        RuntimeSettings effective = settings ?? RuntimeSettings.Current;
+        string os = !string.IsNullOrWhiteSpace(report.OsSummary) ? report.OsSummary : DetectOsSummary();
+        return $"{os}; default sh={effective.DefaultShell}, script={effective.PreferredScriptRuntime}";
+    }
+
+    public static string DetectOsSummary(Version? version = null, Architecture? architecture = null)
+    {
+        Version ver = version ?? Environment.OSVersion.Version;
+        Architecture arch = architecture ?? RuntimeInformation.OSArchitecture;
+
+        string osName;
+        if (version is not null || OperatingSystem.IsWindows())
+        {
+            if (ver.Major == 10 && ver.Build >= 22000)
+                osName = "Win11";
+            else if (ver.Major == 10)
+                osName = "Win10";
+            else
+                osName = $"Win{ver.Major}.{ver.Minor}";
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            osName = "Linux";
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            osName = "macOS";
+        }
+        else
+        {
+            osName = $"OS{ver.Major}.{ver.Minor}";
+        }
+
+        string archName = arch switch
+        {
+            Architecture.X64 => "x64",
+            Architecture.Arm64 => "arm64",
+            Architecture.X86 => "x86",
+            Architecture.Arm => "arm",
+            _ => arch.ToString().ToLowerInvariant(),
+        };
+
+        return $"{osName}-{archName}";
+    }
+
+    public static string? ResolveAgyPath(
+        Func<string, string?>? findOnPath = null,
+        string? localAppData = null,
+        Func<string, bool>? fileExists = null)
+    {
+        Func<string, string?> finder = findOnPath ?? ProcessJobManager.FindOnPath;
+        string? onPath = finder("agy.exe") ?? finder("agy.cmd");
+        if (!string.IsNullOrWhiteSpace(onPath)) return onPath;
+
+        string appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(appData)) return null;
+
+        string fallback = Path.Combine(appData, "agy", "bin", "agy.exe");
+        Func<string, bool> exists = fileExists ?? File.Exists;
+        return exists(fallback) ? fallback : null;
+    }
 
     public static string BuildCompactSummary(
         IReadOnlyList<ShellProbeEntry> shells,
@@ -89,8 +179,32 @@ public sealed class EnvironmentProbe
         IReadOnlyList<string> workerPools,
         IReadOnlyList<ToolProbeEntry> tools)
     {
-        string shList = string.Join("/", shells.Where(s => s.Available).Select(s => s.Name));
-        if (string.IsNullOrEmpty(shList)) shList = "direct";
+        return BuildCompactSummary(
+            shells,
+            scriptRuntimes: [],
+            clis,
+            workerPools,
+            tools,
+            DetectOsSummary(),
+            defaultShell: RuntimeSettings.Current.DefaultShell,
+            preferredScriptRuntime: RuntimeSettings.Current.PreferredScriptRuntime);
+    }
+
+    public static string BuildCompactSummary(
+        IReadOnlyList<ShellProbeEntry> shells,
+        IReadOnlyList<ShellProbeEntry> scriptRuntimes,
+        IReadOnlyList<CliProbeEntry> clis,
+        IReadOnlyList<string> workerPools,
+        IReadOnlyList<ToolProbeEntry> tools,
+        string osSummary,
+        string? defaultShell,
+        string? preferredScriptRuntime)
+    {
+        string osPart = !string.IsNullOrWhiteSpace(osSummary) ? osSummary : DetectOsSummary();
+        string shList = FormatActiveList(shells, defaultShell, "direct");
+        string scriptPart = scriptRuntimes.Count > 0
+            ? $"|script:{FormatActiveList(scriptRuntimes, preferredScriptRuntime, "none")}"
+            : string.Empty;
 
         string cliList = string.Join("/", clis.Where(c => c.Available && !c.IsWorkerPool).Select(c => c.Name));
         string poolList = workerPools.Count > 0 ? string.Join("/", workerPools) : "none";
@@ -101,7 +215,25 @@ public sealed class EnvironmentProbe
             ? $"tools:{toolList}"
             : $"tools:{(string.IsNullOrEmpty(toolList) ? "none" : toolList)}(missing:{missingTools})";
 
-        return $"Env[sh:{shList}|cli:{(string.IsNullOrEmpty(cliList) ? "none" : cliList)}|workers:{poolList}|{toolsPart}]";
+        return $"Env[os:{osPart}|sh:{shList}{scriptPart}|cli:{(string.IsNullOrEmpty(cliList) ? "none" : cliList)}|workers:{poolList}|{toolsPart}]";
+    }
+
+    private static string FormatActiveList(IReadOnlyList<ShellProbeEntry> entries, string? activeName, string emptyFallback)
+    {
+        var available = entries.Where(e => e.Available).Select(e => e.Name).ToList();
+        if (available.Count == 0) return emptyFallback;
+
+        string? active = string.IsNullOrWhiteSpace(activeName)
+            ? null
+            : available.FirstOrDefault(n => string.Equals(n, activeName.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        if (active is null)
+        {
+            return string.Join("/", available);
+        }
+
+        var others = available.Where(n => !string.Equals(n, active, StringComparison.OrdinalIgnoreCase)).ToList();
+        return others.Count > 0 ? $"{active}*({string.Join("/", others)})" : $"{active}*";
     }
 
     public static EnvironmentReport RunSystemProbe()
@@ -115,6 +247,7 @@ public sealed class EnvironmentProbe
         string? pythonPath = FindFirstOnPath("python.exe", "py.exe");
         string? uvPath = FindFirstOnPath("uv.exe");
         string? nodePath = FindFirstOnPath("node.exe");
+        string? agyPath = ResolveAgyPath();
         string? dshPath = FindFirstOnPath("dsh.exe", "dsh.cmd");
         string? opencodePath = FindFirstOnPath("opencode.exe", "opencode.cmd");
         string? claudePath = FindFirstOnPath("claude.exe", "claude.cmd");
@@ -135,6 +268,7 @@ public sealed class EnvironmentProbe
             ["python"] = ProbeV(pythonPath, "--version"),
             ["uv"] = ProbeV(uvPath, "--version"),
             ["node"] = ProbeV(nodePath, "--version"),
+            ["agy"] = ProbeV(agyPath, "--version"),
             ["dsh"] = ProbeV(dshPath, "--version"),
             ["opencode"] = ProbeV(opencodePath, "--version"),
             ["claude"] = ProbeV(claudePath, "--version"),
@@ -168,6 +302,7 @@ public sealed class EnvironmentProbe
             new("python", !string.IsNullOrWhiteSpace(pythonPath), pythonPath, V("python")),
             new("uv", !string.IsNullOrWhiteSpace(uvPath), uvPath, V("uv")),
             new("node", !string.IsNullOrWhiteSpace(nodePath), nodePath, V("node")),
+            new("agy", !string.IsNullOrWhiteSpace(agyPath), agyPath, V("agy"), IsWorkerPool: true),
             new("dsh", !string.IsNullOrWhiteSpace(dshPath), dshPath, V("dsh"), IsWorkerPool: true),
             new("opencode", !string.IsNullOrWhiteSpace(opencodePath), opencodePath, V("opencode"), IsWorkerPool: true),
             new("claude", !string.IsNullOrWhiteSpace(claudePath), claudePath, V("claude"), IsWorkerPool: true),
@@ -181,6 +316,7 @@ public sealed class EnvironmentProbe
         }
         if (!string.IsNullOrWhiteSpace(opencodePath)) workerPools.Add("opencode");
         if (!string.IsNullOrWhiteSpace(claudePath)) workerPools.Add("claude");
+        if (!string.IsNullOrWhiteSpace(agyPath)) workerPools.Add("agy");
 
         var tools = new List<ToolProbeEntry>
         {
@@ -210,7 +346,16 @@ public sealed class EnvironmentProbe
                 "winget install jqlang.jq"),
         };
 
-        string summary = BuildCompactSummary(shells, clis, workerPools, tools);
+        string osSummary = DetectOsSummary();
+        string summary = BuildCompactSummary(
+            shells,
+            scriptRuntimes,
+            clis,
+            workerPools,
+            tools,
+            osSummary,
+            RuntimeSettings.Current.DefaultShell,
+            RuntimeSettings.Current.PreferredScriptRuntime);
         return new EnvironmentReport(
             DateTimeOffset.UtcNow,
             shells,
@@ -218,7 +363,8 @@ public sealed class EnvironmentProbe
             clis,
             workerPools,
             tools,
-            summary);
+            summary,
+            osSummary);
     }
 
     private static string? FindFirstOnPath(params string[] candidates)

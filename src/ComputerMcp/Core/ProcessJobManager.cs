@@ -12,6 +12,17 @@ public enum JobStatus
     Killed,
 }
 
+public sealed record JobCompletionInfo(
+    string JobId,
+    string Label,
+    string WorkingDirectory,
+    JobStatus Status,
+    int? ExitCode,
+    TimeSpan Elapsed,
+    string StdoutTail,
+    string StderrTail,
+    bool IsBackground);
+
 public sealed record CommandRunResult(
     string Status,
     int? ExitCode,
@@ -27,6 +38,9 @@ public sealed class ManagedJob
     private readonly object _bufLock = new();
     private readonly StringBuilder _stdout = new();
     private readonly StringBuilder _stderr = new();
+    private int _isBackground;
+    private int _exitObserved;
+    private int _completionFired;
 
     public required string JobId { get; init; }
     public required string Label { get; init; }
@@ -36,6 +50,15 @@ public sealed class ManagedJob
     public DateTimeOffset? EndedAt { get; set; }
     public JobStatus Status { get; set; } = JobStatus.Running;
     public int? ExitCode { get; set; }
+
+    public bool IsBackground => Volatile.Read(ref _isBackground) == 1;
+    internal bool MarkBackground()
+    {
+        Volatile.Write(ref _isBackground, 1);
+        return Volatile.Read(ref _exitObserved) == 1;
+    }
+    internal void MarkExitObserved() => Volatile.Write(ref _exitObserved, 1);
+    internal bool TryClaimCompletionEvent() => Interlocked.CompareExchange(ref _completionFired, 1, 0) == 0;
 
     public void AppendStdout(string? line)
     {
@@ -71,6 +94,8 @@ public sealed class ProcessJobManager
 
     private readonly ConcurrentDictionary<string, ManagedJob> _jobs = new(StringComparer.Ordinal);
     private int _seq;
+
+    public event Action<JobCompletionInfo>? OnJobCompleted;
 
     public static string? ResolveGitBashPath()
     {
@@ -153,6 +178,10 @@ public sealed class ProcessJobManager
             WorkingDirectory = workDir,
             Process = proc,
         };
+        if (background)
+        {
+            job.MarkBackground();
+        }
 
         var exitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var stdoutEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -175,7 +204,12 @@ public sealed class ProcessJobManager
             {
                 job.Status = job.ExitCode == 0 ? JobStatus.Completed : JobStatus.Failed;
             }
+            job.MarkExitObserved();
             exitTcs.TrySetResult(job.ExitCode ?? -1);
+            if (job.IsBackground)
+            {
+                ScheduleCompletionNotification(job, stdoutEof.Task, stderrEof.Task);
+            }
         };
 
         if (!proc.Start())
@@ -202,6 +236,10 @@ public sealed class ProcessJobManager
         if (completed != exitTcs.Task)
         {
             // Auto-transition to background job rather than killing or timing out the remote MCP call
+            if (job.MarkBackground())
+            {
+                ScheduleCompletionNotification(job, stdoutEof.Task, stderrEof.Task);
+            }
             var (outSnap, errSnap) = job.SnapshotOutput();
             var (tOut, trunc1) = TruncateOutput(outSnap, DefaultMaxOutputChars);
             var (tErr, trunc2) = TruncateOutput(errSnap, DefaultMaxOutputChars / 2);
@@ -459,6 +497,47 @@ public sealed class ProcessJobManager
     {
         string clean = s.Replace('\r', ' ').Replace('\n', ' ').Trim();
         return clean.Length <= maxLen ? clean : clean[..(maxLen - 3)] + "...";
+    }
+
+    private void ScheduleCompletionNotification(ManagedJob job, Task stdoutEof, Task stderrEof)
+    {
+        if (!job.TryClaimCompletionEvent()) return;
+
+        var handler = OnJobCompleted;
+        if (handler is null) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.WhenAny(Task.WhenAll(stdoutEof, stderrEof), Task.Delay(1000)).ConfigureAwait(false);
+            }
+            catch { }
+
+            try
+            {
+                var (stdout, stderr) = job.SnapshotOutput();
+                TimeSpan elapsed = (job.EndedAt ?? DateTimeOffset.UtcNow) - job.StartedAt;
+                if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+
+                var info = new JobCompletionInfo(
+                    JobId: job.JobId,
+                    Label: job.Label,
+                    WorkingDirectory: job.WorkingDirectory,
+                    Status: job.Status,
+                    ExitCode: job.ExitCode,
+                    Elapsed: elapsed,
+                    StdoutTail: TailLines(stdout, 20),
+                    StderrTail: TailLines(stderr, 20),
+                    IsBackground: true);
+
+                handler.Invoke(info);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[ProcessJobManager] OnJobCompleted handler failed: {ex.Message}");
+            }
+        });
     }
 
     private void PruneOldFinishedJobs()

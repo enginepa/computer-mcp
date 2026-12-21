@@ -114,6 +114,89 @@ public sealed class TrayIconHost : ApplicationContext
         _pollTimer.Start();
     }
 
+    public void ShowNotification(string title, string text, bool isError = false)
+    {
+        if (_disposed) return;
+        string safeTitle = string.IsNullOrWhiteSpace(title) ? "ComputerMcp" : title.Trim();
+        if (safeTitle.Length > 63) safeTitle = safeTitle[..60] + "...";
+        string safeText = string.IsNullOrWhiteSpace(text) ? safeTitle : text.Trim();
+        if (safeText.Length > 250) safeText = safeText[..247] + "...";
+
+        void Show()
+        {
+            if (_disposed) return;
+            try
+            {
+                _notifyIcon.ShowBalloonTip(
+                    timeout: 4000,
+                    tipTitle: safeTitle,
+                    tipText: safeText,
+                    tipIcon: isError ? ToolTipIcon.Error : ToolTipIcon.Info);
+            }
+            catch
+            {
+                // Never crash tray loop on balloon notification failure
+            }
+        }
+
+        try
+        {
+            if (_uiSyncContext is not null)
+            {
+                _uiSyncContext.Post(_ => Show(), null);
+            }
+            else
+            {
+                Show();
+            }
+        }
+        catch
+        {
+            // Ignore shutdown races
+        }
+    }
+
+    public bool ShowBalloonTip(string title, string text, ToolTipIcon icon = ToolTipIcon.Info, int timeoutMs = 4000)
+    {
+        if (_disposed) return false;
+
+        string safeTitle = string.IsNullOrWhiteSpace(title) ? "ComputerMcp" : title.Trim();
+        if (safeTitle.Length > 63) safeTitle = safeTitle[..60] + "...";
+        string safeText = (text ?? string.Empty).Trim();
+        if (safeText.Length == 0) return false;
+        if (safeText.Length > 255) safeText = safeText[..252] + "...";
+
+        void Show()
+        {
+            if (_disposed) return;
+            try
+            {
+                _notifyIcon.ShowBalloonTip(Math.Max(1000, timeoutMs), safeTitle, safeText, icon);
+            }
+            catch
+            {
+                // Ignore balloon notification failures on constrained desktop shells
+            }
+        }
+
+        try
+        {
+            if (_uiSyncContext is not null)
+            {
+                _uiSyncContext.Post(_ => Show(), null);
+            }
+            else
+            {
+                Show();
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public void RequestExit()
     {
         if (_disposed) return;

@@ -218,7 +218,8 @@ public sealed class Phase5UiAndProbeTests : IDisposable
 
         var r1 = probe.GetReport();
         Assert.Equal(1, calls);
-        Assert.Contains("sh:bash/pwsh/cmd/direct", r1.CompactSummary);
+        Assert.Contains("os:", r1.CompactSummary);
+        Assert.Contains("sh:bash*(pwsh/cmd/direct)", r1.CompactSummary);
         Assert.Contains("workers:dsh-1214/dsh", r1.CompactSummary);
         Assert.Contains("missing:fd", r1.CompactSummary);
 
@@ -241,7 +242,8 @@ public sealed class Phase5UiAndProbeTests : IDisposable
         });
         string instructions = init!["result"]!["instructions"]!.GetValue<string>();
         Assert.Contains("L1", instructions);
-        Assert.Contains("Env[sh:bash/pwsh/cmd/direct", instructions);
+        Assert.Contains("Env[os:", instructions);
+        Assert.Contains("sh:bash*(pwsh/cmd/direct)", instructions);
         Assert.Contains("missing:fd", instructions);
     }
 

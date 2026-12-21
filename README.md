@@ -14,13 +14,12 @@ A unified, native Windows **Model Context Protocol (MCP)** engine built on `.NET
   - **Human-Friendly Safety & Visual Feedback**: `UserInputWatchdog` yields control (`ERR_USER_CONTROL`) when physical mouse/keyboard input is active (`COMPUTER_MCP_USER_GUARD_MS`), paired with a click-through Windows DWM accent-color ambient edge-glow overlay (`COMPUTER_MCP_EDGE_GLOW`).
 - **Non-CDP Browser Bridge (`extensions/browser-bridge`)**:
   - Manifest V3 browser extension + local stdio MCP server (`server/index.mjs`) with zero `chrome.debugger` / CDP usage, localhost token authentication, AI tab-group isolation, optional read-only mode, repeated list clustering, anti-honeypot filtering, and DOM diffing.
-- **Engine-Grade Middleware & Runtime Console**:
+- **Engine-Grade Middleware**:
   - Nearest-first, session-deduplicated `WorkspaceRulesInjector` (current project `AGENTS.md` / `GEMINI.md` > ancestor rules > global rules > skills index, with stateless HTTP token-derived session fallback).
-  - Compact MCP tool schemas (~4.9k tokens total across all 27 tools) with standard MCP `annotations` and `did-you-mean` hints, plus 3-tier `EnvironmentProbe`, MCP token telemetry (`TokenMetricsCollector`), hot-configurable `RuntimeSettings`, embedded `/ui` console, and Windows system tray host (`TrayIconHost`).
-  - Deterministic `SafetyGuard` (with High-IL hardening & confirmation gating) and UTF-8 JSONL `AuditLogger` with secret redaction and 10MB x 5 rotation.
+  - Deterministic `SafetyGuard` and UTF-8 JSONL `AuditLogger` with secret redaction and 10MB x 5 rotation.
 - **Single-Port Unified-Auth Multi-Path MCP Gateway (`--gateway`)**:
   - Built-in OAuth 2.1 + PKCE (`S256`) + RFC 7591 DCR + RFC 9728 Protected Resource Metadata, CSRF protection, `Host` header DNS-rebinding guard, brute-force lockout, and SHA-256 hashed persistent tokens.
-  - Exposes in-process `/computer` alongside isolated external `stdio` or `http` (Streamable HTTP / SSE) upstream routes, plus unified `/computer` bridge tools (`upstream_tools`, `upstream_call`) for single-endpoint MCP clients.
+  - Exposes in-process `/computer` alongside isolated external `stdio` or `http` (Streamable HTTP / SSE) upstream routes, plus unified `/computer` bridge tools (`upstream_tools`, `upstream_call`), token telemetry (`GET /metrics/tokens`), built-in background-job completion notifier (`POST /api/notify`), native Windows system tray (`NotifyIcon`), and an embedded loopback-protected control panel (`GET /ui`).
 
 ## Quick Start
 

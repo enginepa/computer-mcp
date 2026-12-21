@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +30,8 @@ public sealed class McpGatewayHost
     private readonly RuntimeSettings _settings;
     private readonly EnvironmentProbe _envProbe;
     private readonly StrategyCache _strategyCache;
+    private readonly ProcessJobManager _jobManager;
+    private readonly JobNotifier _jobNotifier;
     private readonly McpServer _computerServer;
     private readonly Dictionary<string, IMcpUpstream> _upstreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
@@ -45,7 +48,10 @@ public sealed class McpGatewayHost
         string? password,
         string? staticBearerToken = null,
         bool setGlobalSettings = false,
-        EnvironmentProbe? envProbe = null)
+        EnvironmentProbe? envProbe = null,
+        Func<string, string, JsonObject, CancellationToken, Task<JsonObject?>>? notifyUpstreamSender = null,
+        Action<string, string>? notifyToastSender = null,
+        HttpMessageHandler? notifyHttpHandler = null)
     {
         _config = config;
         _oauth = new OAuthStore(config.DataDir, password, staticBearerToken);
@@ -69,8 +75,17 @@ public sealed class McpGatewayHost
                 : new StdioUpstreamHost(route, upAudit);
         }
 
+        _jobManager = new ProcessJobManager();
+        _jobNotifier = new JobNotifier(
+            _settings,
+            notifyUpstreamSender ?? ForwardUpstreamToolCallAsync,
+            showToast: notifyToastSender,
+            httpHandler: notifyHttpHandler);
+        _jobManager.OnJobCompleted += info => _jobNotifier.NotifyJobCompletedFireAndForget(info);
+
         var guiServer = new GuiServer(new SnapshotEngine(_strategyCache));
         _computerServer = new McpServer(
+            jobManager: _jobManager,
             auditLogger: _auditLogger,
             guiServer: guiServer,
             upstreams: _upstreams,
@@ -83,7 +98,56 @@ public sealed class McpGatewayHost
     public EnvironmentProbe EnvProbe => _envProbe;
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
     public StrategyCache StrategyCache => _strategyCache;
+    public JobNotifier Notifier => _jobNotifier;
+    internal ProcessJobManager JobManager => _jobManager;
     public int ActiveCallCount => _computerServer.ActiveCallCount;
+
+    private async Task<JsonObject?> ForwardUpstreamToolCallAsync(
+        string route,
+        string toolName,
+        JsonObject arguments,
+        CancellationToken ct)
+    {
+        IMcpUpstream? up = ResolveUpstreamByRouteOrId(route);
+        if (up is null)
+        {
+            throw new InvalidOperationException($"未找到通知上游路由: '{route}'");
+        }
+
+        var req = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = toolName,
+                ["arguments"] = arguments.DeepClone(),
+            },
+        };
+        return await up.ForwardAsync(req, ct).ConfigureAwait(false);
+    }
+
+    private IMcpUpstream? ResolveUpstreamByRouteOrId(string route)
+    {
+        string raw = (route ?? string.Empty).Trim();
+        if (raw.Length == 0) return null;
+
+        string withSlash = raw.StartsWith('/') ? raw : "/" + raw;
+        if (_upstreams.TryGetValue(withSlash, out IMcpUpstream? matched))
+        {
+            return matched;
+        }
+
+        foreach (IMcpUpstream up in _upstreams.Values)
+        {
+            if (string.Equals(up.Id, raw, StringComparison.OrdinalIgnoreCase))
+            {
+                return up;
+            }
+        }
+        return null;
+    }
 
     public WebApplication BuildWebApplication()
     {
@@ -151,7 +215,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.2.0",
+                version = "1.3.0",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -165,7 +229,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.2.0",
+                version = "1.3.0",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,
@@ -430,6 +494,7 @@ public sealed class McpGatewayHost
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {
+            _jobNotifier.Dispose();
             foreach (var up in _upstreams.Values) up.Dispose();
         });
 
@@ -606,6 +671,77 @@ public sealed class McpGatewayHost
             }
         });
 
+        app.MapPost("/api/notify", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/notify", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            NotifyRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<NotifyRequest>(
+                    ctx.Request.Body,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true },
+                    ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, dispatched = 0, results = Array.Empty<object>(), error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+
+            if (body is null || string.IsNullOrWhiteSpace(body.Text))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, dispatched = 0, results = Array.Empty<object>(), error = "text 不能为空" });
+                return;
+            }
+
+            NotificationDispatchResult result = await _jobNotifier.SendAsync(
+                title: body.Title,
+                text: body.Text,
+                channelId: body.ChannelId,
+                eventName: body.Event,
+                vars: body.Vars,
+                ct: ctx.RequestAborted);
+
+            if (!result.Ok)
+            {
+                ctx.Response.StatusCode = result.Dispatched == 0 && !string.IsNullOrWhiteSpace(body.ChannelId)
+                    ? StatusCodes.Status404NotFound
+                    : StatusCodes.Status502BadGateway;
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    ok = false,
+                    dispatched = result.Dispatched,
+                    results = result.Results.Select(r => new
+                    {
+                        channelId = r.ChannelId,
+                        type = r.Type,
+                        ok = r.Ok,
+                        statusCode = r.StatusCode,
+                        error = r.Error,
+                    }),
+                });
+                return;
+            }
+
+            await ctx.Response.WriteAsJsonAsync(new
+            {
+                ok = true,
+                dispatched = result.Dispatched,
+                results = result.Results.Select(r => new
+                {
+                    channelId = r.ChannelId,
+                    type = r.Type,
+                    ok = r.Ok,
+                    statusCode = r.StatusCode,
+                    error = r.Error,
+                }),
+            });
+        });
+
         app.MapGet("/api/env", (HttpContext ctx) =>
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/env")) return Results.Empty;
@@ -663,7 +799,7 @@ public sealed class McpGatewayHost
                 health = new
                 {
                     status = "ok",
-                    version = "1.2.0",
+                    version = "1.3.0",
                     uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                     listen = _config.Listen,
                     externalUrl = _config.ExternalUrl,
@@ -846,5 +982,14 @@ public sealed class McpGatewayHost
             </body>
             </html>
             """;
+    }
+
+    private sealed class NotifyRequest
+    {
+        public string? Title { get; set; }
+        public string? Text { get; set; }
+        public string? ChannelId { get; set; }
+        public string? Event { get; set; }
+        public Dictionary<string, string>? Vars { get; set; }
     }
 }

@@ -69,7 +69,7 @@ public static class Program
 
         var host = new McpGatewayHost(cfg, password, staticToken, setGlobalSettings: true);
         var app = host.BuildWebApplication();
-        Console.Error.WriteLine($"[ComputerMcp] Gateway v1.2.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
+        Console.Error.WriteLine($"[ComputerMcp] Gateway v1.3.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
 
         if (disableTray)
         {
@@ -105,6 +105,8 @@ public static class Program
             getTokenSummary: () => host.TokenMetrics.GetQuickSummary(),
             onExitRequested: () => cts.Cancel());
 
+        host.Notifier.SetToastHandler((title, text) => tray.ShowBalloonTip(title, text));
+
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
@@ -113,7 +115,14 @@ public static class Program
         };
         app.Lifetime.ApplicationStopping.Register(() => tray.RequestExit());
 
-        System.Windows.Forms.Application.Run(tray);
+        try
+        {
+            System.Windows.Forms.Application.Run(tray);
+        }
+        finally
+        {
+            host.Notifier.SetToastHandler(null);
+        }
 
         cts.Cancel();
         try
@@ -143,7 +152,7 @@ public static class Program
         var probe = new
         {
             status = "ok",
-            version = "1.2.0",
+            version = "1.3.0",
             runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
             toolCount,
             schemaTokens,

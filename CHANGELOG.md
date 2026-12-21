@@ -2,20 +2,36 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **Generic Multi-Channel Outbound Notifications (`NotificationSettings` & `JobNotifier`)**: Replaced single-route notification fields with an orthogonal `channels[]` model supporting four adapters — **`toast`** (default zero-config Windows notification via tray balloon with safe fallback), **`mcp`** (any mounted upstream route + custom `toolName` + `argsTemplate`), **`webhook`** (generic JSON `POST`/`PUT` with `AuthEnv` reference), and **`http`** (custom headers with `env:VAR_NAME` references and `bodyTemplate`).
+- **Template Engine & Fault Isolation**: Added JSON-safe `RenderJsonTemplate` (`{{title}}`, `{{text}}`, `{{event}}`, `{{status}}`, `{{jobLabel}}`, `{{elapsedSec}}`, `{{exitCode}}`), per-channel 8s timeout isolation, `enabled`/`minElapsedSec`/`events` policy gating, and secret redaction.
+- **Multi-Channel `/ui` Panel & Targeted `POST /api/notify`**: Added full channel CRUD, dynamic type-specific forms, and per-channel live test buttons in `/ui`; updated `POST /api/notify` to support optional `channelId` targeting and return structured per-channel results (`{ ok, dispatched, results }`).
+
+### Changed
+- **Zero Product Specialization**: Removed all product-specific route/tool assumptions and sanitized `gateway.example.json` and inline comments to use generic upstream examples.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
-- **3-Tier Environment Self-Probe (`EnvironmentProbe`)**: Automatically probes installed shells, runtimes, CLI tools, and system capabilities (`--probe` and gateway `/health`) with structured environment diagnostics.
-- **Runtime Settings & Embedded `/ui` Console (`RuntimeSettings`, `SettingsUiPage`)**: Added hot-configurable runtime settings persisted to `data/runtime-settings.json` and a built-in authenticated web console at `/ui` for inspecting gateway status, token telemetry, and runtime knobs.
-- **Windows System Tray Host (`TrayIconHost`)**: Added a native WinForms `NotifyIcon` tray controller in `--gateway` mode with quick links to `/ui`, live status tooltip, and clean shutdown.
-- **High-IL Hardening, Skydive L0/EMA Tree & `CoachOverlay`**: Added High-IL privilege hardening, Skydive L0/EMA UIA tree scoring, MCP token telemetry (`TokenMetricsCollector`), interactive `CoachOverlay` annotations, and confirmation gating for destructive actions.
-- **MCP Tool Annotations & `did-you-mean` Hints**: Added standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across tools, `list_windows` filtering, `get_screen_snapshot` `cacheMode`/`diffMode`/`structuredContent`, and typo-tolerant `did-you-mean` tool name suggestions.
+- **3-Tier Environment Probe & Dual-Channel Self-Description (`EnvironmentProbe`)**: Automatically detects OS/architecture, available shells (`bash`/`pwsh`/`cmd`/`direct`) & preferred script runtimes (`python`/`node`), external CLIs & worker pools (`agy`/`dsh`/`opencode`/`claude`/`git`/`gh`/`dotnet`/`uv`), and optional acceleration tools (`rg`/`fd`/`jq` with explicit degradation notes and `scoop`/`winget` install hints — zero bundled third-party binaries). Injects a live compact summary into MCP `initialize.instructions` and a short runtime hint into `run_cmd` tool description so even clients dropping `instructions` know the active OS and default shell.
+- **Native System Tray (`TrayIconHost`) & Embedded Control Panel (`GET /ui`)**: Zero-dependency WinForms `NotifyIcon` in `--gateway` mode (strictly isolated from `--stdio`/`--probe`, skip via `--no-tray` or `COMPUTER_MCP_NO_TRAY=1`) with live state indicator and quick toggles; embedded dark-mode `/ui` single-page console backed by hot-reloaded `RuntimeSettings` (`data/runtime-settings.json`) for Shell/CLI/Tools, safety/visual toggles, `StrategyCache`, token telemetry, and upstream health.
+- **Built-in Background Job Auto-Notifier (`JobNotifier` & `POST /api/notify`)**: Automatically forwards completion summaries of long-running background jobs (`dispatch_worker` and async/timed-out `run_cmd`, configurable min-elapsed threshold) via the configured upstream route without agent intervention or ad-hoc scripts; exposes a loopback/Bearer-authenticated `POST /api/notify` endpoint for standalone CLI hooks.
+- **First-Class `agy` Worker Pool & Session Cache Reuse**: Added `channel: "agy"` to `dispatch_worker` with optional `model` and `resumeSessionId` (`--resume`) plus structured `conversationId` and `agyUsage` (`cache_read_tokens`, `thinking_tokens`) extraction from `agy --output-format json`.
+- **MCP Tool Annotations & `did-you-mean` Parameter Validation**: Added standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) across all 25 tools and Levenshtein-based unknown-parameter suggestions (`ParameterMatcher`).
+- **Noise-Reduced `list_windows` & Converged `get_screen_snapshot`**: Added `includeMinimized` (default `false`) and `titleContains` to `list_windows`; added `cacheMode`/`diffMode` enums (backward-compatible with legacy flags), `structuredContent`, and actionable hints on unchanged/sparse snapshots.
 
 ### Changed
-- **MCP Schema Slimming (-65.6% Token Footprint)**: Compacted tool descriptions and JSON schemas across all 27 tools from ~14,307 estimated tokens down to ~4,916 tokens (2.46% of a 200k context window) without dropping capability coverage.
+- **65% Schema Token Reduction**: Slimmed descriptions across all 25 MCP tools (including `run_steps` from 2,154 to 644 tokens), cutting total `tools/list` overhead from 14,307 tokens (7.15% of 200k) down to **4,959 tokens (2.48%)** while keeping all tool names and parameters backward-compatible.
 
 ### Fixed
-- **Background Process EOF Race (`ProcessJobManager`)**: Fixed stdout/stderr asynchronous drain race condition where trailing output lines could be lost when short-lived child processes exited immediately.
+- **L0 `skipIfUnchanged` OCR Consistency**: Unified `SnapshotEngine` L0 short-circuiting across `ocrMode=off`, `auto`, and `force`.
+- **Fast-Exit Process EOF Race**: Fixed a `ProcessJobManager` stdout/stderr EOF race condition on rapidly exiting child processes under concurrency.
+
+### Security
+- **Audit Log Secret Redaction**: Enhanced `AuditLogger` to redact `Bearer` tokens, environment variable assignments (`API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`), CLI secret flags, and inline JSON sensitive fields as `[REDACTED]`.
+- **Loopback & Anti-Proxy Guard on `/ui` & `/api/*`**: Restricted local UI and management APIs to direct loopback connections (rejecting `X-Forwarded-For`/`X-Real-IP`/`Forwarded` reverse-proxy headers) or valid Bearer tokens, with cross-origin `Origin` checks on write endpoints.
 
 ## [1.1.0] - 2026-12-21
 

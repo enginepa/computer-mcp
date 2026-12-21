@@ -133,19 +133,56 @@ internal static class SettingsUiPage
             .switch-row {
               display: flex; align-items: center; justify-content: space-between;
               padding: 6px 0; border-bottom: 1px solid rgba(48,54,61,.5);
+              gap: 10px;
             }
             .switch-row:last-child { border-bottom: none; }
             .switch-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
-            input[type="number"], textarea {
+            input[type="number"], input[type="text"], select, textarea {
               background: var(--bg); color: var(--text); border: 1px solid var(--border);
               border-radius: 6px; padding: 5px 8px; font-family: var(--mono); font-size: 12px;
             }
-            textarea { width: 100%; min-height: 76px; resize: vertical; }
+            textarea { width: 100%; min-height: 70px; resize: vertical; }
+            .channel-list { display: grid; gap: 10px; margin-top: 12px; }
+            .channel-card {
+              background: var(--panel-2);
+              border: 1px solid var(--border);
+              border-radius: 8px;
+              padding: 12px;
+              display: grid;
+              gap: 8px;
+            }
+            .channel-head {
+              display: flex;
+              align-items: center;
+              gap: 8px;
+              flex-wrap: wrap;
+            }
+            .channel-head input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
+            .channel-fields {
+              display: grid;
+              grid-template-columns: repeat(3, minmax(0, 1fr));
+              gap: 8px;
+            }
+            @media (max-width: 960px) {
+              .channel-fields { grid-template-columns: 1fr; }
+            }
+            .field { display: grid; gap: 4px; }
+            .field.span-2 { grid-column: span 2; }
+            .field.span-3 { grid-column: span 3; }
+            @media (max-width: 960px) {
+              .field.span-2, .field.span-3 { grid-column: span 1; }
+            }
+            .field label { color: var(--muted); font-size: 11px; }
+            .field input, .field select, .field textarea { width: 100%; }
+            .event-checks { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+            .event-checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
             .toast {
               position: fixed; right: 18px; bottom: 18px;
               background: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe;
               padding: 8px 14px; border-radius: 8px; font-size: 12px;
               opacity: 0; pointer-events: none; transition: opacity .18s;
+              max-width: 420px;
+              word-break: break-word;
             }
             .toast.show { opacity: 1; }
             .muted { color: var(--muted); }
@@ -156,7 +193,7 @@ internal static class SettingsUiPage
           <header>
             <h1>
               <span>ComputerMcp 控制台</span>
-              <span id="hdrVersion" class="badge">v1.2.0</span>
+              <span id="hdrVersion" class="badge">v1.3.0</span>
               <span id="hdrIl" class="badge">IL</span>
               <span id="hdrState" class="badge ok">运行中</span>
             </h1>
@@ -230,6 +267,36 @@ internal static class SettingsUiPage
               </div>
             </section>
 
+            <!-- Section 2b: Multi-Channel Outbound Notifications -->
+            <section class="card">
+              <div class="card-head">
+                <div>
+                  <h2>多通道出站通知</h2>
+                  <div class="sub">支持 toast / mcp / webhook / http 适配器。凭据仅填写环境变量名（authEnv）或在请求头中使用 env:VAR_NAME。</div>
+                </div>
+                <div class="actions">
+                  <button class="btn" onclick="addNotifyChannel()">+ 添加通道</button>
+                  <button class="btn" onclick="sendTestNotifyAll()">测试全部启用</button>
+                  <button class="btn primary" onclick="saveNotifySettings()">保存通知设置</button>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="subbox">
+                  <div class="switch-row"><label for="optNotifyEnabled">启用自动出站通知</label><input id="optNotifyEnabled" type="checkbox" /></div>
+                  <div class="switch-row"><label for="optNotifyMinSec">最小耗时阈值（秒，0-86400）</label><input id="optNotifyMinSec" type="number" min="0" max="86400" style="width:100px" /></div>
+                </div>
+                <div class="subbox">
+                  <h3>触发事件</h3>
+                  <div class="event-checks">
+                    <label><input id="evtJobCompleted" type="checkbox" value="job_completed" /><span>job_completed（任务完成）</span></label>
+                    <label><input id="evtJobFailed" type="checkbox" value="job_failed" /><span>job_failed（任务失败/终止）</span></label>
+                  </div>
+                  <div class="sub" style="margin-top:8px">通道列表为空或全部禁用时静默跳过，不会回退到任何默认外部路由。</div>
+                </div>
+              </div>
+              <div id="notifyChannels" class="channel-list"></div>
+            </section>
+
             <!-- Section 3: Token & Route Monitoring -->
             <section class="card">
               <div class="card-head">
@@ -264,13 +331,14 @@ internal static class SettingsUiPage
           <script>
             let curSettings = null;
             let curEnv = null;
+            let draftChannels = [];
 
             function toast(msg) {
               const el = document.getElementById('toast');
               el.textContent = msg;
               el.classList.add('show');
               clearTimeout(window.__t);
-              window.__t = setTimeout(() => el.classList.remove('show'), 2200);
+              window.__t = setTimeout(() => el.classList.remove('show'), 2800);
             }
 
             async function api(path, opts = {}) {
@@ -287,6 +355,25 @@ internal static class SettingsUiPage
 
             function esc(s) {
               return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+            }
+
+            function cloneChannel(ch) {
+              return {
+                id: ch.id || '',
+                name: ch.name || '',
+                type: (ch.type || 'toast').toLowerCase(),
+                enabled: ch.enabled !== false,
+                route: ch.route || '',
+                toolName: ch.toolName || '',
+                argsTemplate: ch.argsTemplate || '',
+                url: ch.url || '',
+                method: (ch.method || 'POST').toUpperCase() === 'PUT' ? 'PUT' : 'POST',
+                authHeaderName: ch.authHeaderName || '',
+                authEnv: ch.authEnv || '',
+                authPrefix: ch.authPrefix || '',
+                headersText: ch.headers && Object.keys(ch.headers).length ? JSON.stringify(ch.headers, null, 2) : '',
+                bodyTemplate: ch.bodyTemplate || ''
+              };
             }
 
             function renderEnv() {
@@ -327,7 +414,6 @@ internal static class SettingsUiPage
               ).join('');
 
               document.querySelector('#toolsTable tbody').innerHTML = (curEnv.tools || []).map(t => {
-                const cmd = t.scoopInstall || t.wingetInstall || '';
                 const extra = t.available
                   ? `<span class="muted">${esc(t.version || '可用')}</span>`
                   : `<div class="muted">${esc(t.impactWhenMissing)}</div>
@@ -343,6 +429,137 @@ internal static class SettingsUiPage
               }).join('');
             }
 
+            function renderNotifyChannels() {
+              const container = document.getElementById('notifyChannels');
+              if (!draftChannels.length) {
+                container.innerHTML = '<div class="subbox muted">暂无通知通道。点击「+ 添加通道」可新增 toast / mcp / webhook / http 通道。</div>';
+                return;
+              }
+
+              container.innerHTML = draftChannels.map((ch, idx) => {
+                let extraFields = '';
+                if (ch.type === 'toast') {
+                  extraFields = `<div class="sub">使用本机托盘气泡提醒（无托盘模式下自动降级为日志）。</div>`;
+                } else if (ch.type === 'mcp') {
+                  extraFields = `
+                    <div class="channel-fields">
+                      <div class="field"><label>上游路由 (route)</label><input type="text" value="${esc(ch.route)}" placeholder="upstream-a" oninput="updateChannelField(${idx},'route',this.value)" /></div>
+                      <div class="field span-2"><label>工具名 (toolName)</label><input type="text" value="${esc(ch.toolName)}" placeholder="notify_tool" oninput="updateChannelField(${idx},'toolName',this.value)" /></div>
+                      <div class="field span-3"><label>参数 JSON 模板 (argsTemplate，留空默认 {"title","text"})</label><textarea placeholder='{"title":"{{title}}","text":"{{text}}"}' oninput="updateChannelField(${idx},'argsTemplate',this.value)">${esc(ch.argsTemplate)}</textarea></div>
+                    </div>`;
+                } else {
+                  extraFields = `
+                    <div class="channel-fields">
+                      <div class="field span-2"><label>目标 URL</label><input type="text" value="${esc(ch.url)}" placeholder="https://hooks.example.test/notify" oninput="updateChannelField(${idx},'url',this.value)" /></div>
+                      <div class="field"><label>方法</label>
+                        <select onchange="updateChannelField(${idx},'method',this.value)">
+                          <option value="POST" ${ch.method === 'POST' ? 'selected' : ''}>POST</option>
+                          <option value="PUT" ${ch.method === 'PUT' ? 'selected' : ''}>PUT</option>
+                        </select>
+                      </div>
+                      <div class="field"><label>鉴权头名 (authHeaderName)</label><input type="text" value="${esc(ch.authHeaderName)}" placeholder="Authorization" oninput="updateChannelField(${idx},'authHeaderName',this.value)" /></div>
+                      <div class="field"><label>凭据环境变量 (authEnv)</label><input type="text" value="${esc(ch.authEnv)}" placeholder="NOTIFY_API_TOKEN" oninput="updateChannelField(${idx},'authEnv',this.value)" /></div>
+                      <div class="field"><label>鉴权前缀 (authPrefix)</label><input type="text" value="${esc(ch.authPrefix)}" placeholder="Bearer" oninput="updateChannelField(${idx},'authPrefix',this.value)" /></div>
+                      <div class="field span-3"><label>自定义请求头 JSON（值支持 env:VAR_NAME）</label><textarea placeholder='{"X-Source":"computer-mcp","X-Key":"env:CUSTOM_KEY"}' oninput="updateChannelField(${idx},'headersText',this.value)">${esc(ch.headersText)}</textarea></div>
+                      <div class="field span-3"><label>请求体 JSON 模板 (bodyTemplate，留空含 title/text/event/status/jobLabel/elapsedSec/exitCode)</label><textarea placeholder='{"title":"{{title}}","text":"{{text}}","event":"{{event}}"}' oninput="updateChannelField(${idx},'bodyTemplate',this.value)">${esc(ch.bodyTemplate)}</textarea></div>
+                    </div>`;
+                }
+
+                return `<div class="channel-card">
+                  <div class="channel-head">
+                    <input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="updateChannelField(${idx},'enabled',this.checked)" title="启用/禁用" />
+                    <input type="text" value="${esc(ch.id)}" placeholder="通道 ID" style="width:150px" oninput="updateChannelField(${idx},'id',this.value)" />
+                    <input type="text" value="${esc(ch.name)}" placeholder="显示名称" style="width:180px" oninput="updateChannelField(${idx},'name',this.value)" />
+                    <select onchange="changeChannelType(${idx},this.value)">
+                      <option value="toast" ${ch.type === 'toast' ? 'selected' : ''}>toast</option>
+                      <option value="mcp" ${ch.type === 'mcp' ? 'selected' : ''}>mcp</option>
+                      <option value="webhook" ${ch.type === 'webhook' ? 'selected' : ''}>webhook</option>
+                      <option value="http" ${ch.type === 'http' ? 'selected' : ''}>http</option>
+                    </select>
+                    <button class="btn small" onclick="testChannel(${idx})">测试</button>
+                    <button class="btn danger small" onclick="removeNotifyChannel(${idx})">删除</button>
+                  </div>
+                  ${extraFields}
+                </div>`;
+              }).join('');
+            }
+
+            function updateChannelField(idx, field, val) {
+              if (!draftChannels[idx]) return;
+              draftChannels[idx][field] = val;
+            }
+
+            function changeChannelType(idx, nextType) {
+              if (!draftChannels[idx]) return;
+              draftChannels[idx].type = nextType;
+              renderNotifyChannels();
+            }
+
+            function addNotifyChannel() {
+              const n = draftChannels.length + 1;
+              draftChannels.push(cloneChannel({
+                id: `webhook-${n}`,
+                name: `通知通道 ${n}`,
+                type: 'webhook',
+                enabled: true,
+                method: 'POST'
+              }));
+              renderNotifyChannels();
+            }
+
+            function removeNotifyChannel(idx) {
+              draftChannels.splice(idx, 1);
+              renderNotifyChannels();
+            }
+
+            function collectNotifications() {
+              const rawMin = document.getElementById('optNotifyMinSec').value;
+              const events = [];
+              if (document.getElementById('evtJobCompleted').checked) events.push('job_completed');
+              if (document.getElementById('evtJobFailed').checked) events.push('job_failed');
+
+              const channels = draftChannels.map((ch, idx) => {
+                let headers = {};
+                const rawHeaders = (ch.headersText || '').trim();
+                if (rawHeaders) {
+                  let parsed;
+                  try {
+                    parsed = JSON.parse(rawHeaders);
+                  } catch (e) {
+                    throw new Error(`通道 #${idx + 1} (${ch.id || ch.type}) 请求头不是合法 JSON`);
+                  }
+                  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    throw new Error(`通道 #${idx + 1} (${ch.id || ch.type}) 请求头必须是 JSON 对象`);
+                  }
+                  headers = Object.fromEntries(Object.entries(parsed).map(([k, v]) => [String(k), String(v ?? '')]));
+                }
+
+                return {
+                  id: (ch.id || '').trim(),
+                  name: (ch.name || '').trim(),
+                  type: ch.type,
+                  enabled: !!ch.enabled,
+                  route: (ch.route || '').trim(),
+                  toolName: (ch.toolName || '').trim(),
+                  argsTemplate: (ch.argsTemplate || '').trim(),
+                  url: (ch.url || '').trim(),
+                  method: ch.method || 'POST',
+                  authHeaderName: (ch.authHeaderName || '').trim(),
+                  authEnv: (ch.authEnv || '').trim(),
+                  authPrefix: (ch.authPrefix || '').trim(),
+                  headers,
+                  bodyTemplate: (ch.bodyTemplate || '').trim()
+                };
+              });
+
+              return {
+                enabled: document.getElementById('optNotifyEnabled').checked,
+                minElapsedSec: rawMin === '' ? 20 : Number(rawMin),
+                events,
+                channels
+              };
+            }
+
             function renderSettings() {
               if (!curSettings) return;
               document.getElementById('optHighRisk').checked = !!curSettings.highRiskConfirmEnabled;
@@ -351,6 +568,15 @@ internal static class SettingsUiPage
               document.getElementById('optCoachOverlay').checked = !!curSettings.coachOverlayEnabled;
               document.getElementById('optHoldMs').value = curSettings.defaultClickHoldMs ?? 35;
               document.getElementById('optProtectedDirs').value = (curSettings.protectedDirectories || []).join('\n');
+
+              const notif = curSettings.notifications || {};
+              document.getElementById('optNotifyEnabled').checked = notif.enabled !== false;
+              document.getElementById('optNotifyMinSec').value = notif.minElapsedSec ?? 20;
+              const evts = (notif.events || []).map(x => String(x).toLowerCase());
+              document.getElementById('evtJobCompleted').checked = evts.includes('job_completed');
+              document.getElementById('evtJobFailed').checked = evts.includes('job_failed');
+              draftChannels = (notif.channels || []).map(cloneChannel);
+              renderNotifyChannels();
 
               const paused = !!curSettings.paused;
               const hdrState = document.getElementById('hdrState');
@@ -386,17 +612,81 @@ internal static class SettingsUiPage
             }
 
             async function saveSettings() {
-              const dirs = document.getElementById('optProtectedDirs').value
-                .split(/\r?\n/).map(x => x.trim()).filter(Boolean);
-              const patch = {
-                highRiskConfirmEnabled: document.getElementById('optHighRisk').checked,
-                doubleEscStopEnabled: document.getElementById('optDoubleEsc').checked,
-                edgeGlowEnabled: document.getElementById('optEdgeGlow').checked,
-                coachOverlayEnabled: document.getElementById('optCoachOverlay').checked,
-                defaultClickHoldMs: Number(document.getElementById('optHoldMs').value || 35),
-                protectedDirectories: dirs
-              };
-              await quickPatch(patch);
+              try {
+                const dirs = document.getElementById('optProtectedDirs').value
+                  .split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+                const patch = {
+                  highRiskConfirmEnabled: document.getElementById('optHighRisk').checked,
+                  doubleEscStopEnabled: document.getElementById('optDoubleEsc').checked,
+                  edgeGlowEnabled: document.getElementById('optEdgeGlow').checked,
+                  coachOverlayEnabled: document.getElementById('optCoachOverlay').checked,
+                  defaultClickHoldMs: Number(document.getElementById('optHoldMs').value || 35),
+                  protectedDirectories: dirs,
+                  notifications: collectNotifications()
+                };
+                await quickPatch(patch);
+              } catch (e) {
+                toast('校验失败: ' + e.message);
+              }
+            }
+
+            async function saveNotifySettings() {
+              try {
+                await quickPatch({ notifications: collectNotifications() });
+              } catch (e) {
+                toast('校验失败: ' + e.message);
+              }
+            }
+
+            function summarizeNotifyResult(data) {
+              const rows = (data.results || []).map(r => `${r.channelId}:${r.ok ? 'ok' : (r.error || 'err')}`);
+              return `dispatched=${data.dispatched ?? 0}` + (rows.length ? ` (${rows.join(', ')})` : '');
+            }
+
+            async function sendTestNotifyAll() {
+              try {
+                const res = await fetch('/api/notify', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    title: 'ComputerMcp 测试通知',
+                    text: '多通道通知连通性测试（来自 /ui 控制台）',
+                    event: 'manual'
+                  })
+                });
+                const data = await res.json();
+                toast((data.ok ? '测试完成：' : '部分/全部失败：') + summarizeNotifyResult(data));
+              } catch (e) {
+                toast('发送失败: ' + e.message);
+              }
+            }
+
+            async function testChannel(idx) {
+              const ch = draftChannels[idx];
+              if (!ch || !(ch.id || '').trim()) {
+                toast('请先填写通道 ID 并保存通知设置');
+                return;
+              }
+              try {
+                const res = await fetch('/api/notify', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    title: 'ComputerMcp 测试通知',
+                    text: `通道 ${ch.id.trim()} 连通性测试（来自 /ui 控制台）`,
+                    channelId: ch.id.trim(),
+                    event: 'manual'
+                  })
+                });
+                const data = await res.json();
+                if (res.status === 404) {
+                  toast('未找到已保存通道，请先点击「保存通知设置」后再测试');
+                  return;
+                }
+                toast((data.ok ? '测试成功：' : '测试失败：') + summarizeNotifyResult(data));
+              } catch (e) {
+                toast('发送失败: ' + e.message);
+              }
             }
 
             async function refreshEnv() {
@@ -443,7 +733,7 @@ internal static class SettingsUiPage
               const totals = tok.totals || {};
               const schema = tok.schemaOverhead || {};
 
-              document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.2.0');
+              document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.3.0');
               const il = document.getElementById('hdrIl');
               il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
               il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');

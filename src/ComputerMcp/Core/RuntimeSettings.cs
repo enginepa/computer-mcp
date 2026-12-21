@@ -8,6 +8,75 @@ using System.Text.Json.Serialization;
 
 namespace ComputerMcp.Core;
 
+public sealed class NotificationChannelConfig
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Type { get; set; } = "toast";
+    public bool Enabled { get; set; } = true;
+
+    // For mcp
+    public string Route { get; set; } = string.Empty;
+    public string ToolName { get; set; } = string.Empty;
+    public string ArgsTemplate { get; set; } = string.Empty;
+
+    // For webhook / http (credentials strictly via env var references only)
+    public string Url { get; set; } = string.Empty;
+    public string Method { get; set; } = "POST";
+    public string AuthHeaderName { get; set; } = string.Empty;
+    public string AuthEnv { get; set; } = string.Empty;
+    public string AuthPrefix { get; set; } = string.Empty;
+    public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public string BodyTemplate { get; set; } = string.Empty;
+
+    public NotificationChannelConfig Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        Type = Type,
+        Enabled = Enabled,
+        Route = Route,
+        ToolName = ToolName,
+        ArgsTemplate = ArgsTemplate,
+        Url = Url,
+        Method = Method,
+        AuthHeaderName = AuthHeaderName,
+        AuthEnv = AuthEnv,
+        AuthPrefix = AuthPrefix,
+        Headers = Headers is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(Headers, StringComparer.OrdinalIgnoreCase),
+        BodyTemplate = BodyTemplate,
+    };
+}
+
+public sealed class NotificationSettings
+{
+    public bool Enabled { get; set; } = true;
+    public int MinElapsedSec { get; set; } = 20;
+    public List<string> Events { get; set; } = ["job_completed", "job_failed"];
+    public List<NotificationChannelConfig> Channels { get; set; } = CreateDefaultChannels();
+
+    public static List<NotificationChannelConfig> CreateDefaultChannels() =>
+    [
+        new NotificationChannelConfig
+        {
+            Id = "local-toast",
+            Name = "Windows Toast",
+            Type = "toast",
+            Enabled = true,
+        },
+    ];
+
+    public NotificationSettings Clone() => new()
+    {
+        Enabled = Enabled,
+        MinElapsedSec = MinElapsedSec,
+        Events = new List<string>(Events ?? []),
+        Channels = (Channels ?? []).Select(c => c.Clone()).ToList(),
+    };
+}
+
 public sealed class RuntimeSettingsData
 {
     public string DefaultShell { get; set; } = "bash";
@@ -19,6 +88,7 @@ public sealed class RuntimeSettingsData
     public bool CoachOverlayEnabled { get; set; } = true;
     public int DefaultClickHoldMs { get; set; } = 35;
     public bool Paused { get; set; } = false;
+    public NotificationSettings Notifications { get; set; } = new();
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 
     public RuntimeSettingsData Clone() => new()
@@ -32,6 +102,7 @@ public sealed class RuntimeSettingsData
         CoachOverlayEnabled = CoachOverlayEnabled,
         DefaultClickHoldMs = DefaultClickHoldMs,
         Paused = Paused,
+        Notifications = (Notifications ?? new NotificationSettings()).Clone(),
         UpdatedAtUtc = UpdatedAtUtc,
     };
 }
@@ -47,6 +118,7 @@ public sealed class RuntimeSettingsPatch
     public bool? CoachOverlayEnabled { get; set; }
     public int? DefaultClickHoldMs { get; set; }
     public bool? Paused { get; set; }
+    public NotificationSettings? Notifications { get; set; }
 }
 
 /// <summary>
@@ -56,6 +128,8 @@ public sealed class RuntimeSettings
 {
     public static readonly string[] ValidShells = ["bash", "pwsh", "cmd", "direct"];
     public static readonly string[] ValidScriptRuntimes = ["python", "node"];
+    public static readonly string[] ValidNotificationTypes = ["toast", "mcp", "webhook", "http"];
+    public static readonly string[] ValidNotificationMethods = ["POST", "PUT"];
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -146,6 +220,11 @@ public sealed class RuntimeSettings
         get { lock (_gate) return _data.Paused; }
     }
 
+    public NotificationSettings Notifications
+    {
+        get { lock (_gate) return _data.Notifications.Clone(); }
+    }
+
     public RuntimeSettingsData ApplyPatch(RuntimeSettingsPatch patch, bool validateStrict = true)
     {
         RuntimeSettingsData snapshot;
@@ -186,6 +265,11 @@ public sealed class RuntimeSettings
             if (patch.DefaultClickHoldMs.HasValue)
             {
                 next.DefaultClickHoldMs = Math.Clamp(patch.DefaultClickHoldMs.Value, 0, 500);
+            }
+
+            if (patch.Notifications is not null)
+            {
+                next.Notifications = NormalizeNotifications(patch.Notifications, validateStrict);
             }
 
             if (patch.ProtectedDirectories is not null)
@@ -264,7 +348,105 @@ public sealed class RuntimeSettings
             CoachOverlayEnabled = data.CoachOverlayEnabled,
             DefaultClickHoldMs = Math.Clamp(data.DefaultClickHoldMs, 0, 500),
             Paused = data.Paused,
+            Notifications = NormalizeNotifications(data.Notifications, validateStrict: false),
             UpdatedAtUtc = data.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : data.UpdatedAtUtc,
+        };
+    }
+
+    private static NotificationSettings NormalizeNotifications(NotificationSettings? src, bool validateStrict)
+    {
+        if (src is null)
+        {
+            return new NotificationSettings();
+        }
+
+        var events = src.Events is null
+            ? ["job_completed", "job_failed"]
+            : src.Events
+                .Where(e => !string.IsNullOrWhiteSpace(e))
+                .Select(e => e.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var channels = new List<NotificationChannelConfig>();
+
+        List<NotificationChannelConfig> rawChannels = src.Channels ?? NotificationSettings.CreateDefaultChannels();
+        int idx = 0;
+        foreach (NotificationChannelConfig? ch in rawChannels)
+        {
+            if (ch is null) continue;
+            idx++;
+
+            string type = (ch.Type ?? "toast").Trim().ToLowerInvariant();
+            bool enabled = ch.Enabled;
+            if (!ValidNotificationTypes.Contains(type, StringComparer.Ordinal))
+            {
+                if (validateStrict)
+                    throw new ArgumentException($"无效通知通道 type: '{ch.Type}'（允许: {string.Join(", ", ValidNotificationTypes)}）");
+                type = "http";
+                enabled = false;
+            }
+
+            string method = (ch.Method ?? "POST").Trim().ToUpperInvariant();
+            if (!ValidNotificationMethods.Contains(method, StringComparer.Ordinal))
+            {
+                method = "POST";
+            }
+
+            string baseId = (ch.Id ?? string.Empty).Trim();
+            if (baseId.Length == 0)
+            {
+                baseId = $"{type}-{idx}";
+            }
+
+            string uniqueId = baseId;
+            int suffix = 2;
+            while (!seenIds.Add(uniqueId))
+            {
+                uniqueId = $"{baseId}-{suffix}";
+                suffix++;
+            }
+
+            string name = (ch.Name ?? string.Empty).Trim();
+            if (name.Length == 0) name = uniqueId;
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (ch.Headers is not null)
+            {
+                foreach (var kv in ch.Headers)
+                {
+                    string k = (kv.Key ?? string.Empty).Trim();
+                    if (k.Length == 0) continue;
+                    headers[k] = (kv.Value ?? string.Empty).Trim();
+                }
+            }
+
+            channels.Add(new NotificationChannelConfig
+            {
+                Id = uniqueId,
+                Name = name,
+                Type = type,
+                Enabled = enabled,
+                Route = (ch.Route ?? string.Empty).Trim(),
+                ToolName = (ch.ToolName ?? string.Empty).Trim(),
+                ArgsTemplate = (ch.ArgsTemplate ?? string.Empty).Trim(),
+                Url = (ch.Url ?? string.Empty).Trim(),
+                Method = method,
+                AuthHeaderName = (ch.AuthHeaderName ?? string.Empty).Trim(),
+                AuthEnv = (ch.AuthEnv ?? string.Empty).Trim(),
+                AuthPrefix = (ch.AuthPrefix ?? string.Empty).Trim(),
+                Headers = headers,
+                BodyTemplate = (ch.BodyTemplate ?? string.Empty).Trim(),
+            });
+        }
+
+        return new NotificationSettings
+        {
+            Enabled = src.Enabled,
+            MinElapsedSec = Math.Clamp(src.MinElapsedSec, 0, 86400),
+            Events = events,
+            Channels = channels,
         };
     }
 

@@ -24,6 +24,22 @@ public sealed class AuditLogger
         @"(token|secret|password|passwd|authorization|cookie|api[_-]?key|credential)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex BearerValueRegex = new(
+        @"\b(Bearer)\s+(?:""[^""]*""|'[^']*'|[^\s""',;]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex EnvAssignmentSecretRegex = new(
+        @"(\b[A-Z0-9_]*(?:MCP_PROXY_PASSWORD|API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE|CREDENTIAL)\s*=\s*)(?:""[^""]*""|'[^']*'|[^\s&;""',}]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex CliSecretFlagRegex = new(
+        @"(--(?:token|api[_-]?key|password|passwd|secret|bearer|auth-token|access-token|cookie|credential))(\s+|=)(?:""[^""]*""|'[^']*'|[^\s""',;]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex InlineJsonSecretRegex = new(
+        @"(""(?:password|passwd|token|secret|api[_-]?key|authorization|cookie|credential)""\s*:\s*)""[^""]*""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly object _gate = new();
     private readonly string? _logPath;
     private readonly string _serverId;
@@ -87,7 +103,7 @@ public sealed class AuditLogger
             estInTokens,
             estOutTokens,
             estImgTokens,
-            error = TruncateString(error, 400),
+            error = error is null ? null : TruncateString(RedactSensitiveText(error), 400),
             arguments = SanitizeArgs(arguments),
         });
     }
@@ -120,7 +136,7 @@ public sealed class AuditLogger
                     }
                     else
                     {
-                        result[kv.Key] = TruncateString(s, MaxArgStringLen);
+                        result[kv.Key] = TruncateString(RedactSensitiveText(s), MaxArgStringLen);
                     }
                 }
                 else if (jv.TryGetValue<long>(out var l)) result[kv.Key] = l;
@@ -139,6 +155,17 @@ public sealed class AuditLogger
         }
 
         return result;
+    }
+
+    public static string RedactSensitiveText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+
+        string redacted = InlineJsonSecretRegex.Replace(text, "$1\"[REDACTED]\"");
+        redacted = CliSecretFlagRegex.Replace(redacted, "$1$2[REDACTED]");
+        redacted = EnvAssignmentSecretRegex.Replace(redacted, "$1[REDACTED]");
+        redacted = BearerValueRegex.Replace(redacted, "$1 [REDACTED]");
+        return redacted;
     }
 
     private static string? TruncateString(string? text, int maxLen)

@@ -1,15 +1,38 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using ComputerMcp.Core;
 
 namespace ComputerMcp.L1;
 
+public sealed record AgyUsageInfo(
+    long? InputTokens,
+    long? OutputTokens,
+    long? ThinkingTokens,
+    long? CacheReadTokens,
+    long? TotalTokens);
+
+public sealed record AgyRunMetadata(
+    string? ConversationId,
+    string? Status,
+    double? DurationSeconds,
+    int? NumTurns,
+    AgyUsageInfo? Usage);
+
 public static class WorkerTools
 {
+    public const string DefaultAgyModel = "gemini-helium-high";
+
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly Regex RateLimitRegex = new(
         @"(429|rate[_\s-]?limit|too many requests|insufficient[_\s-]?balance|quota exceeded|cooling down)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SafeSessionIdRegex = new(
+        @"^[A-Za-z0-9._-]{1,128}$",
+        RegexOptions.Compiled);
+    private static readonly Regex SafeModelRegex = new(
+        @"^[A-Za-z0-9._:/-]{1,128}$",
+        RegexOptions.Compiled);
 
     public static async Task<object> DispatchWorkerAsync(
         string workdir,
@@ -18,7 +41,9 @@ public static class WorkerTools
         string? verifyCmd,
         string channel,
         int timeoutMs,
-        ProcessJobManager jobManager)
+        ProcessJobManager jobManager,
+        string? model = null,
+        string? resumeSessionId = null)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -54,11 +79,12 @@ public static class WorkerTools
         string[] channelOrder = (channel ?? "auto").Trim().ToLowerInvariant() switch
         {
             "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
+            "agy" => ["agy"],
             "dsh" => ["dsh"],
             "dsh-1214" => ["dsh-1214"],
             "opencode" => ["opencode"],
             "claude" => ["claude"],
-            _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | dsh | dsh-1214 | opencode | claude）"),
+            _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | dsh-1214 | opencode | claude）"),
         };
 
         var attempts = new List<object>();
@@ -67,7 +93,7 @@ public static class WorkerTools
 
         foreach (string ch in channelOrder)
         {
-            var (cmd, env, available, skipReason) = BuildWorkerInvocation(ch, specFile);
+            var (cmd, env, available, skipReason) = BuildWorkerInvocation(ch, specFile, model, resumeSessionId);
             if (!available)
             {
                 attempts.Add(new { channel = ch, skipped = true, reason = skipReason });
@@ -147,6 +173,10 @@ public static class WorkerTools
             }
         }
 
+        AgyRunMetadata? agyMeta = string.Equals(channelUsed, "agy", StringComparison.OrdinalIgnoreCase)
+            ? TryParseAgyJsonOutput(finalRun.Stdout)
+            : null;
+
         return new
         {
             status = finalRun.ExitCode == 0 ? "completed" : "failed",
@@ -159,14 +189,139 @@ public static class WorkerTools
             outOfScopeFiles,
             diffStat = gitDiffStatRun.Stdout.Trim(),
             verifyResult,
+            conversationId = agyMeta?.ConversationId,
+            agyUsage = agyMeta is null ? null : new
+            {
+                status = agyMeta.Status,
+                durationSeconds = agyMeta.DurationSeconds,
+                numTurns = agyMeta.NumTurns,
+                inputTokens = agyMeta.Usage?.InputTokens,
+                outputTokens = agyMeta.Usage?.OutputTokens,
+                thinkingTokens = agyMeta.Usage?.ThinkingTokens,
+                cacheReadTokens = agyMeta.Usage?.CacheReadTokens,
+                totalTokens = agyMeta.Usage?.TotalTokens,
+            },
             workerStdout = finalRun.Stdout,
             workerStderr = finalRun.Stderr,
         };
     }
 
+    public static string ResolveAgyModel(string? explicitModel = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitModel)) return explicitModel.Trim();
+        string? envModel = Environment.GetEnvironmentVariable("COMPUTER_MCP_AGY_MODEL");
+        if (!string.IsNullOrWhiteSpace(envModel)) return envModel.Trim();
+        return DefaultAgyModel;
+    }
+
+    public static (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason) BuildAgyInvocation(
+        string prompt,
+        string? model = null,
+        string? resumeSessionId = null,
+        string? agyExePath = null)
+    {
+        string resolvedModel = ResolveAgyModel(model);
+        if (!SafeModelRegex.IsMatch(resolvedModel))
+        {
+            throw new ArgumentException($"非法 agy model 名称: '{resolvedModel}'");
+        }
+
+        string? trimmedResume = null;
+        if (resumeSessionId is not null)
+        {
+            string candidate = resumeSessionId.Trim();
+            if (candidate.Length > 0)
+            {
+                if (!SafeSessionIdRegex.IsMatch(candidate))
+                {
+                    throw new ArgumentException($"非法 resumeSessionId: '{resumeSessionId}'（仅允许字母、数字、点、下划线与连字符）");
+                }
+                trimmedResume = candidate;
+            }
+        }
+
+        string? exe = agyExePath ?? EnvironmentProbe.ResolveAgyPath();
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            return (string.Empty, new(), false, @"agy CLI 未在 PATH 或 %LOCALAPPDATA%\agy\bin\agy.exe 中找到");
+        }
+
+        string exeToken = exe.Contains(' ') || Path.IsPathRooted(exe) ? $"\"{exe}\"" : exe;
+        string resumePart = trimmedResume is not null ? $" --resume {trimmedResume}" : string.Empty;
+        string cmd = $"{exeToken} --model {resolvedModel} --mode auto --dangerously-skip-permissions --output-format json{resumePart} -p \"{prompt}\"";
+        // Preserve ambient proxy/environment variables for agy
+        return (cmd, new Dictionary<string, string>(), true, null);
+    }
+
+    public static AgyRunMetadata? TryParseAgyJsonOutput(string? stdout)
+    {
+        if (string.IsNullOrWhiteSpace(stdout)) return null;
+
+        string[] lines = stdout.Split('\n');
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            string line = lines[i].Trim();
+            if (line.Length < 2 || line[0] != '{' || line[^1] != '}') continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
+
+                bool looksLikeAgy = root.TryGetProperty("conversation_id", out _)
+                    || root.TryGetProperty("status", out _)
+                    || root.TryGetProperty("duration_seconds", out _)
+                    || root.TryGetProperty("num_turns", out _)
+                    || root.TryGetProperty("usage", out _);
+                if (!looksLikeAgy) continue;
+
+                string? conversationId = TryGetString(root, "conversation_id");
+                if (string.IsNullOrWhiteSpace(conversationId)) conversationId = null;
+
+                string? status = TryGetString(root, "status");
+                double? durationSeconds = TryGetDouble(root, "duration_seconds");
+                int? numTurns = TryGetInt(root, "num_turns");
+
+                AgyUsageInfo? usage = null;
+                if (root.TryGetProperty("usage", out JsonElement usageEl) && usageEl.ValueKind == JsonValueKind.Object)
+                {
+                    usage = new AgyUsageInfo(
+                        TryGetLong(usageEl, "input_tokens"),
+                        TryGetLong(usageEl, "output_tokens"),
+                        TryGetLong(usageEl, "thinking_tokens"),
+                        TryGetLong(usageEl, "cache_read_tokens"),
+                        TryGetLong(usageEl, "total_tokens"));
+                }
+
+                return new AgyRunMetadata(conversationId, status, durationSeconds, numTurns, usage);
+            }
+            catch (JsonException)
+            {
+                // Ignore malformed JSON lines and keep scanning upward
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryGetString(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out JsonElement el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+
+    private static int? TryGetInt(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out JsonElement el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int v) ? v : null;
+
+    private static long? TryGetLong(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out JsonElement el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out long v) ? v : null;
+
+    private static double? TryGetDouble(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out JsonElement el) && el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out double v) ? v : null;
+
     private static (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason) BuildWorkerInvocation(
         string channel,
-        string specFile)
+        string specFile,
+        string? model = null,
+        string? resumeSessionId = null)
     {
         string prompt = $"Read and execute the complete task specification in `{specFile}` strictly.";
         string proxyUrl = Environment.GetEnvironmentVariable("COMPUTER_MCP_PROXY_URL") ?? "http://127.0.0.1:10808";
@@ -174,6 +329,8 @@ public static class WorkerTools
 
         switch (channel)
         {
+            case "agy":
+                return BuildAgyInvocation(prompt, model, resumeSessionId);
             case "dsh-1214":
             {
                 if (ProcessJobManager.FindOnPath("dsh.exe") is null && ProcessJobManager.FindOnPath("dsh.cmd") is null)
@@ -195,8 +352,8 @@ public static class WorkerTools
             {
                 if (ProcessJobManager.FindOnPath("opencode.exe") is null && ProcessJobManager.FindOnPath("opencode.cmd") is null)
                     return (string.Empty, new(), false, "opencode CLI 未在 PATH 中找到");
-                string model = Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL") ?? "opencode/deepseek-v4.1-flash-free";
-                string cmd = $"opencode --standalone run -m {model} --format json \"{prompt}\" < nul";
+                string openCodeModel = Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL") ?? "opencode/deepseek-v4.1-flash-free";
+                string cmd = $"opencode --standalone run -m {openCodeModel} --format json \"{prompt}\" < nul";
                 var env = new Dictionary<string, string>
                 {
                     ["HTTP_PROXY"] = proxyUrl,
