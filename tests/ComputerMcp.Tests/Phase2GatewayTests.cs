@@ -412,7 +412,7 @@ public sealed class Phase2GatewayTests : IDisposable
             }
             ctx.Response.Headers["Mcp-Session-Id"] = "up-sess-1";
             ctx.Response.ContentType = "text/event-stream; charset=utf-8";
-            await ctx.Response.WriteAsync("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"qq_bot_get_status\"}]}}\n\n");
+            await ctx.Response.WriteAsync("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"upstream_get_status\"}]}}\n\n");
         });
         await upApp.StartAsync();
 
@@ -427,8 +427,8 @@ public sealed class Phase2GatewayTests : IDisposable
             [
                 new ExternalRouteConfig
                 {
-                    Path = "/qq",
-                    Id = "qq-bot",
+                    Path = "/upstream",
+                    Id = "example-http-mcp",
                     Type = "http",
                     Url = $"http://127.0.0.1:{upstreamPort}/mcp",
                     BearerTokenFile = tokenFile,
@@ -448,14 +448,14 @@ public sealed class Phase2GatewayTests : IDisposable
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
 
-            var resp = await client.PostAsync("/qq", new StringContent(
+            var resp = await client.PostAsync("/upstream", new StringContent(
                 "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             string body = await resp.Content.ReadAsStringAsync();
-            Assert.Contains("qq_bot_get_status", body);
+            Assert.Contains("upstream_get_status", body);
 
             string health = await client.GetStringAsync("/health");
-            Assert.Contains("\"/qq\"", health);
+            Assert.Contains("\"/upstream\"", health);
             Assert.Contains("\"http-upstream\"", health);
         }
         finally
@@ -516,8 +516,8 @@ public sealed class Phase2GatewayTests : IDisposable
             [
                 new ExternalRouteConfig
                 {
-                    Path = "/qq",
-                    Id = "qq-bot",
+                    Path = "/upstream",
+                    Id = "example-http-mcp",
                     Type = "http",
                     Url = $"http://127.0.0.1:{upstreamPort}/mcp",
                     Enabled = true,
@@ -550,20 +550,20 @@ public sealed class Phase2GatewayTests : IDisposable
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_tools\",\"arguments\":{}}}",
                 Encoding.UTF8, "application/json"));
             string routesBody = await routesResp.Content.ReadAsStringAsync();
-            Assert.Contains("qq-bot", routesBody);
+            Assert.Contains("example-http-mcp", routesBody);
 
             // 3. upstream_tools with route + filter returns matching tool with schema
             var filteredResp = await client.PostAsync("/computer", new StringContent(
-                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_tools\",\"arguments\":{\"route\":\"qq\",\"filter\":\"send\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_tools\",\"arguments\":{\"route\":\"upstream\",\"filter\":\"send\"}}}",
                 Encoding.UTF8, "application/json"));
             string filteredBody = await filteredResp.Content.ReadAsStringAsync();
             Assert.Contains("send_message", filteredBody);
             Assert.Contains("inputSchema", filteredBody);
             Assert.DoesNotContain("get_status", filteredBody);
 
-            // 4. upstream_call forwards tools/call to /qq and returns upstream content directly
+            // 4. upstream_call forwards tools/call to /upstream and returns upstream content directly
             var callResp = await client.PostAsync("/computer", new StringContent(
-                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_call\",\"arguments\":{\"route\":\"qq\",\"tool\":\"send_message\",\"arguments\":{\"text\":\"hi\"}}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"upstream_call\",\"arguments\":{\"route\":\"upstream\",\"tool\":\"send_message\",\"arguments\":{\"text\":\"hi\"}}}}",
                 Encoding.UTF8, "application/json"));
             string callBody = await callResp.Content.ReadAsStringAsync();
             Assert.Contains("called:send_message:hi", callBody);

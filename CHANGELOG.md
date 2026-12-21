@@ -2,6 +2,21 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **3-Tier Environment Self-Probe (`EnvironmentProbe`)**: Automatically probes installed shells, runtimes, CLI tools, and system capabilities (`--probe` and gateway `/health`) with structured environment diagnostics.
+- **Runtime Settings & Embedded `/ui` Console (`RuntimeSettings`, `SettingsUiPage`)**: Added hot-configurable runtime settings persisted to `data/runtime-settings.json` and a built-in authenticated web console at `/ui` for inspecting gateway status, token telemetry, and runtime knobs.
+- **Windows System Tray Host (`TrayIconHost`)**: Added a native WinForms `NotifyIcon` tray controller in `--gateway` mode with quick links to `/ui`, live status tooltip, and clean shutdown.
+- **High-IL Hardening, Skydive L0/EMA Tree & `CoachOverlay`**: Added High-IL privilege hardening, Skydive L0/EMA UIA tree scoring, MCP token telemetry (`TokenMetricsCollector`), interactive `CoachOverlay` annotations, and confirmation gating for destructive actions.
+- **MCP Tool Annotations & `did-you-mean` Hints**: Added standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across tools, `list_windows` filtering, `get_screen_snapshot` `cacheMode`/`diffMode`/`structuredContent`, and typo-tolerant `did-you-mean` tool name suggestions.
+
+### Changed
+- **MCP Schema Slimming (-65.6% Token Footprint)**: Compacted tool descriptions and JSON schemas across all 27 tools from ~14,307 estimated tokens down to ~4,916 tokens (2.46% of a 200k context window) without dropping capability coverage.
+
+### Fixed
+- **Background Process EOF Race (`ProcessJobManager`)**: Fixed stdout/stderr asynchronous drain race condition where trailing output lines could be lost when short-lived child processes exited immediately.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

@@ -151,7 +151,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.1.0",
+                version = "1.2.0",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -165,7 +165,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.1.0",
+                version = "1.2.0",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,
@@ -421,7 +421,7 @@ public sealed class McpGatewayHost
             });
         });
 
-        // 3. Multi-path Streamable HTTP MCP endpoints (/computer, /bb, /qq, etc.)
+        // 3. Multi-path Streamable HTTP MCP endpoints (/computer, /upstream-a, /tools, etc.)
         MapMcpEndpoint(app, _config.ComputerRoutePath, isInProcessComputer: true, upstream: null);
         foreach (var kv in _upstreams)
         {
@@ -663,7 +663,7 @@ public sealed class McpGatewayHost
                 health = new
                 {
                     status = "ok",
-                    version = "1.1.0",
+                    version = "1.2.0",
                     uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                     listen = _config.Listen,
                     externalUrl = _config.ExternalUrl,

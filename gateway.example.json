@@ -27,8 +27,8 @@
       "autoStart": false
     },
     {
-      "path": "/qq",
-      "id": "qq-bot",
+      "path": "/upstream-http",
+      "id": "example-http-mcp",
       "type": "http",
       "url": "http://127.0.0.1:3080/mcp",
       "bearerTokenFile": "path/to/profiles.json",
