@@ -56,7 +56,10 @@ public sealed class Phase3HardeningTests
             UserInputWatchdog.SystemTickProvider = () => now;
             UserInputWatchdog.LastInputTickProvider = () => lastInput;
 
-            // Human active within 1500ms guard -> must throw ERR_USER_CONTROL
+            // Default guard is 0ms (disabled): human mouse/keyboard activity must NOT block AI by default
+            UserInputWatchdog.EnsureUserIdle(force: false);
+
+            // When explicitly enabled via overrideGuardMs=1500 -> must throw ERR_USER_CONTROL
             var ex = Assert.Throws<SnapshotException>(() => UserInputWatchdog.EnsureUserIdle(force: false, overrideGuardMs: 1500));
             Assert.Equal(SnapshotErrorCodes.UserControl, ex.Code);
 

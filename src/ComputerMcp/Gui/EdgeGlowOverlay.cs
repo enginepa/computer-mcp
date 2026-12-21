@@ -15,7 +15,9 @@ namespace ComputerMcp.Gui;
 /// </summary>
 public static class UserInputWatchdog
 {
-    private const uint DefaultGuardMs = 1500;
+    // Disabled by default (0ms) so human mouse/keyboard activity does not interrupt AI execution.
+    // Users who want automatic yield-on-human-input can opt in via COMPUTER_MCP_USER_GUARD_MS (e.g. 1500).
+    private const uint DefaultGuardMs = 0;
     private const uint AgentEchoWindowMs = 180;
 
     private static long _lastAgentInputTick;
