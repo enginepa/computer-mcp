@@ -2,8 +2,10 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
+using ComputerMcp.Gui;
 using ComputerMcp.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -22,8 +24,11 @@ public sealed class McpGatewayHost
 
     private readonly GatewayConfig _config;
     private readonly OAuthStore _oauth;
-    private readonly AuditLogger _auditLogger;
+    private readonly Core.AuditLogger _auditLogger;
     private readonly TokenMetricsCollector _tokenMetrics;
+    private readonly RuntimeSettings _settings;
+    private readonly EnvironmentProbe _envProbe;
+    private readonly StrategyCache _strategyCache;
     private readonly McpServer _computerServer;
     private readonly Dictionary<string, IMcpUpstream> _upstreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
@@ -35,16 +40,28 @@ public sealed class McpGatewayHost
     private DateTimeOffset _lockedUntilUtc = DateTimeOffset.MinValue;
     private long _totalRequests;
 
-    public McpGatewayHost(GatewayConfig config, string? password, string? staticBearerToken = null)
+    public McpGatewayHost(
+        GatewayConfig config,
+        string? password,
+        string? staticBearerToken = null,
+        bool setGlobalSettings = false,
+        EnvironmentProbe? envProbe = null)
     {
         _config = config;
         _oauth = new OAuthStore(config.DataDir, password, staticBearerToken);
-        _auditLogger = new AuditLogger(config.AuditLogPath, serverId: "computer-mcp", origin: "remote");
+        _auditLogger = new Core.AuditLogger(config.AuditLogPath, serverId: "computer-mcp", origin: "remote");
         _tokenMetrics = new TokenMetricsCollector(Path.Combine(config.DataDir, "token-usage.jsonl"));
+        _settings = new RuntimeSettings(Path.Combine(config.DataDir, "runtime-settings.json"), persistOnChange: true);
+        if (setGlobalSettings)
+        {
+            RuntimeSettings.Current = _settings;
+        }
+        _envProbe = envProbe ?? EnvironmentProbe.Current;
+        _strategyCache = new StrategyCache(Path.Combine(config.DataDir, "strategy-cache.json"));
 
         foreach (var route in config.Routes.Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Path)))
         {
-            var upAudit = new AuditLogger(config.AuditLogPath, serverId: route.Id, origin: "remote");
+            var upAudit = new Core.AuditLogger(config.AuditLogPath, serverId: route.Id, origin: "remote");
             bool isHttp = string.Equals(route.Type, "http", StringComparison.OrdinalIgnoreCase)
                 || !string.IsNullOrWhiteSpace(route.Url);
             _upstreams[route.Path] = isHttp
@@ -52,8 +69,21 @@ public sealed class McpGatewayHost
                 : new StdioUpstreamHost(route, upAudit);
         }
 
-        _computerServer = new McpServer(auditLogger: _auditLogger, upstreams: _upstreams, tokenMetrics: _tokenMetrics);
+        var guiServer = new GuiServer(new SnapshotEngine(_strategyCache));
+        _computerServer = new McpServer(
+            auditLogger: _auditLogger,
+            guiServer: guiServer,
+            upstreams: _upstreams,
+            tokenMetrics: _tokenMetrics,
+            envProbe: _envProbe,
+            settings: _settings);
     }
+
+    public RuntimeSettings Settings => _settings;
+    public EnvironmentProbe EnvProbe => _envProbe;
+    public TokenMetricsCollector TokenMetrics => _tokenMetrics;
+    public StrategyCache StrategyCache => _strategyCache;
+    public int ActiveCallCount => _computerServer.ActiveCallCount;
 
     public WebApplication BuildWebApplication()
     {
@@ -161,6 +191,9 @@ public sealed class McpGatewayHost
             if (!AuthorizeOrChallenge(ctx, _config.ComputerRoutePath)) return Results.Empty;
             return Results.Json(_tokenMetrics.GetSnapshot());
         });
+
+        // 1b. Local-only (or Bearer-authorized) embedded Settings & Telemetry UI (/ui + /api/*)
+        MapSettingsUiRoutes(app);
 
         // 2. Unified Root OAuth 2.1 + PKCE S256 + DCR + RFC 9728 discovery
         app.MapGet("/.well-known/oauth-authorization-server", () => Results.Json(new
@@ -517,6 +550,181 @@ public sealed class McpGatewayHost
         }
 
         return "sess_" + Guid.NewGuid().ToString("N")[..16];
+    }
+
+    private void MapSettingsUiRoutes(WebApplication app)
+    {
+        app.MapGet("/ui", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/ui")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Content(SettingsUiPage.Html, "text/html; charset=utf-8");
+        });
+
+        app.MapGet("/api/settings", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/settings")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Json(_settings.GetSnapshot());
+        });
+
+        app.MapPost("/api/settings", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/settings", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            RuntimeSettingsPatch? patch;
+            try
+            {
+                patch = await JsonSerializer.DeserializeAsync<RuntimeSettingsPatch>(
+                    ctx.Request.Body,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true },
+                    ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+
+            if (patch is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Empty settings payload" });
+                return;
+            }
+
+            try
+            {
+                RuntimeSettingsData updated = _settings.ApplyPatch(patch, validateStrict: true);
+                await ctx.Response.WriteAsJsonAsync(updated);
+            }
+            catch (ArgumentException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
+        app.MapGet("/api/env", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/env")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Json(_envProbe.GetReport());
+        });
+
+        app.MapPost("/api/env/refresh", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/env/refresh", checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Json(_envProbe.Refresh());
+        });
+
+        app.MapGet("/api/strategy-cache", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy-cache")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            var profiles = _strategyCache.GetProfiles();
+            return Results.Json(new { count = profiles.Count, profiles });
+        });
+
+        app.MapDelete("/api/strategy-cache", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy-cache", checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            int cleared = _strategyCache.Clear();
+            return Results.Json(new { cleared });
+        });
+
+        app.MapGet("/api/overview", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/overview")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            var routeStates = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+            {
+                [_config.ComputerRoutePath] = new { id = "computer-mcp", mode = "in-process", state = "connected" }
+            };
+            foreach (var kv in _upstreams)
+            {
+                routeStates[kv.Key] = new
+                {
+                    id = kv.Value.Id,
+                    mode = kv.Value.Mode,
+                    state = kv.Value.State.ToString().ToLowerInvariant(),
+                    lastError = kv.Value.LastError,
+                };
+            }
+
+            return Results.Json(new
+            {
+                elevated = WindowTools.IsCurrentProcessElevated() == true,
+                activeCalls = _computerServer.ActiveCallCount,
+                health = new
+                {
+                    status = "ok",
+                    version = "1.1.0",
+                    uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
+                    listen = _config.Listen,
+                    externalUrl = _config.ExternalUrl,
+                    routes = routeStates,
+                },
+                tokens = _tokenMetrics.GetSnapshot(),
+            });
+        });
+    }
+
+    internal static bool IsLoopbackHostName(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        return host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("::1", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("[::1]", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool HasReverseProxyHeaders(IHeaderDictionary headers) =>
+        headers.ContainsKey("X-Forwarded-For")
+        || headers.ContainsKey("X-Real-IP")
+        || headers.ContainsKey("Forwarded");
+
+    internal static bool IsDirectLoopbackRequest(HttpContext ctx)
+    {
+        if (ctx.Connection.RemoteIpAddress is not IPAddress remoteIp || !IPAddress.IsLoopback(remoteIp))
+        {
+            return false;
+        }
+        if (HasReverseProxyHeaders(ctx.Request.Headers))
+        {
+            return false;
+        }
+        if (!IsLoopbackHostName(ctx.Request.Host.Host))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private bool AuthorizeLocalUiOrBearer(HttpContext ctx, string routePath, bool checkOrigin = false)
+    {
+        if (IsDirectLoopbackRequest(ctx))
+        {
+            if (checkOrigin && ctx.Request.Headers.TryGetValue("Origin", out var originVals))
+            {
+                string? origin = originVals.FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(origin)
+                    && Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri)
+                    && !IsLoopbackHostName(originUri.Host))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Non-loopback or reverse-proxied requests MUST carry a valid Bearer token
+        return AuthorizeOrChallenge(ctx, routePath);
     }
 
     private bool AuthorizeOrChallenge(HttpContext ctx, string routePath)

@@ -166,7 +166,40 @@ public static class WindowTools
         bool IsMinimized,
         bool IsForeground);
 
-    public static List<WindowItem> ListWindows(bool includeEmptyTitle = false)
+    internal static bool ShouldIncludeWindow(
+        WindowItem item,
+        bool includeEmptyTitle = false,
+        bool includeMinimized = false,
+        string? titleContains = null)
+    {
+        if (!includeEmptyTitle && string.IsNullOrWhiteSpace(item.Title))
+        {
+            return false;
+        }
+
+        if (!includeMinimized)
+        {
+            if (item.IsMinimized) return false;
+            // Filter classic Windows minimized remnant ghost rectangles (offscreen sentinel or tiny caption bar)
+            if (item.X <= -30000 || item.Y <= -30000) return false;
+            if (item.Width <= 160 && item.Height <= 36) return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(titleContains))
+        {
+            string needle = titleContains.Trim();
+            bool titleMatch = item.Title.Contains(needle, StringComparison.OrdinalIgnoreCase);
+            bool procMatch = item.ProcessName.Contains(needle, StringComparison.OrdinalIgnoreCase);
+            if (!titleMatch && !procMatch) return false;
+        }
+
+        return true;
+    }
+
+    public static List<WindowItem> ListWindows(
+        bool includeEmptyTitle = false,
+        bool includeMinimized = false,
+        string? titleContains = null)
     {
         var list = new List<WindowItem>();
         IntPtr fg = GetForegroundWindow();
@@ -177,6 +210,9 @@ public static class WindowTools
 
             int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
             if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+
+            bool isMinimized = IsIconic(hWnd);
+            if (isMinimized && !includeMinimized) return true;
 
             int len = GetWindowTextLength(hWnd);
             if (len == 0 && !includeEmptyTitle) return true;
@@ -195,7 +231,7 @@ public static class WindowTools
             string procName = string.Empty;
             try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { }
 
-            list.Add(new WindowItem(
+            var item = new WindowItem(
                 hWnd.ToInt64(),
                 title,
                 procName,
@@ -204,8 +240,13 @@ public static class WindowTools
                 r.Top,
                 w,
                 h,
-                IsIconic(hWnd),
-                hWnd == fg));
+                isMinimized,
+                hWnd == fg);
+
+            if (ShouldIncludeWindow(item, includeEmptyTitle, includeMinimized, titleContains))
+            {
+                list.Add(item);
+            }
             return true;
         }, IntPtr.Zero);
 
@@ -215,7 +256,7 @@ public static class WindowTools
     public static object FocusWindow(long? hwnd = null, string? titleContains = null)
     {
         WindowItem? target = null;
-        var windows = ListWindows();
+        var windows = ListWindows(includeMinimized: true);
 
         if (hwnd.HasValue)
         {
@@ -296,7 +337,7 @@ public static class WindowTools
         }
         else if (!string.IsNullOrWhiteSpace(titleContains))
         {
-            var match = ListWindows().FirstOrDefault(w =>
+            var match = ListWindows(includeMinimized: true).FirstOrDefault(w =>
                 w.Title.Contains(titleContains, StringComparison.OrdinalIgnoreCase) ||
                 w.ProcessName.Contains(titleContains, StringComparison.OrdinalIgnoreCase));
             if (match is not null) ptr = new IntPtr(match.Hwnd);

@@ -82,6 +82,14 @@ public sealed record SnapshotElement(
             true);
 }
 
+public sealed record SnapshotResult(
+    string Text,
+    string SnapshotId,
+    string Status,
+    string Tier,
+    string DecisionPath,
+    string? Hint = null);
+
 public sealed class SnapshotSession
 {
     public required string SnapshotId { get; init; }
@@ -209,13 +217,18 @@ public sealed class SnapshotEngine
     public StrategyCache StrategyCache => _strategyCache;
 
     public SnapshotEngine()
+        : this(new StrategyCache())
+    {
+    }
+
+    public SnapshotEngine(StrategyCache? strategyCache)
         : this(
             new AutomationUiaTreeReader(),
             new OcrProvider(),
             new Win32WindowResolver(),
             null,
             null,
-            new StrategyCache(),
+            strategyCache ?? new StrategyCache(),
             DefaultDHashProvider)
     {
     }
@@ -241,7 +254,9 @@ public sealed class SnapshotEngine
     private static ulong? DefaultDHashProvider(Rectangle bounds) =>
         ScreenCapture.TryComputeRegionDHash(bounds);
 
-    public string GetSnapshot(SnapshotOptions? options = null)
+    public string GetSnapshot(SnapshotOptions? options = null) => GetSnapshotResult(options).Text;
+
+    public SnapshotResult GetSnapshotResult(SnapshotOptions? options = null)
     {
         SnapshotOptions opts = (options ?? new SnapshotOptions()).Normalize();
         SnapshotSession? previous = LastSession;
@@ -267,9 +282,7 @@ public sealed class SnapshotEngine
             previous!.VisualHash.HasValue &&
             ScreenCapture.HammingDistance(currentDHash.Value, previous.VisualHash.Value) <= 3)
         {
-            string hwndHex = (previous.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
-            string dpiText = previous.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
-            return $"# snapshotId={previous.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(previous.WindowTitle)}\" dpi={dpiText} uia={previous.UiaCount} ocr={previous.OcrCount} truncated={(previous.Truncated ? "true" : "false")} ocrStatus={previous.OcrStatus} tier={previous.Tier} ocrTrigger={previous.OcrTrigger} status=unchanged decisionPath=L0(unchanged)";
+            return BuildUnchangedResult(previous);
         }
 
         if (opts.SkipIfUnchanged && !opts.ForceRefresh)
@@ -304,9 +317,7 @@ public sealed class SnapshotEngine
             previous!.OcrCount == 0 &&
             string.Equals(previous.UiaDigest, uiaDigest, StringComparison.Ordinal))
         {
-            string hwndHex = (previous.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
-            string dpiText = previous.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
-            return $"# snapshotId={previous.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(previous.WindowTitle)}\" dpi={dpiText} uia={previous.UiaCount} ocr={previous.OcrCount} truncated={(previous.Truncated ? "true" : "false")} ocrStatus={previous.OcrStatus} tier={previous.Tier} ocrTrigger={previous.OcrTrigger} status=unchanged decisionPath=L0(unchanged)";
+            return BuildUnchangedResult(previous);
         }
 
         string? procName = null;
@@ -434,18 +445,45 @@ public sealed class SnapshotEngine
 
         LastSession = session;
 
-        if (!opts.DiffFromLast)
+        string? hint = null;
+        if (meaningfulUiaNodes <= 4 && ocrElements.Count == 0)
         {
-            return FormatFull(session, modeSuffix: null);
+            hint = opts.OcrMode == "off"
+                ? "UIA 有效节点极少，建议开启 ocrMode=\"auto\"/\"force\" 或指定 region 局部 OCR。"
+                : "UIA 与 OCR 节点均极少，可改用 take_screenshot(region=...) 局部视觉兜底。";
         }
 
-        bool canDiff = previous is not null &&
-                       previous.Hwnd == session.Hwnd &&
-                       now - previous.CreatedAtUtc <= DiffMaxAge;
+        string body;
+        if (!opts.DiffFromLast)
+        {
+            body = FormatFull(session, modeSuffix: null);
+        }
+        else
+        {
+            bool canDiff = previous is not null &&
+                           previous.Hwnd == session.Hwnd &&
+                           now - previous.CreatedAtUtc <= DiffMaxAge;
 
-        return canDiff
-            ? FormatDiff(previous!, session)
-            : FormatFull(session, " mode=full_fallback");
+            body = canDiff
+                ? FormatDiff(previous!, session)
+                : FormatFull(session, " mode=full_fallback");
+        }
+
+        if (hint is not null)
+        {
+            body = $"{body}\n# hint: {hint}";
+        }
+
+        return new SnapshotResult(body, session.SnapshotId, session.Status, session.Tier, session.DecisionPath, hint);
+    }
+
+    private static SnapshotResult BuildUnchangedResult(SnapshotSession previous)
+    {
+        const string hint = "画面与上次无变化；如需强制刷新请传 cacheMode=\"force_refresh\"。";
+        string hwndHex = (previous.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
+        string dpiText = previous.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
+        string text = $"# snapshotId={previous.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(previous.WindowTitle)}\" dpi={dpiText} uia={previous.UiaCount} ocr={previous.OcrCount} truncated={(previous.Truncated ? "true" : "false")} ocrStatus={previous.OcrStatus} tier={previous.Tier} ocrTrigger={previous.OcrTrigger} status=unchanged decisionPath=L0(unchanged)\n# hint: {hint}";
+        return new SnapshotResult(text, previous.SnapshotId, "unchanged", previous.Tier, "L0(unchanged)", hint);
     }
 
     private static string ComputeUiaDigest(IReadOnlyList<SnapshotElement> elements)
@@ -1069,7 +1107,7 @@ public sealed class SnapshotEngine
             else if (!string.IsNullOrWhiteSpace(options.WindowTitle))
             {
                 string needle = options.WindowTitle.Trim();
-                var match = WindowTools.ListWindows().FirstOrDefault(w =>
+                var match = WindowTools.ListWindows(includeMinimized: true).FirstOrDefault(w =>
                     w.Title.Contains(needle, StringComparison.OrdinalIgnoreCase));
                 if (match is null)
                 {

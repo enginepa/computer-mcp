@@ -49,7 +49,7 @@ public static class CoachOverlay
 
     public static bool ShowAnnotations(IReadOnlyList<ScreenAnnotation> annotations, int durationMs = 2500)
     {
-        if (!OperatingSystem.IsWindows()) return false;
+        if (!ComputerMcp.Core.RuntimeSettings.Current.CoachOverlayEnabled || !OperatingSystem.IsWindows()) return false;
         if (EdgeGlowOverlay.IsExclusiveD3DFullscreen())
         {
             Clear();

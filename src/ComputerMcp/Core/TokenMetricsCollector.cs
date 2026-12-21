@@ -88,6 +88,9 @@ public sealed class TokenMetricsCollector
 
     public string? LedgerPath => _ledgerPath;
 
+    public (long Calls, long SavedImageTokens) GetQuickSummary() =>
+        (Interlocked.Read(ref _totals.Calls), Interlocked.Read(ref _totals.SavedImageTokens));
+
     public void RecordRouteSchema(string route, JsonArray? tools)
     {
         if (string.IsNullOrWhiteSpace(route)) return;

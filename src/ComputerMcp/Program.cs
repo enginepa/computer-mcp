@@ -63,10 +63,66 @@ public static class Program
             return 1;
         }
 
-        var host = new McpGatewayHost(cfg, password, staticToken);
+        bool disableTray = args.Contains("--no-tray", StringComparer.OrdinalIgnoreCase)
+            || string.Equals(Environment.GetEnvironmentVariable("COMPUTER_MCP_NO_TRAY"), "1", StringComparison.OrdinalIgnoreCase)
+            || !Environment.UserInteractive;
+
+        var host = new McpGatewayHost(cfg, password, staticToken, setGlobalSettings: true);
         var app = host.BuildWebApplication();
         Console.Error.WriteLine($"[ComputerMcp] Gateway v1.1.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
-        await app.RunAsync();
+
+        if (disableTray)
+        {
+            await app.RunAsync();
+            return 0;
+        }
+
+        // Run synchronously on the calling [STAThread] main thread — never across an await!
+        return RunGatewayWithTray(cfg, host, app);
+    }
+
+    private static int RunGatewayWithTray(GatewayConfig cfg, McpGatewayHost host, Microsoft.AspNetCore.Builder.WebApplication app)
+    {
+        using var cts = new CancellationTokenSource();
+        int port = 8090;
+        if (Uri.TryCreate($"http://{cfg.Listen}", UriKind.Absolute, out Uri? listenUri) && listenUri.Port > 0)
+        {
+            port = listenUri.Port;
+        }
+        string uiUrl = $"http://127.0.0.1:{port}/ui";
+        string logDir = !string.IsNullOrWhiteSpace(cfg.AuditLogPath)
+            ? (Path.GetDirectoryName(Path.GetFullPath(cfg.AuditLogPath)) ?? Path.GetFullPath(cfg.DataDir))
+            : Path.GetFullPath(cfg.DataDir);
+
+        app.StartAsync(cts.Token).GetAwaiter().GetResult();
+
+        using var tray = new TrayIconHost(
+            uiUrl: uiUrl,
+            port: port,
+            logDir: logDir,
+            settings: host.Settings,
+            getActiveCalls: () => host.ActiveCallCount,
+            getTokenSummary: () => host.TokenMetrics.GetQuickSummary(),
+            onExitRequested: () => cts.Cancel());
+
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+            tray.RequestExit();
+        };
+        app.Lifetime.ApplicationStopping.Register(() => tray.RequestExit());
+
+        System.Windows.Forms.Application.Run(tray);
+
+        cts.Cancel();
+        try
+        {
+            using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            app.StopAsync(stopCts.Token).GetAwaiter().GetResult();
+        }
+        catch { }
+
         return 0;
     }
 
@@ -83,6 +139,7 @@ public static class Program
         JsonArray? toolsArr = listResp?["result"]?["tools"] as JsonArray;
         int toolCount = toolsArr?.Count ?? 0;
         var schemaTokens = TokenEstimator.AnalyzeToolSchemas(toolsArr, topN: 8);
+        var environment = EnvironmentProbe.Current.GetReport();
         var probe = new
         {
             status = "ok",
@@ -90,6 +147,7 @@ public static class Program
             runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
             toolCount,
             schemaTokens,
+            environment,
             cli = new
             {
                 gitBash = ProcessJobManager.ResolveGitBashPath(),

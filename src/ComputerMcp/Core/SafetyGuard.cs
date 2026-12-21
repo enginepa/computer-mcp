@@ -56,6 +56,11 @@ public static class SafetyGuard
 
     public static SafetyCheckResult CheckHighRiskConfirmation(string tool, string targetOrCommand, string? confirmToken)
     {
+        if (!RuntimeSettings.Current.HighRiskConfirmEnabled)
+        {
+            return SafetyCheckResult.Ok();
+        }
+
         PruneExpiredConfirmations();
 
         string? matchedRisk = null;
@@ -149,25 +154,30 @@ public static class SafetyGuard
             return SafetyCheckResult.Deny("SYSTEM_DIR_PROTECTED", $"禁止对系统目录执行 {operation}: {full}", "请将操作限定在用户工作区内。");
         }
 
-        // Protect portable app runtime data directories (configurable via COMPUTER_MCP_PROTECTED_PATHS, semicolon-separated)
+        // Protect portable app runtime data directories (configurable via COMPUTER_MCP_PROTECTED_PATHS and RuntimeSettings.ProtectedDirectories)
+        var protectedEntries = new List<string>();
         string? protectedEnv = Environment.GetEnvironmentVariable("COMPUTER_MCP_PROTECTED_PATHS");
         if (!string.IsNullOrWhiteSpace(protectedEnv))
         {
-            foreach (string raw in protectedEnv.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            protectedEntries.AddRange(protectedEnv.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        }
+        protectedEntries.AddRange(RuntimeSettings.Current.ProtectedDirectories);
+
+        foreach (string raw in protectedEntries)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            try
             {
-                try
+                string protectedFull = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (full.Equals(protectedFull, StringComparison.OrdinalIgnoreCase) ||
+                    full.StartsWith(protectedFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 {
-                    string protectedFull = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    if (full.Equals(protectedFull, StringComparison.OrdinalIgnoreCase) ||
-                        full.StartsWith(protectedFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return SafetyCheckResult.Deny("PROTECTED_DATA_DIR", $"受保护目录禁止执行 {operation}: {full}", "请勿修改受保护的运行态用户数据目录。");
-                    }
+                    return SafetyCheckResult.Deny("PROTECTED_DATA_DIR", $"受保护目录禁止执行 {operation}: {full}", "请勿修改受保护的运行态用户数据目录。");
                 }
-                catch
-                {
-                    // Ignore malformed env entry
-                }
+            }
+            catch
+            {
+                // Ignore malformed entry
             }
         }
 

@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ComputerMcp.Core;
 
 namespace ComputerMcp.Gui;
 
@@ -142,6 +143,8 @@ public sealed class GuiServer
 
     public static bool IsMutatingTool(string name) => MutatingTools.Contains(name);
 
+    internal SnapshotEngine SnapshotEngine => _snapshotEngine;
+
     public JsonObject? HandleMessage(JsonObject msg)
     {
         JsonNode? idNode = msg["id"];
@@ -241,6 +244,13 @@ public sealed class GuiServer
 
         try
         {
+            if (MutatingTools.Contains(name) && RuntimeSettings.Current.Paused && !_isMockedInput)
+            {
+                throw new SnapshotException(
+                    "ERR_PAUSED",
+                    "ERR_PAUSED: ComputerMcp 当前处于暂停/急停状态，请在托盘或 /ui 恢复后再执行操作。");
+            }
+
             ValidateToolArguments(name, args);
 
             object resultPayload = name switch
@@ -259,7 +269,10 @@ public sealed class GuiServer
                 "type_into_element" => HandleTypeIntoElement(args),
                 "list_windows" => TextResult(new
                 {
-                    windows = WindowTools.ListWindows(GetBool(args, "includeEmptyTitle", false))
+                    windows = WindowTools.ListWindows(
+                        GetBool(args, "includeEmptyTitle", false),
+                        GetBool(args, "includeMinimized", false),
+                        GetString(args, "titleContains"))
                 }),
                 "focus_window" => TextResult(WindowTools.FocusWindow(
                     GetLongNullable(args, "hwnd"),
@@ -346,10 +359,7 @@ public sealed class GuiServer
 
         if (unknown is not null)
         {
-            string allowedText = allowed.Count == 0
-                ? "无"
-                : string.Join(", ", allowed.OrderBy(k => k, StringComparer.Ordinal));
-            throw new ArgumentException($"未知参数: {string.Join(", ", unknown)}（工具 {name} 允许的参数: {allowedText}）");
+            throw new ArgumentException(ParameterMatcher.FormatUnknownParamsMessage(name, unknown, allowed));
         }
     }
 
@@ -388,6 +398,48 @@ public sealed class GuiServer
     private object HandleScreenSnapshot(JsonObject args)
     {
         ScreenCapture.CaptureRegion? region = ParseRegion(args);
+
+        bool skipIfUnchanged = GetBool(args, "skipIfUnchanged", false);
+        bool forceRefresh = GetBool(args, "forceRefresh", false);
+        string? rawCacheMode = GetString(args, "cacheMode");
+        if (!string.IsNullOrWhiteSpace(rawCacheMode))
+        {
+            switch (rawCacheMode.Trim().ToLowerInvariant())
+            {
+                case "auto":
+                    skipIfUnchanged = false;
+                    forceRefresh = false;
+                    break;
+                case "skip_if_unchanged":
+                    skipIfUnchanged = true;
+                    forceRefresh = false;
+                    break;
+                case "force_refresh":
+                    skipIfUnchanged = false;
+                    forceRefresh = true;
+                    break;
+                default:
+                    throw new ArgumentException($"无效 cacheMode: '{rawCacheMode}'（允许: auto, skip_if_unchanged, force_refresh）");
+            }
+        }
+
+        bool diffFromLast = GetBool(args, "diffFromLast", false);
+        string? rawDiffMode = GetString(args, "diffMode");
+        if (!string.IsNullOrWhiteSpace(rawDiffMode))
+        {
+            switch (rawDiffMode.Trim().ToLowerInvariant())
+            {
+                case "full":
+                    diffFromLast = false;
+                    break;
+                case "diff":
+                    diffFromLast = true;
+                    break;
+                default:
+                    throw new ArgumentException($"无效 diffMode: '{rawDiffMode}'（允许: full, diff）");
+            }
+        }
+
         var options = new SnapshotOptions
         {
             WindowHandle = GetWindowHandleNullable(args, "windowHandle"),
@@ -398,15 +450,29 @@ public sealed class GuiServer
             TimeoutMs = GetInt(args, "timeoutMs", 2500),
             OcrMode = GetString(args, "ocrMode") ?? "auto",
             MinUiaNodes = GetInt(args, "minUiaNodes", 8),
-            DiffFromLast = GetBool(args, "diffFromLast", false),
+            DiffFromLast = diffFromLast,
             RootWebAreaOnly = GetBool(args, "rootWebAreaOnly", false),
-            SkipIfUnchanged = GetBool(args, "skipIfUnchanged", false),
-            ForceRefresh = GetBool(args, "forceRefresh", false),
+            SkipIfUnchanged = skipIfUnchanged,
+            ForceRefresh = forceRefresh,
             OcrRegion = region is null ? null : new Rectangle(region.X, region.Y, region.Width, region.Height),
         };
 
-        string text = _snapshotEngine.GetSnapshot(options);
-        return RawTextResult(text);
+        SnapshotResult snap = _snapshotEngine.GetSnapshotResult(options);
+        return new
+        {
+            content = new object[]
+            {
+                new { type = "text", text = snap.Text }
+            },
+            structuredContent = new
+            {
+                snapshotId = snap.SnapshotId,
+                status = snap.Status,
+                tier = snap.Tier,
+                decisionPath = snap.DecisionPath,
+                hint = snap.Hint,
+            },
+        };
     }
 
     private object HandleScreenshot(JsonObject args, out string captureMode)
@@ -607,7 +673,7 @@ public sealed class GuiServer
 
             try
             {
-                int holdMs = Math.Clamp(GetInt(args, "holdMs", 35), 0, 500);
+                int holdMs = Math.Clamp(GetInt(args, "holdMs", RuntimeSettings.Current.DefaultClickHoldMs), 0, 500);
                 _clickMouseWithHold(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1, holdMs);
                 _markAgentInput();
             }
@@ -895,7 +961,7 @@ public sealed class GuiServer
         int y = RequireInt(args, "y");
         string button = GetString(args, "button") ?? "left";
         int clicks = GetInt(args, "clicks", 1);
-        int holdMs = Math.Clamp(GetInt(args, "holdMs", 35), 0, 500);
+        int holdMs = Math.Clamp(GetInt(args, "holdMs", RuntimeSettings.Current.DefaultClickHoldMs), 0, 500);
         bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
         int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
         int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
@@ -1092,7 +1158,7 @@ public sealed class GuiServer
             lastHash = initHash;
         }
 
-        using var emergencyStop = _isMockedInput ? null : new EmergencyStopScope();
+        using var emergencyStop = _isMockedInput || !RuntimeSettings.Current.DoubleEscStopEnabled ? null : new EmergencyStopScope();
         var sw = Stopwatch.StartNew();
         while (true)
         {
@@ -1278,7 +1344,7 @@ public sealed class GuiServer
         var stepResults = new List<object>(parsedSteps.Count);
         int completedSteps = 0;
         int? failedIndex = null;
-        using var emergencyStop = _isMockedInput ? null : new EmergencyStopScope();
+        using var emergencyStop = _isMockedInput || !RuntimeSettings.Current.DoubleEscStopEnabled ? null : new EmergencyStopScope();
 
         for (int i = 0; i < parsedSteps.Count; i++)
         {
@@ -1602,39 +1668,49 @@ public sealed class GuiServer
         try { return args[key]?.GetValue<string>(); } catch { return null; }
     }
 
+    private static object Annot(bool readOnly, bool destructive, bool idempotent) => new
+    {
+        readOnlyHint = readOnly,
+        destructiveHint = destructive,
+        idempotentHint = idempotent,
+    };
+
     internal static object[] GetToolDefinitions() =>
     [
         new
         {
             name = "get_screen_info",
-            description = "获取所有物理显示器的分辨率、坐标边界、虚拟桌面大小与当前鼠标指针位置（物理像素坐标系）。",
+            description = "Screen bounds & cursor (px).",
+            annotations = Annot(true, false, true),
             inputSchema = new { type = "object", properties = new { } }
         },
         new
         {
             name = "get_screen_snapshot",
-            description = "Text-First 默认感知入口：遍历目标窗口 UIAutomation 树并按需融合本地 WinRT OCR，返回带短 ID、中心坐标与边界的紧凑纯文本坐标表（0 图像 Token）。",
+            description = "UIA+OCR text snapshot (short IDs, 0 img tok).",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选目标窗口 HWND（十进制或 0x 十六进制）；省略时取当前前台窗口。" },
-                    windowTitle = new { type = "string", description = "可选按标题子串匹配目标窗口（windowHandle 优先）。" },
-                    maxElements = new { type = "integer", @default = 300, description = "最多保留元素数 1-2000（默认 300）。" },
-                    maxOcrElements = new { type = "integer", @default = 120, description = "OCR 文本项上限 0-1000（默认 120，防止大屏页面 OCR 刷屏）。" },
-                    maxDepth = new { type = "integer", @default = 15, description = "UIA 最大遍历深度 1-25（默认 15）。" },
-                    timeoutMs = new { type = "integer", @default = 2500, description = "遍历超时预算 200-10000ms（默认 2500）。" },
-                    ocrMode = new { type = "string", @enum = new[] { "auto", "force", "off" }, @default = "auto", description = "OCR 融合模式（默认 auto）。" },
-                    minUiaNodes = new { type = "integer", @default = 8, description = "auto 模式触发 OCR 的 UIA 有效节点阈值（默认 8）。" },
-                    diffFromLast = new { type = "boolean", @default = false, description = "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 差异。" },
-                    rootWebAreaOnly = new { type = "boolean", @default = false, description = "为 true 时若窗口存在 UIA Document 网页内容根节点，则从该节点开始遍历，自动跳过浏览器标签栏与地址栏。" },
-                    skipIfUnchanged = new { type = "boolean", @default = false, description = "L0 变更门控：为 true 且窗口画面/UIA 无实质变化时直接返回极短 unchanged 响应，跳过全量遍历。" },
-                    forceRefresh = new { type = "boolean", @default = false, description = "为 true 时跳过 L0 变更门控与策略缓存，强制全量重新采集。" },
+                    windowHandle = new { type = new[] { "integer", "string" } },
+                    windowTitle = new { type = "string" },
+                    maxElements = new { type = "integer" },
+                    maxOcrElements = new { type = "integer" },
+                    maxDepth = new { type = "integer" },
+                    timeoutMs = new { type = "integer" },
+                    ocrMode = new { type = "string", @enum = new[] { "auto", "force", "off" } },
+                    minUiaNodes = new { type = "integer" },
+                    cacheMode = new { type = "string", @enum = new[] { "auto", "skip_if_unchanged", "force_refresh" } },
+                    diffMode = new { type = "string", @enum = new[] { "full", "diff" } },
+                    diffFromLast = new { type = "boolean" },
+                    rootWebAreaOnly = new { type = "boolean" },
+                    skipIfUnchanged = new { type = "boolean" },
+                    forceRefresh = new { type = "boolean" },
                     region = new
                     {
                         type = "object",
-                        description = "可选物理像素 OCR 裁剪区域 {x, y, width, height}（仅对指定小文字区域做 OCR 可显著提升远控清晰度与速度）。",
                         properties = new
                         {
                             x = new { type = "integer" },
@@ -1650,25 +1726,25 @@ public sealed class GuiServer
         new
         {
             name = "take_screenshot",
-            description = "L3 区域优先视觉兜底（仅在 UIA/OCR/find_icon 均无法定位时使用）：优先通过 aroundElementId 或 region 截取局部 1:1 高清区域；无区域参数时默认缩放至 960px 仅作粗定位。",
+            description = "L3 screenshot; prefer region/aroundElementId.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    aroundElementId = new { type = "string", description = "可选：以当前快照中的元素短 ID（如 \"1\" 或 \"O1\"）为中心按 padding 裁剪局部高清截图。" },
-                    snapshotId = new { type = "string", description = "可选：搭配 aroundElementId 校验快照版本，过期返回 ERR_STALE_SNAPSHOT。" },
-                    padding = new { type = "integer", @default = 80, description = "搭配 aroundElementId 的四周扩展物理像素 0-600（默认 80）。" },
-                    displayIndex = new { type = "integer", description = "可选显示器索引（默认主屏）。" },
-                    allMonitors = new { type = "boolean", description = "为 true 时截取整个多屏虚拟桌面。" },
-                    x = new { type = "integer", description = "可选区域截屏左上角 X（物理像素，旧版兼容参数）。" },
-                    y = new { type = "integer", description = "可选区域截屏左上角 Y（物理像素，旧版兼容参数）。" },
-                    width = new { type = "integer", description = "可选区域宽度（旧版兼容参数）。" },
-                    height = new { type = "integer", description = "可选区域高度（旧版兼容参数）。" },
+                    aroundElementId = new { type = "string" },
+                    snapshotId = new { type = "string" },
+                    padding = new { type = "integer" },
+                    displayIndex = new { type = "integer" },
+                    allMonitors = new { type = "boolean" },
+                    x = new { type = "integer" },
+                    y = new { type = "integer" },
+                    width = new { type = "integer" },
+                    height = new { type = "integer" },
                     region = new
                     {
                         type = "object",
-                        description = "可选物理像素裁剪区域 {x, y, width, height}（推荐优先使用，默认 1:1 原始清晰度）。",
                         properties = new
                         {
                             x = new { type = "integer" },
@@ -1678,32 +1754,32 @@ public sealed class GuiServer
                         },
                         required = new[] { "x", "y", "width", "height" }
                     },
-                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选：仅截取指定窗口区域的 HWND（十进制或 0x 十六进制）。" },
-                    maxWidth = new { type = "integer", @default = 1280, description = "图像最大宽度（未传时智能默认：局部裁剪 0=原生 1:1、窗口 1280、全屏 960）。" },
-                    format = new { type = "string", @enum = new[] { "jpeg", "png" }, @default = "jpeg", description = "图像格式（默认 jpeg）。" },
-                    quality = new { type = "integer", @default = 75, description = "JPEG 质量 30-100（默认 75，仅 jpeg 生效）。" },
-                    includeCursor = new { type = "boolean", description = "是否在截图中标记当前鼠标指针位置（默认 true）。" },
-                    savePath = new { type = "string", description = "可选：同时保存截图到本地文件路径。" }
+                    windowHandle = new { type = new[] { "integer", "string" } },
+                    maxWidth = new { type = "integer" },
+                    format = new { type = "string", @enum = new[] { "jpeg", "png" } },
+                    quality = new { type = "integer" },
+                    includeCursor = new { type = "boolean" },
+                    savePath = new { type = "string" }
                 }
             }
         },
         new
         {
             name = "find_icon",
-            description = "轻量多尺度灰度图标模板匹配（纯 C# 零第三方依赖，支持明暗主题自动反色）：用于定位无 UIA/无文字的通用系统图标（win_start/close/maximize/minimize/search/chevron_down/chevron_up/menu）或自定义模板图。",
+            description = "Grayscale icon match.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    iconName = new { type = "string", @enum = IconMatcher.BuiltInIcons, description = "内置通用图标名称（与 templatePath 二选一）。" },
-                    templatePath = new { type = "string", description = "自定义模板图像文件路径（PNG/JPEG/BMP，与 iconName 二选一）。" },
-                    displayIndex = new { type = "integer", description = "可选搜索显示器索引（默认主屏）。" },
-                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选：仅在指定窗口区域内匹配。" },
+                    iconName = new { type = "string", @enum = IconMatcher.BuiltInIcons },
+                    templatePath = new { type = "string" },
+                    displayIndex = new { type = "integer" },
+                    windowHandle = new { type = new[] { "integer", "string" } },
                     region = new
                     {
                         type = "object",
-                        description = "可选搜索 ROI 物理像素区域 {x, y, width, height}（缩小 ROI 可显著提速并降低误匹配）。",
                         properties = new
                         {
                             x = new { type = "integer" },
@@ -1713,17 +1789,18 @@ public sealed class GuiServer
                         },
                         required = new[] { "x", "y", "width", "height" }
                     },
-                    threshold = new { type = "number", @default = 0.68, description = "相似度阈值 0.30-0.99（默认 0.68）。" },
-                    maxResults = new { type = "integer", @default = 5, description = "最多返回匹配数 1-20（默认 5）。" },
-                    scales = new { type = "array", items = new { type = "number" }, description = "可选多尺度比例数组（默认 [0.8, 1.0, 1.25]）。" },
-                    allowInverted = new { type = "boolean", description = "是否允许明暗反色匹配（内置图标默认 true，自定义模板默认 false）。" }
+                    threshold = new { type = "number" },
+                    maxResults = new { type = "integer" },
+                    scales = new { type = "array", items = new { type = "number" } },
+                    allowInverted = new { type = "boolean" }
                 }
             }
         },
         new
         {
             name = "mouse_move",
-            description = "将鼠标移动到指定的物理屏幕像素坐标 (x, y)。",
+            description = "Move cursor (x,y).",
+            annotations = Annot(false, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -1732,14 +1809,15 @@ public sealed class GuiServer
                 {
                     x = new { type = "integer" },
                     y = new { type = "integer" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
         new
         {
             name = "mouse_click",
-            description = "在指定物理屏幕像素坐标 (x, y) 执行鼠标点击（支持 left/right/middle、单击/双击与可选点击前后画面变化校验）。",
+            description = "Click (x,y).",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
@@ -1749,19 +1827,20 @@ public sealed class GuiServer
                     x = new { type = "integer" },
                     y = new { type = "integer" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
-                    clicks = new { type = "integer", description = "点击次数 1-3（默认 1，双击填 2）。" },
-                    holdMs = new { type = "integer", @default = 35, description = "按下到抬起驻留毫秒数 0-500（默认 35ms，适配高刷/游戏窗口帧采样）。" },
-                    verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
-                    verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
-                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                    clicks = new { type = "integer" },
+                    holdMs = new { type = "integer" },
+                    verifyVisualChange = new { type = "boolean" },
+                    verifyDelayMs = new { type = "integer" },
+                    verifyRadius = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
         new
         {
             name = "mouse_drag",
-            description = "从 (startX, startY) 按住鼠标拖拽到 (endX, endY)，支持 left/right/middle 按键（适合画布平移/框选）。",
+            description = "Drag start->end.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
@@ -1774,14 +1853,15 @@ public sealed class GuiServer
                     endY = new { type = "integer" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
                     steps = new { type = "integer" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
         new
         {
             name = "mouse_scroll",
-            description = "在指定坐标（可选）滚动鼠标滚轮。deltaY 正值向上、负值向下；deltaX 正值向右、负值向左。",
+            description = "Scroll wheel (deltaY>0 up).",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
@@ -1791,14 +1871,15 @@ public sealed class GuiServer
                     y = new { type = "integer" },
                     deltaY = new { type = "integer" },
                     deltaX = new { type = "integer" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
         new
         {
             name = "type_text",
-            description = "输入文本：默认 unicode（本地中英文不受输入法影响）；支持 scancode（硬件扫描码，适合远控/游戏输入英文与符号）与 clipboard（备份原剪贴板→粘贴→还原，适合远控输入中文）。",
+            description = "Type text.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
@@ -1806,93 +1887,100 @@ public sealed class GuiServer
                 properties = new
                 {
                     text = new { type = "string" },
-                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
-                    delayMs = new { type = "integer", description = "逐字符输入间隔毫秒数（默认 4；scancode 最小 6）。" },
-                    settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" } },
+                    delayMs = new { type = "integer" },
+                    settleMs = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
         new
         {
             name = "key_press",
-            description = "发送单个按键或组合热键（例如 key='ctrl+c' 或 keys=['alt','tab']、'enter'、'esc'、'win+r'），支持可选硬件扫描码模式。",
+            description = "Send key/hotkey.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    key = new { type = "string", description = "单键或用 + 连接的组合键，如 'ctrl+s'、'enter'。" },
-                    keys = new { type = "array", items = new { type = "string" }, description = "按键数组，如 ['ctrl','shift','esc']。" },
-                    useScancode = new { type = "boolean", @default = false, description = "为 true 时使用纯 KEYEVENTF_SCANCODE 硬件扫描码发送（适合远控与游戏窗口）。" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
+                    key = new { type = "string" },
+                    keys = new { type = "array", items = new { type = "string" } },
+                    useScancode = new { type = "boolean" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
         new
         {
             name = "click_element",
-            description = "点击最近一次 get_screen_snapshot 返回的短 ID 元素中心点（支持 left/right/middle、双击、前台变化时自动置前重试与可选点击后画面变化校验）。",
+            description = "Click elementId.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
                 required = new[] { "elementId" },
                 properties = new
                 {
-                    elementId = new { type = "string", description = "快照中的元素短 ID（如 '1' 或 'O1'）。" },
-                    snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
-                    button = new { type = "string", @enum = new[] { "left", "right", "middle" }, @default = "left" },
-                    doubleClick = new { type = "boolean", @default = false },
-                    holdMs = new { type = "integer", @default = 35, description = "按下到抬起驻留毫秒数 0-500（默认 35ms）。" },
-                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
-                    preferBackground = new { type = "boolean", @default = false, description = "为 true 时优先通过 UIA Pattern 后台直操（不移动鼠标、不抢焦点），不支持时自动降级 SendInput。" },
-                    force = new { type = "boolean", @default = false, description = "为 true 时跳过人机防抢键鼠保护（ERR_USER_CONTROL）。" },
-                    verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
-                    verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
-                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" }
+                    elementId = new { type = "string" },
+                    snapshotId = new { type = "string" },
+                    button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
+                    doubleClick = new { type = "boolean" },
+                    holdMs = new { type = "integer" },
+                    autoRefocus = new { type = "boolean" },
+                    preferBackground = new { type = "boolean" },
+                    force = new { type = "boolean" },
+                    verifyVisualChange = new { type = "boolean" },
+                    verifyDelayMs = new { type = "integer" },
+                    verifyRadius = new { type = "integer" }
                 }
             }
         },
         new
         {
             name = "type_into_element",
-            description = "向最近一次 get_screen_snapshot 返回的短 ID 元素输入文本（支持 unicode/scancode/clipboard 模式、清空、提交与前台变化自动置前重试）。",
+            description = "Type into elementId.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
                 required = new[] { "elementId", "text" },
                 properties = new
                 {
-                    elementId = new { type = "string", description = "快照中的元素短 ID（如 '1' 或 'O1'）。" },
-                    snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
+                    elementId = new { type = "string" },
+                    snapshotId = new { type = "string" },
                     text = new { type = "string" },
-                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
-                    settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
-                    clearFirst = new { type = "boolean", @default = false, description = "为 true 时先发送 Ctrl+A 与 BackSpace。" },
-                    submit = new { type = "boolean", @default = false, description = "为 true 时末尾发送 Enter。" },
-                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
-                    preferBackground = new { type = "boolean", @default = false, description = "为 true 时优先通过 UIA ValuePattern 后台设值（不抢焦点），不支持时自动降级 SendInput。" },
-                    force = new { type = "boolean", @default = false, description = "为 true 时跳过人机防抢键鼠保护（ERR_USER_CONTROL）。" }
+                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" } },
+                    settleMs = new { type = "integer" },
+                    clearFirst = new { type = "boolean" },
+                    submit = new { type = "boolean" },
+                    autoRefocus = new { type = "boolean" },
+                    preferBackground = new { type = "boolean" },
+                    force = new { type = "boolean" }
                 }
             }
         },
         new
         {
             name = "list_windows",
-            description = "列出当前可见的桌面顶层窗口及其 HWND、标题、进程名、物理坐标与激活状态。",
+            description = "List visible windows.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    includeEmptyTitle = new { type = "boolean" }
+                    includeEmptyTitle = new { type = "boolean" },
+                    includeMinimized = new { type = "boolean" },
+                    titleContains = new { type = "string" }
                 }
             }
         },
         new
         {
             name = "focus_window",
-            description = "恢复最小化窗口并将其置前激活（可按 hwnd 或 titleContains 匹配标题/进程名）。",
+            description = "Focus window.",
+            annotations = Annot(false, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -1906,7 +1994,8 @@ public sealed class GuiServer
         new
         {
             name = "get_ui_elements",
-            description = "通过 Windows UI Automation 读取目标窗口（默认当前前台窗口）的控件树与精确中心坐标 (centerX, centerY)，辅助精准点击。",
+            description = "UIA tree.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -1914,15 +2003,16 @@ public sealed class GuiServer
                 {
                     hwnd = new { type = "integer" },
                     titleContains = new { type = "string" },
-                    maxDepth = new { type = "integer", description = "遍历深度 1-8（默认 4）。" },
-                    maxNodes = new { type = "integer", description = "最多返回控件数 10-400（默认 120）。" }
+                    maxDepth = new { type = "integer" },
+                    maxNodes = new { type = "integer" }
                 }
             }
         },
         new
         {
             name = "wait_ms",
-            description = "等待指定毫秒数（10-30000ms），用于等待界面动画或弹窗就绪。",
+            description = "Sleep 10-30000ms.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -1936,25 +2026,25 @@ public sealed class GuiServer
         new
         {
             name = "wait_for_ui",
-            description = "桌面 UI 事件等待：轮询等待指定窗口出现/消失、前台窗口切换、或目标窗口内某个 UIA 控件出现/消失，替代固定 sleep。",
+            description = "Wait for UI/visual change.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    windowTitleContains = new { type = "string", description = "等待包含此标题/进程名子串的顶层窗口出现或消失。" },
-                    foregroundTitleContains = new { type = "string", description = "等待当前前台窗口标题/进程名包含此子串。" },
-                    elementNameContains = new { type = "string", description = "等待目标窗口内包含此名称/值的 UIA 控件出现或消失。" },
-                    elementRole = new { type = "string", description = "搭配 elementNameContains 的可选 UIA 控件角色过滤（如 Button/Edit/Dialog）。" },
-                    windowHandle = new { type = new[] { "integer", "string" }, description = "搭配 elementNameContains 指定目标窗口 HWND。" },
-                    windowTitle = new { type = "string", description = "搭配 elementNameContains 按标题子串指定目标窗口。" },
-                    state = new { type = "string", @enum = new[] { "appeared", "disappeared" }, @default = "appeared", description = "等待出现 (appeared) 或消失 (disappeared)，默认 appeared。" },
-                    visualStableMs = new { type = "integer", @default = 0, description = "等待目标区域像素哈希持续稳定至少指定毫秒数（0-10000，用于动画/加载完成检测）。" },
-                    regionChanged = new { type = "boolean", @default = false, description = "为 true 时等待指定区域（或全屏）相对初始画面发生像素变化。" },
+                    windowTitleContains = new { type = "string" },
+                    foregroundTitleContains = new { type = "string" },
+                    elementNameContains = new { type = "string" },
+                    elementRole = new { type = "string" },
+                    windowHandle = new { type = new[] { "integer", "string" } },
+                    windowTitle = new { type = "string" },
+                    state = new { type = "string", @enum = new[] { "appeared", "disappeared" } },
+                    visualStableMs = new { type = "integer" },
+                    regionChanged = new { type = "boolean" },
                     region = new
                     {
                         type = "object",
-                        description = "搭配 visualStableMs / regionChanged 的监测区域 {x, y, width, height}。",
                         properties = new
                         {
                             x = new { type = "integer" },
@@ -1964,31 +2054,31 @@ public sealed class GuiServer
                         },
                         required = new[] { "x", "y", "width", "height" }
                     },
-                    timeoutMs = new { type = "integer", @default = 8000, description = "超时毫秒数 200-30000（默认 8000）。" },
-                    pollIntervalMs = new { type = "integer", @default = 200, description = "轮询间隔毫秒数 50-2000（默认 200）。" }
+                    timeoutMs = new { type = "integer" },
+                    pollIntervalMs = new { type = "integer" }
                 }
             }
         },
         new
         {
             name = "annotate_screen",
-            description = "透明点击穿透 Coach Overlay：在屏幕上高亮绘制框选/圆圈/准星与标签用于可视化引导（不抢焦点、遇独占全屏自动让路）。",
+            description = "Click-through overlay marks.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    clear = new { type = "boolean", @default = false, description = "为 true 时立即清除所有标注。" },
-                    durationMs = new { type = "integer", @default = 2500, description = "自动消失毫秒数 150-15000（默认 2500）。" },
-                    elementId = new { type = "string", description = "可选：直接高亮当前快照中的元素短 ID。" },
-                    snapshotId = new { type = "string", description = "可选：搭配 elementId 校验快照版本。" },
-                    shape = new { type = "string", @enum = new[] { "box", "circle", "reticle" }, @default = "box" },
-                    label = new { type = "string", description = "可选文本标签。" },
-                    color = new { type = "string", description = "可选十六进制颜色（如 #00D2FF）。" },
+                    clear = new { type = "boolean" },
+                    durationMs = new { type = "integer" },
+                    elementId = new { type = "string" },
+                    snapshotId = new { type = "string" },
+                    shape = new { type = "string", @enum = new[] { "box", "circle", "reticle" } },
+                    label = new { type = "string" },
+                    color = new { type = "string" },
                     annotations = new
                     {
                         type = "array",
-                        description = "批量标注列表，每项包含 {shape?, x, y, width?, height?, label?, color?}。",
                         items = new
                         {
                             type = "object",
@@ -2011,7 +2101,8 @@ public sealed class GuiServer
         new
         {
             name = "run_steps",
-            description = "单次调用串行执行多步 GUI 动作（1-25 步：focus_window/click_element/type_into_element/mouse_click/mouse_drag/mouse_scroll/type_text/key_press/wait_ms/wait_for_ui），执行前全量预校验参数、默认遇错即停，可选末尾自动附带最新 get_screen_snapshot，显著降低往返轮次。",
+            description = "Run 1-25 GUI steps.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
@@ -2021,7 +2112,6 @@ public sealed class GuiServer
                     steps = new
                     {
                         type = "array",
-                        description = "按顺序执行的动作列表（每项包含 action 及该动作对应的参数）。",
                         items = new
                         {
                             type = "object",
@@ -2045,46 +2135,46 @@ public sealed class GuiServer
                                         "wait_for_ui"
                                     }
                                 },
-                                hwnd = new { type = "integer", description = "focus_window: 目标窗口 HWND。" },
-                                titleContains = new { type = "string", description = "focus_window: 窗口标题或进程名子串。" },
-                                elementId = new { type = "string", description = "click_element / type_into_element: 快照元素短 ID（如 '1' 或 'O1'）。" },
-                                snapshotId = new { type = "string", description = "click_element / type_into_element: 可选快照版本号。" },
-                                button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "click_element / mouse_click / mouse_drag: 鼠标按键（默认 left）。" },
-                                doubleClick = new { type = "boolean", description = "click_element / mouse_click: 是否双击。" },
-                                holdMs = new { type = "integer", description = "click_element / mouse_click: 按下驻留毫秒数 0-500（默认 35）。" },
-                                autoRefocus = new { type = "boolean", description = "click_element / type_into_element: 前台窗口变化时自动置前重试。" },
-                                verifyVisualChange = new { type = "boolean", description = "click_element / mouse_click: 是否校验点击前后像素变化。" },
-                                x = new { type = "integer", description = "mouse_click / mouse_scroll: 物理像素 X 坐标。" },
-                                y = new { type = "integer", description = "mouse_click / mouse_scroll: 物理像素 Y 坐标。" },
-                                startX = new { type = "integer", description = "mouse_drag: 起点 X 坐标。" },
-                                startY = new { type = "integer", description = "mouse_drag: 起点 Y 坐标。" },
-                                endX = new { type = "integer", description = "mouse_drag: 终点 X 坐标。" },
-                                endY = new { type = "integer", description = "mouse_drag: 终点 Y 坐标。" },
-                                steps = new { type = "integer", description = "mouse_drag: 拖拽插值步数（默认 12）。" },
-                                deltaX = new { type = "integer", description = "mouse_scroll: 水平滚动量。" },
-                                deltaY = new { type = "integer", description = "mouse_scroll: 垂直滚动量（正向上、负向下）。" },
-                                text = new { type = "string", description = "type_into_element / type_text: 输入文本。" },
-                                mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, description = "type_into_element / type_text: 输入模式。" },
-                                clearFirst = new { type = "boolean", description = "type_into_element: 是否先全选清空。" },
-                                submit = new { type = "boolean", description = "type_into_element: 末尾是否发送 Enter。" },
-                                key = new { type = "string", description = "key_press: 按键或热键组合（如 'ctrl+c'、'enter'）。" },
-                                keys = new { type = "array", items = new { type = "string" }, description = "key_press: 组合键数组。" },
-                                milliseconds = new { type = "integer", description = "wait_ms: 等待毫秒数（10-30000）。" },
-                                windowTitleContains = new { type = "string", description = "wait_for_ui: 等待窗口标题/进程名子串。" },
-                                foregroundTitleContains = new { type = "string", description = "wait_for_ui: 等待前台窗口标题/进程名子串。" },
-                                elementNameContains = new { type = "string", description = "wait_for_ui: 等待 UIA 控件名称/值子串。" },
-                                elementRole = new { type = "string", description = "wait_for_ui: 可选 UIA 控件角色过滤。" },
-                                windowHandle = new { type = new[] { "integer", "string" }, description = "wait_for_ui: 目标窗口 HWND。" },
-                                windowTitle = new { type = "string", description = "wait_for_ui: 目标窗口标题子串。" },
-                                state = new { type = "string", @enum = new[] { "appeared", "disappeared" }, description = "wait_for_ui: appeared 或 disappeared。" },
-                                timeoutMs = new { type = "integer", description = "wait_for_ui: 超时毫秒数。" },
-                                pollIntervalMs = new { type = "integer", description = "wait_for_ui: 轮询间隔毫秒数。" }
+                                hwnd = new { type = "integer" },
+                                titleContains = new { type = "string" },
+                                elementId = new { type = "string" },
+                                snapshotId = new { type = "string" },
+                                button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "mouse_drag" },
+                                doubleClick = new { type = "boolean" },
+                                holdMs = new { type = "integer" },
+                                autoRefocus = new { type = "boolean" },
+                                verifyVisualChange = new { type = "boolean" },
+                                x = new { type = "integer" },
+                                y = new { type = "integer" },
+                                startX = new { type = "integer" },
+                                startY = new { type = "integer" },
+                                endX = new { type = "integer" },
+                                endY = new { type = "integer" },
+                                steps = new { type = "integer" },
+                                deltaX = new { type = "integer" },
+                                deltaY = new { type = "integer" },
+                                text = new { type = "string" },
+                                mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" } },
+                                clearFirst = new { type = "boolean" },
+                                submit = new { type = "boolean" },
+                                key = new { type = "string" },
+                                keys = new { type = "array", items = new { type = "string" } },
+                                milliseconds = new { type = "integer" },
+                                windowTitleContains = new { type = "string" },
+                                foregroundTitleContains = new { type = "string" },
+                                elementNameContains = new { type = "string" },
+                                elementRole = new { type = "string" },
+                                windowHandle = new { type = new[] { "integer", "string" } },
+                                windowTitle = new { type = "string" },
+                                state = new { type = "string", @enum = new[] { "appeared", "disappeared" } },
+                                timeoutMs = new { type = "integer" },
+                                pollIntervalMs = new { type = "integer" }
                             }
                         }
                     },
-                    stopOnError = new { type = "boolean", @default = true, description = "单步失败时是否立即中止后续步骤（默认 true）。" },
-                    includeSnapshotAfter = new { type = "boolean", @default = false, description = "全部步骤成功后是否在末尾自动附带一次 get_screen_snapshot 结果。" },
-                    snapshotOptions = new { type = "object", description = "可选：传给末尾 get_screen_snapshot 的参数对象。" }
+                    stopOnError = new { type = "boolean" },
+                    includeSnapshotAfter = new { type = "boolean" },
+                    snapshotOptions = new { type = "object" }
                 }
             }
         }

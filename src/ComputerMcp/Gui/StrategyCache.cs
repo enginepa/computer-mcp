@@ -160,6 +160,30 @@ public sealed class StrategyCache
 
     public int ProfileCount => _profiles.Count;
 
+    public IReadOnlyDictionary<string, WindowStrategyProfile> GetProfiles() =>
+        _profiles.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+
+    public int Clear()
+    {
+        int removed = _profiles.Count;
+        _profiles.Clear();
+        if (!string.IsNullOrWhiteSpace(_persistPath))
+        {
+            try
+            {
+                lock (_fileGate)
+                {
+                    if (File.Exists(_persistPath)) File.Delete(_persistPath);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup
+            }
+        }
+        return removed;
+    }
+
     private void TryLoadFromDisk()
     {
         if (string.IsNullOrWhiteSpace(_persistPath) || !File.Exists(_persistPath)) return;

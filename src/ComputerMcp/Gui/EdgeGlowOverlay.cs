@@ -133,7 +133,7 @@ public static class EdgeGlowOverlay
 
     public static void Pulse(int holdMs = 1400)
     {
-        if (!Enabled || !OperatingSystem.IsWindows() || IsExclusiveD3DFullscreen()) return;
+        if (!Enabled || !ComputerMcp.Core.RuntimeSettings.Current.EdgeGlowEnabled || !OperatingSystem.IsWindows() || IsExclusiveD3DFullscreen()) return;
         EnsureStarted();
         uint tid = Volatile.Read(ref _uiThreadId);
         if (tid != 0)

@@ -44,6 +44,9 @@ public sealed class McpServer
     private readonly GuiServer _guiServer;
     private readonly HashSet<string> _guiToolNames;
     private readonly IReadOnlyDictionary<string, IMcpUpstream> _upstreams;
+    private readonly EnvironmentProbe _envProbe;
+    private readonly RuntimeSettings _settings;
+    private int _activeCallCount;
 
     public McpServer(
         ProcessJobManager? jobManager = null,
@@ -51,7 +54,9 @@ public sealed class McpServer
         Core.AuditLogger? auditLogger = null,
         GuiServer? guiServer = null,
         IReadOnlyDictionary<string, IMcpUpstream>? upstreams = null,
-        TokenMetricsCollector? tokenMetrics = null)
+        TokenMetricsCollector? tokenMetrics = null,
+        EnvironmentProbe? envProbe = null,
+        RuntimeSettings? settings = null)
     {
         _jobManager = jobManager ?? new ProcessJobManager();
         _rulesInjector = rulesInjector ?? new WorkspaceRulesInjector();
@@ -60,10 +65,14 @@ public sealed class McpServer
         _guiServer = guiServer ?? new GuiServer();
         _guiToolNames = ExtractGuiToolNames(_guiServer);
         _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
+        _envProbe = envProbe ?? EnvironmentProbe.Current;
+        _settings = settings ?? RuntimeSettings.Current;
         _tokenMetrics.RecordRouteSchema("/computer", GetAllToolDefinitions());
     }
 
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
+    public int ActiveCallCount => Volatile.Read(ref _activeCallCount);
+    public StrategyCache StrategyCache => _guiServer.SnapshotEngine.StrategyCache;
 
     public void ClearSession(string sessionId) => _rulesInjector.ClearSession(sessionId);
 
@@ -80,12 +89,13 @@ public sealed class McpServer
             {
                 string reqVer = paramsObj?["protocolVersion"]?.GetValue<string>() ?? string.Empty;
                 string ver = SupportedProtocolVersions.Contains(reqVer) ? reqVer : "2025-03-26";
+                string envSummary = _envProbe.BuildCompactSummary();
                 return hasId ? Ok(idNode!, new
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
                     serverInfo = new { name = "computer-mcp", version = "1.1.0" },
-                    instructions = "Unified 4-tier Windows Computer MCP: prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) over GUI; degrade to L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard) only when no CLI/API exists. Workspace rules are auto-injected on first directory access.",
+                    instructions = $"Prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) -> L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard). Workspace rules auto-inject once per dir. {envSummary}",
                 }) : null;
             }
 
@@ -114,6 +124,46 @@ public sealed class McpServer
         }
     }
 
+    private static readonly Dictionary<string, string[]> L1AllowedParams = new(StringComparer.Ordinal)
+    {
+        ["run_cmd"] = ["command", "shell", "cwd", "timeoutMs", "background", "confirmToken"],
+        ["job_ctl"] = ["action", "jobId", "input", "appendNewline", "waitMs", "tailLines"],
+        ["read_file"] = ["path", "paths", "offset", "length", "lineNumbers"],
+        ["write_file"] = ["path", "content", "append"],
+        ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "verifyCmd", "verify_cmd", "cwd"],
+        ["list_dir"] = ["path", "depth", "includeIgnored", "maxEntries"],
+        ["grep_code"] = ["pattern", "path", "glob", "ignoreCase", "maxResults"],
+        ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
+        ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "timeoutMs"],
+        ["upstream_tools"] = ["route", "filter", "includeSchema"],
+        ["upstream_call"] = ["route", "tool", "arguments"],
+    };
+
+    private static readonly HashSet<string> MutatingL1Tools = new(StringComparer.Ordinal)
+    {
+        "run_cmd", "write_file", "edit_file", "fs_ops", "dispatch_worker",
+    };
+
+    private static void ValidateL1Arguments(string name, JsonObject args)
+    {
+        if (!L1AllowedParams.TryGetValue(name, out string[]? allowed)) return;
+        var allowedSet = new HashSet<string>(allowed, StringComparer.Ordinal);
+        List<string>? unknown = null;
+        foreach (var kv in args)
+        {
+            if (!allowedSet.Contains(kv.Key))
+            {
+                unknown ??= new List<string>();
+                unknown.Add(kv.Key);
+            }
+        }
+        if (unknown is not null)
+        {
+            throw new ArgumentException(ParameterMatcher.FormatUnknownParamsMessage(name, unknown, allowed));
+        }
+    }
+
     private async Task<JsonObject> HandleToolCallAsync(JsonNode idNode, JsonObject? paramsObj, string sessionId, string origin)
     {
         string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
@@ -122,6 +172,7 @@ public sealed class McpServer
         int estInTokens = TokenEstimator.EstimateTextTokens(name) + TokenEstimator.EstimateJsonTokens(args);
         var sw = Stopwatch.StartNew();
 
+        Interlocked.Increment(ref _activeCallCount);
         _auditLogger.LogStart(name, args, tier, origin);
 
         try
@@ -151,6 +202,17 @@ public sealed class McpServer
                 _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, guiOk, estInTokens, outTextTok, outImgTok, savedImgTok);
                 _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, guiOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: outTextTok, estImgTokens: outImgTok);
                 return finalGuiResp;
+            }
+
+            ValidateL1Arguments(name, args);
+
+            if (_settings.Paused && MutatingL1Tools.Contains(name))
+            {
+                bool isReadOnlyFsStat = name == "fs_ops" && string.Equals(GetString(args, "action"), "stat", StringComparison.OrdinalIgnoreCase);
+                if (!isReadOnlyFsStat)
+                {
+                    throw new UnauthorizedAccessException("ERR_PAUSED: ComputerMcp 当前处于暂停/急停状态，请在托盘或 /ui 恢复后再执行变更操作。");
+                }
             }
 
             // Bridge calls to configured gateway upstreams (/qq, /bb, etc.)
@@ -210,6 +272,10 @@ public sealed class McpServer
                 }
             });
         }
+        finally
+        {
+            Interlocked.Decrement(ref _activeCallCount);
+        }
     }
 
     private async Task<object> HandleRunCmdAsync(JsonObject args)
@@ -227,7 +293,8 @@ public sealed class McpServer
             throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
         }
 
-        string shell = GetString(args, "shell") ?? "bash";
+        string? explicitShell = GetString(args, "shell");
+        string shell = string.IsNullOrWhiteSpace(explicitShell) ? _settings.DefaultShell : explicitShell;
         string? cwd = GetString(args, "cwd");
         int timeoutMs = GetInt(args, "timeoutMs", ProcessJobManager.DefaultTimeoutMs);
         bool background = GetBool(args, "background", false);
@@ -662,31 +729,40 @@ public sealed class McpServer
         return set;
     }
 
+    private static object Annot(bool readOnly, bool destructive, bool idempotent) => new
+    {
+        readOnlyHint = readOnly,
+        destructiveHint = destructive,
+        idempotentHint = idempotent,
+    };
+
     private static object[] GetL1ToolDefinitions() =>
     [
         new
         {
             name = "run_cmd",
-            description = "L1 同步优先命令执行：支持 bash(Git Bash默认)/cmd/direct/pwsh，强制 UTF-8；默认等待 25s，超时自动转后台并返回 jobId，可用 job_ctl 轮询。",
+            description = "Run shell cmd (UTF-8, auto-bg).",
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
                 required = new[] { "command" },
                 properties = new
                 {
-                    command = new { type = "string", description = "要执行的命令字符串。" },
-                    shell = new { type = "string", @enum = new[] { "bash", "cmd", "direct", "pwsh" }, description = "执行环境，默认 bash (Git Bash)。" },
-                    cwd = new { type = "string", description = "可选工作目录绝对路径。" },
-                    timeoutMs = new { type = "integer", description = "同步等待毫秒数（默认 25000，超时自动转后台）。" },
-                    background = new { type = "boolean", description = "为 true 时立即后台运行并返回 jobId。" },
-                    confirmToken = new { type = "string", description = "可选：高危系统命令触发 ERR_CONFIRM_REQUIRED 后，获用户明确同意并传入的一次性确认令牌。" },
+                    command = new { type = "string" },
+                    shell = new { type = "string", @enum = new[] { "bash", "cmd", "direct", "pwsh" } },
+                    cwd = new { type = "string" },
+                    timeoutMs = new { type = "integer" },
+                    background = new { type = "boolean" },
+                    confirmToken = new { type = "string" },
                 }
             }
         },
         new
         {
             name = "job_ctl",
-            description = "管理后台运行中的命令或 Worker 任务（list / status / read_output / send_input / kill）。",
+            description = "Manage background jobs.",
+            annotations = Annot(false, false, false),
             inputSchema = new
             {
                 type = "object",
@@ -694,35 +770,37 @@ public sealed class McpServer
                 properties = new
                 {
                     action = new { type = "string", @enum = new[] { "list", "status", "read_output", "send_input", "kill" } },
-                    jobId = new { type = "string", description = "status / read_output / send_input / kill 时必填。" },
-                    input = new { type = "string", description = "send_input 时要写入进程 stdin 的文本。" },
-                    appendNewline = new { type = "boolean", description = "send_input 时是否在末尾自动追加换行符（默认 true）。" },
-                    waitMs = new { type = "integer", description = "send_input 写入后短等增量输出的毫秒数（默认 500，范围 0-10000）。" },
-                    tailLines = new { type = "integer", description = "返回输出尾部行数（默认 80）。" },
+                    jobId = new { type = "string" },
+                    input = new { type = "string" },
+                    appendNewline = new { type = "boolean" },
+                    waitMs = new { type = "integer" },
+                    tailLines = new { type = "integer" },
                 }
             }
         },
         new
         {
             name = "read_file",
-            description = "读取单个或多个文件（默认带行号，支持 offset/length 与负偏移 tail，自动识别 UTF-8/UTF-16LE/ANSI，图片直接返回图像块）。",
+            description = "Read file(s) (lines/tail/img).",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    path = new { type = "string", description = "单文件绝对路径。" },
-                    paths = new { type = "array", items = new { type = "string" }, description = "可选：批量读取多个文件绝对路径。" },
-                    offset = new { type = "integer", description = "起始行（0-based）；负值表示读取最后 N 行。" },
-                    length = new { type = "integer", description = "最大读取行数（默认 400）。" },
-                    lineNumbers = new { type = "boolean", description = "是否附加行号前缀（默认 true）。" },
+                    path = new { type = "string" },
+                    paths = new { type = "array", items = new { type = "string" } },
+                    offset = new { type = "integer" },
+                    length = new { type = "integer" },
+                    lineNumbers = new { type = "boolean" },
                 }
             }
         },
         new
         {
             name = "write_file",
-            description = "UTF-8 无 BOM 原子写入或追加文件，自动创建缺失父目录。",
+            description = "Atomic UTF-8 write/append.",
+            annotations = Annot(false, true, true),
             inputSchema = new
             {
                 type = "object",
@@ -731,14 +809,15 @@ public sealed class McpServer
                 {
                     path = new { type = "string" },
                     content = new { type = "string" },
-                    append = new { type = "boolean", description = "为 true 时追加写入，默认覆盖。" },
+                    append = new { type = "boolean" },
                 }
             }
         },
         new
         {
             name = "edit_file",
-            description = "原子多处精确替换（支持 edits[] 批量提交），保留原文件换行风格；可选附带 verifyCmd 改完直接在本机跑编译或测试。",
+            description = "Atomic replace + verifyCmd.",
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -746,13 +825,12 @@ public sealed class McpServer
                 properties = new
                 {
                     path = new { type = "string" },
-                    oldText = new { type = "string", description = "单块替换时的原文本。" },
-                    newText = new { type = "string", description = "单块替换时的新文本。" },
-                    expectedOccurrences = new { type = "integer", description = "期望匹配次数（默认 1）。" },
+                    oldText = new { type = "string" },
+                    newText = new { type = "string" },
+                    expectedOccurrences = new { type = "integer" },
                     edits = new
                     {
                         type = "array",
-                        description = "多块替换列表，每项包含 oldText、newText、可选 expectedOccurrences。",
                         items = new
                         {
                             type = "object",
@@ -765,15 +843,16 @@ public sealed class McpServer
                             }
                         }
                     },
-                    verifyCmd = new { type = "string", description = "可选：编辑落盘后立刻执行的验证命令。" },
-                    cwd = new { type = "string", description = "可选：verifyCmd 工作目录。" },
+                    verifyCmd = new { type = "string" },
+                    cwd = new { type = "string" },
                 }
             }
         },
         new
         {
             name = "list_dir",
-            description = "列出目录树，默认过滤 .git/node_modules/bin/obj 并限制条数防爆上下文。",
+            description = "List directory tree.",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -781,16 +860,17 @@ public sealed class McpServer
                 properties = new
                 {
                     path = new { type = "string" },
-                    depth = new { type = "integer", description = "递归深度 1-6（默认 2）。" },
+                    depth = new { type = "integer" },
                     includeIgnored = new { type = "boolean" },
-                    maxEntries = new { type = "integer", description = "最大返回条数（默认 200）。" },
+                    maxEntries = new { type = "integer" },
                 }
             }
         },
         new
         {
             name = "grep_code",
-            description = "直调本机 rg 同步检索代码（缺失时自动降级内置正则），单轮返回 file:line:text。",
+            description = "Search code (rg/regex).",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -799,16 +879,17 @@ public sealed class McpServer
                 {
                     pattern = new { type = "string" },
                     path = new { type = "string" },
-                    glob = new { type = "string", description = "可选文件过滤 glob（如 *.cs）。" },
-                    ignoreCase = new { type = "boolean", description = "默认 true。" },
-                    maxResults = new { type = "integer", description = "默认 100。" },
+                    glob = new { type = "string" },
+                    ignoreCase = new { type = "boolean" },
+                    maxResults = new { type = "integer" },
                 }
             }
         },
         new
         {
             name = "find_files",
-            description = "直调本机 fd 同步按名称或扩展名检索文件（缺失时自动降级内置遍历）。",
+            description = "Find files (fd/walk).",
+            annotations = Annot(true, false, true),
             inputSchema = new
             {
                 type = "object",
@@ -818,15 +899,16 @@ public sealed class McpServer
                     path = new { type = "string" },
                     pattern = new { type = "string" },
                     extension = new { type = "string" },
-                    maxResults = new { type = "integer", description = "默认 150。" },
-                    includeIgnored = new { type = "boolean", description = "是否包含隐藏及 .gitignore 忽略的文件（默认 false；仍跳过 .git 目录）。" },
+                    maxResults = new { type = "integer" },
+                    includeIgnored = new { type = "boolean" },
                 }
             }
         },
         new
         {
             name = "fs_ops",
-            description = "轻量文件管理：stat / mkdir / move / delete（受 Safety Guard 保护）。",
+            description = "stat/mkdir/move/delete.",
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -835,16 +917,17 @@ public sealed class McpServer
                 {
                     action = new { type = "string", @enum = new[] { "stat", "mkdir", "move", "delete" } },
                     path = new { type = "string" },
-                    destination = new { type = "string", description = "move 时必填。" },
-                    recursive = new { type = "boolean", description = "delete 目录时是否递归。" },
-                    confirmToken = new { type = "string", description = "可选：递归删除触发 ERR_CONFIRM_REQUIRED 后传入的一次性确认令牌。" },
+                    destination = new { type = "string" },
+                    recursive = new { type = "boolean" },
+                    confirmToken = new { type = "string" },
                 }
             }
         },
         new
         {
             name = "dispatch_worker",
-            description = "L1 派单引擎：将清晰 Spec 派发给本机三池 CLI Worker（dsh-1214 / dsh / opencode / claude），自动代理隔离、遇限流降级、超时转后台，完成后自动核查越界文件与执行 verifyCmd。",
+            description = "Run CLI worker (dsh/opencode/claude).",
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -852,11 +935,11 @@ public sealed class McpServer
                 properties = new
                 {
                     workdir = new { type = "string" },
-                    taskSpec = new { type = "string", description = "自包含任务规格与验收要求。" },
-                    allowedPaths = new { type = "array", items = new { type = "string" }, description = "允许修改的相对路径白名单。" },
-                    verifyCmd = new { type = "string", description = "可选：Worker 结束后自动执行的验收命令。" },
-                    channel = new { type = "string", @enum = new[] { "auto", "dsh-1214", "dsh", "opencode", "claude" }, description = "默认 auto。" },
-                    timeoutMs = new { type = "integer", description = "同步等待毫秒数（默认 25000，超时转后台）。" },
+                    taskSpec = new { type = "string" },
+                    allowedPaths = new { type = "array", items = new { type = "string" } },
+                    verifyCmd = new { type = "string" },
+                    channel = new { type = "string", @enum = new[] { "auto", "dsh-1214", "dsh", "opencode", "claude" } },
+                    timeoutMs = new { type = "integer" },
                 }
             }
         },
@@ -870,31 +953,33 @@ public sealed class McpServer
             new
             {
                 name = "upstream_tools",
-                description = $"按需查询网关挂载的上游 MCP 路由及其工具列表（当前可用路由: {routesHint}）。不传 route 时列出所有路由状态；传 route 时返回该路由的工具清单（可用 filter 按名称/描述筛选；结果 <=10 条或 includeSchema=true 时自动附带 inputSchema）。",
+                description = $"List mounted upstream routes/tools ({routesHint}).",
+                annotations = Annot(true, false, true),
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        route = new { type = "string", description = "可选：上游路由名或 ID（如 'qq'、'bb'）；省略时列出全部已挂载路由。" },
-                        filter = new { type = "string", description = "可选：按工具名或描述子串过滤（不区分大小写）。" },
-                        includeSchema = new { type = "boolean", description = "可选：是否强制包含每个工具的 inputSchema（默认在匹配数 <= 10 时自动包含）。" },
+                        route = new { type = "string" },
+                        filter = new { type = "string" },
+                        includeSchema = new { type = "boolean" },
                     }
                 }
             },
             new
             {
                 name = "upstream_call",
-                description = $"调用网关挂载的指定上游 MCP 工具（当前可用路由: {routesHint}）。先用 upstream_tools 查询目标工具名与参数，再通过本工具直接转发执行。",
+                description = $"Call tool on upstream MCP route ({routesHint}).",
+                annotations = Annot(false, false, false),
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "route", "tool" },
                     properties = new
                     {
-                        route = new { type = "string", description = "上游路由名或 ID（如 'qq'、'bb'）。" },
-                        tool = new { type = "string", description = "目标上游工具名称（如 'get_status'）。" },
-                        arguments = new { type = "object", description = "可选：透传给上游工具的参数对象。" },
+                        route = new { type = "string" },
+                        tool = new { type = "string" },
+                        arguments = new { type = "object" },
                     }
                 }
             },

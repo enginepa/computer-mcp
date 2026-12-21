@@ -155,8 +155,18 @@ public sealed class ProcessJobManager
         };
 
         var exitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        proc.OutputDataReceived += (_, e) => job.AppendStdout(e.Data);
-        proc.ErrorDataReceived += (_, e) => job.AppendStderr(e.Data);
+        var stdoutEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stderrEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        proc.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is null) stdoutEof.TrySetResult();
+            else job.AppendStdout(e.Data);
+        };
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is null) stderrEof.TrySetResult();
+            else job.AppendStderr(e.Data);
+        };
         proc.Exited += (_, _) =>
         {
             job.EndedAt = DateTimeOffset.UtcNow;
@@ -198,7 +208,8 @@ public sealed class ProcessJobManager
             return new CommandRunResult("running", null, tOut, tErr, sw.ElapsedMilliseconds, trunc1 || trunc2, jobId, resolvedShell);
         }
 
-        // Wait briefly for async stdout/stderr drain
+        // Wait for async stdout/stderr EOF so fast-exiting commands never lose trailing output under load
+        try { await Task.WhenAny(Task.WhenAll(stdoutEof.Task, stderrEof.Task), Task.Delay(1000)).ConfigureAwait(false); } catch { }
         try { proc.WaitForExit(500); } catch { }
         sw.Stop();
 
