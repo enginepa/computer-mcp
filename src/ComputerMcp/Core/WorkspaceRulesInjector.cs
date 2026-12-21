@@ -192,12 +192,28 @@ public sealed class WorkspaceRulesInjector
         ref int remaining,
         HashSet<string>? excluded = null)
     {
-        if (remaining <= 128 || !File.Exists(filePath)) return;
+        if (!File.Exists(filePath)) return;
 
         try
         {
             string fullPath = Path.GetFullPath(filePath);
             long mtimeTicks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+            string skippedMarker = $"budget-skipped:{mtimeTicks}";
+
+            // If this exact file version was already skipped due to budget in this session, don't
+            // trickle it into subsequent calls unless the file is actually modified (mtime changes).
+            if (seen.TryGetValue(fullPath, out string? existing) &&
+                string.Equals(existing, skippedMarker, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (remaining <= 128)
+            {
+                TryClaimVersion(seen, fullPath, skippedMarker);
+                return;
+            }
+
             string content = File.ReadAllText(fullPath, Encoding.UTF8);
             string fingerprint = $"{mtimeTicks}|{ComputeShortHash(content)}";
 

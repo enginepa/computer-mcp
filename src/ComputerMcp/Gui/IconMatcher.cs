@@ -280,6 +280,10 @@ public static class IconMatcher
 
         var candidates = new List<IconMatch>();
 
+        // Precompute summed-area tables (integral sum & sum-of-squares) once per haystack so
+        // flat/uniform patches are rejected in O(1) before touching the template inner loop.
+        var (integralSum, integralSumSq) = BuildIntegralTables(haystack);
+
         foreach (double rawScale in scaleList)
         {
             double scale = Math.Clamp(rawScale, 0.4, 2.5);
@@ -309,20 +313,39 @@ public static class IconMatcher
             int stride = (haystack.Width * haystack.Height > 400_000) ? 2 : 1;
             int maxX = haystack.Width - tw;
             int maxY = haystack.Height - th;
+            double coarseThreshold = clampedThreshold - (stride > 1 ? 0.08 : 0.0);
 
             var coarseHits = new List<(int x, int y, double score)>();
+            int rowCount = (maxY / stride) + 1;
+            object hitsLock = new();
 
-            for (int y = 0; y <= maxY; y += stride)
-            {
-                for (int x = 0; x <= maxX; x += stride)
+            Parallel.For(
+                0,
+                rowCount,
+                () => new List<(int x, int y, double score)>(),
+                (rowIdx, _, localHits) =>
                 {
-                    double score = ComputeNcc(haystack, x, y, tw, th, tplZero, tplNorm, allowInverted);
-                    if (score >= clampedThreshold - (stride > 1 ? 0.08 : 0.0))
+                    int y = rowIdx * stride;
+                    for (int x = 0; x <= maxX; x += stride)
                     {
-                        coarseHits.Add((x, y, score));
+                        double score = ComputeNcc(haystack, integralSum, integralSumSq, x, y, tw, th, tplZero, tplNorm, allowInverted);
+                        if (score >= coarseThreshold)
+                        {
+                            localHits.Add((x, y, score));
+                        }
                     }
-                }
-            }
+                    return localHits;
+                },
+                localHits =>
+                {
+                    if (localHits.Count > 0)
+                    {
+                        lock (hitsLock)
+                        {
+                            coarseHits.AddRange(localHits);
+                        }
+                    }
+                });
 
             if (stride > 1 && coarseHits.Count > 0)
             {
@@ -340,7 +363,7 @@ public static class IconMatcher
                             long pack = ((long)ny << 32) | (uint)nx;
                             if (!visited.Add(pack)) continue;
 
-                            double refined = ComputeNcc(haystack, nx, ny, tw, th, tplZero, tplNorm, allowInverted);
+                            double refined = ComputeNcc(haystack, integralSum, integralSumSq, nx, ny, tw, th, tplZero, tplNorm, allowInverted);
                             if (refined >= clampedThreshold)
                             {
                                 candidates.Add(new IconMatch(
@@ -401,8 +424,39 @@ public static class IconMatcher
         return selected;
     }
 
+    private static (long[] Sum, long[] SumSq) BuildIntegralTables(GrayImage img)
+    {
+        int w = img.Width;
+        int h = img.Height;
+        int stride = w + 1;
+        var sum = new long[(h + 1) * stride];
+        var sumSq = new long[(h + 1) * stride];
+        byte[] pixels = img.Pixels;
+
+        for (int y = 0; y < h; y++)
+        {
+            long rowSum = 0;
+            long rowSumSq = 0;
+            int srcRow = y * w;
+            int dstRow = (y + 1) * stride;
+            int prevRow = y * stride;
+            for (int x = 0; x < w; x++)
+            {
+                long v = pixels[srcRow + x];
+                rowSum += v;
+                rowSumSq += v * v;
+                sum[dstRow + x + 1] = sum[prevRow + x + 1] + rowSum;
+                sumSq[dstRow + x + 1] = sumSq[prevRow + x + 1] + rowSumSq;
+            }
+        }
+
+        return (sum, sumSq);
+    }
+
     private static double ComputeNcc(
         GrayImage haystack,
+        long[] integralSum,
+        long[] integralSumSq,
         int x,
         int y,
         int tw,
@@ -412,36 +466,33 @@ public static class IconMatcher
         bool allowInverted)
     {
         int hw = haystack.Width;
-        byte[] hp = haystack.Pixels;
+        int istride = hw + 1;
         int n = tw * th;
 
-        long sum = 0;
-        for (int ty = 0; ty < th; ty++)
-        {
-            int row = (y + ty) * hw + x;
-            for (int tx = 0; tx < tw; tx++)
-            {
-                sum += hp[row + tx];
-            }
-        }
-        double mean = (double)sum / n;
+        int r1 = y * istride;
+        int r2 = (y + th) * istride;
+        int c1 = x;
+        int c2 = x + tw;
 
+        long sum = integralSum[r2 + c2] - integralSum[r1 + c2] - integralSum[r2 + c1] + integralSum[r1 + c1];
+        long sumSq = integralSumSq[r2 + c2] - integralSumSq[r1 + c2] - integralSumSq[r2 + c1] + integralSumSq[r1 + c1];
+        double patchNormSq = sumSq - ((double)sum * sum) / n;
+
+        // O(1) rejection of flat/solid-color patches before entering the inner pixel loop
+        if (patchNormSq < n * 16.0) return 0.0;
+
+        byte[] hp = haystack.Pixels;
         double dot = 0;
-        double patchNormSq = 0;
         int ti = 0;
         for (int ty = 0; ty < th; ty++)
         {
             int row = (y + ty) * hw + x;
             for (int tx = 0; tx < tw; tx++)
             {
-                double diff = hp[row + tx] - mean;
-                patchNormSq += diff * diff;
-                dot += diff * tplZero[ti++];
+                // Since sum(tplZero) == 0, sum((hp - mean) * tplZero) == sum(hp * tplZero)
+                dot += hp[row + tx] * tplZero[ti++];
             }
         }
-
-        // Reject flat/solid-color patches (noise amplification)
-        if (patchNormSq < n * 16.0) return 0.0;
 
         double ncc = dot / (Math.Sqrt(patchNormSq) * tplNorm);
         return allowInverted ? Math.Abs(ncc) : ncc;

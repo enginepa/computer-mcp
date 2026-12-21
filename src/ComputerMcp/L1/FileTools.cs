@@ -487,6 +487,16 @@ public static class FileTools
         return count;
     }
 
+    private static readonly HashSet<string> KeywordStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "public", "private", "protected", "internal", "static", "readonly", "sealed", "abstract",
+        "class", "struct", "record", "interface", "enum", "void", "string", "bool", "double",
+        "decimal", "object", "const", "function", "return", "async", "await", "task", "import",
+        "export", "from", "using", "namespace", "null", "true", "false", "else", "foreach",
+        "while", "catch", "finally", "throw", "override", "virtual", "this", "base", "self",
+        "none", "with", "except", "pass", "yield", "break", "continue", "switch", "case", "default",
+    };
+
     internal static string BuildMismatchContextHint(string working, string normOld, int found)
     {
         string[] fileLines = working.Split('\n');
@@ -533,11 +543,11 @@ public static class FileTools
 
         if (bestIdx < 0)
         {
-            string[] tokens = anchor.Split([' ', '\t', '(', ')', '{', '}', ';', '.', ',', '"', '\''], StringSplitOptions.RemoveEmptyEntries)
-                .Where(t => t.Length >= 3)
+            string[] tokens = anchor.Split([' ', '\t', '(', ')', '{', '}', ';', '.', ',', '"', '\'', ':', '[', ']', '<', '>', '='], StringSplitOptions.RemoveEmptyEntries)
+                .Where(t => t.Length >= 4 && !KeywordStopWords.Contains(t))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
-            if (tokens.Length > 0)
+            if (tokens.Length >= 2)
             {
                 int bestScore = 0;
                 for (int i = 0; i < fileLines.Length; i++)
@@ -553,7 +563,11 @@ public static class FileTools
                         bestIdx = i;
                     }
                 }
-                if (bestScore < Math.Min(2, tokens.Length)) bestIdx = -1;
+                // Strict high-signal threshold: >= 60% overlap and at least 2 non-keyword identifiers
+                if (bestScore < 2 || (double)bestScore / tokens.Length < 0.6)
+                {
+                    bestIdx = -1;
+                }
             }
         }
 

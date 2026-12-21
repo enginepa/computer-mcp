@@ -18,23 +18,39 @@ public static class SearchTools
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Select(p => p.Trim())
             .Distinct(StringComparer.Ordinal)
-            .Take(10)
+            .Take(6)
             .ToArray();
         if (cleaned.Length == 0)
         {
             throw new ArgumentException("patterns 不能为空");
         }
 
-        int perPatternCap = Math.Clamp(maxResults / cleaned.Length, 10, 100);
+        int totalCap = Math.Clamp(maxResults, 1, 500);
+        int perPatternCap = Math.Max(1, totalCap / cleaned.Length);
         Task<object>[] tasks = cleaned
             .Select(p => GrepCodeAsync(p, path, glob, ignoreCase, perPatternCap))
             .ToArray();
-        object[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        object[] rawResults = await Task.WhenAll(tasks).ConfigureAwait(false);
+        // Strip redundant per-item path field to save tokens
+        var compactResults = rawResults.Select(r =>
+        {
+            var t = r.GetType();
+            return new
+            {
+                pattern = t.GetProperty("pattern")?.GetValue(r),
+                engine = t.GetProperty("engine")?.GetValue(r),
+                count = t.GetProperty("count")?.GetValue(r),
+                truncated = t.GetProperty("truncated")?.GetValue(r),
+                matches = t.GetProperty("matches")?.GetValue(r),
+            };
+        }).ToArray();
+
         return new
         {
             path = Path.GetFullPath(path),
             patternCount = cleaned.Length,
-            results,
+            maxResultsBudget = totalCap,
+            results = compactResults,
         };
     }
 
