@@ -1,8 +1,10 @@
 using System.Drawing;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Gui;
+using ComputerMcp.L1;
 using Xunit;
 
 namespace ComputerMcp.Tests;
@@ -207,6 +209,98 @@ public sealed class Phase3HardeningTests
         Assert.True(timeoutResp?["result"]?["isError"]?.GetValue<bool>() == true);
         string errText = timeoutResp?["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? string.Empty;
         Assert.Contains("wait_for_ui 等待超时", errText);
+    }
+
+    [Fact]
+    public async Task FileTools_GbkAndUtf16Le_PreservesEncodingBomAndLineEndings()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string dir = Path.Combine(Path.GetTempPath(), "ComputerMcpEncodingTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var jobMgr = new ProcessJobManager();
+
+            // 1. GBK (CP936) round-trip
+            Encoding gbk = Encoding.GetEncoding(936);
+            string gbkPath = Path.Combine(dir, "gbk.txt");
+            File.WriteAllText(gbkPath, "标题：中文编码测试\r\n状态=待修复\r\n", gbk);
+
+            var gbkRead = JsonSerializer.SerializeToNode(FileTools.ReadFile(gbkPath))!.AsObject();
+            Assert.Equal("gbk", gbkRead["encoding"]!.GetValue<string>());
+            Assert.Contains("标题：中文编码测试", gbkRead["content"]!.GetValue<string>());
+
+            await FileTools.EditFileAsync(gbkPath, [new FileEditHunk("待修复", "已修复")], null, dir, jobMgr);
+            byte[] gbkAfter = File.ReadAllBytes(gbkPath);
+            string gbkDecoded = gbk.GetString(gbkAfter);
+            Assert.Equal("标题：中文编码测试\r\n状态=已修复\r\n", gbkDecoded);
+
+            // 2. UTF-16LE + BOM + CRLF round-trip
+            string utf16Path = Path.Combine(dir, "utf16.ini");
+            File.WriteAllText(utf16Path, "Key=旧值\r\nMode=Fullscreen\r\n", new UnicodeEncoding(false, true));
+
+            await FileTools.EditFileAsync(utf16Path, [new FileEditHunk("旧值", "新值")], null, dir, jobMgr);
+            byte[] utf16After = File.ReadAllBytes(utf16Path);
+            Assert.True(utf16After.Length >= 2 && utf16After[0] == 0xFF && utf16After[1] == 0xFE, "UTF-16LE BOM must be preserved");
+            string utf16Decoded = Encoding.Unicode.GetString(utf16After, 2, utf16After.Length - 2);
+            Assert.Equal("Key=新值\r\nMode=Fullscreen\r\n", utf16Decoded);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SnapshotEngine_ContainerOnlyUia_TriggersLowUiaOcrFallback()
+    {
+        // Simulate Electron/Office window with >= 8 named Pane/ToolBar containers + unnamed ListItems
+        var children = new List<IUiaNode>();
+        for (int i = 0; i < 10; i++)
+        {
+            children.Add(new StubUiaNode("Pane", $"Container{i}", 10, 100 + i * 30, 800, 28));
+            children.Add(new StubUiaNode("ListItem", "", 10, 100 + i * 30, 60, 28));
+        }
+        var root = new StubUiaNode("Window", "App", 0, 0, 1200, 800, children: children);
+        var ocr = new CountingOcrProvider();
+        var engine = new SnapshotEngine(
+            new StubTreeReader(root),
+            ocr,
+            new StubWindowResolver(new TargetWindowInfo(0x2222, "App", 1.0, new Rectangle(0, 0, 1200, 800))));
+
+        string snap = engine.GetSnapshot(new SnapshotOptions { OcrMode = "auto", MinUiaNodes = 8 });
+        Assert.Equal(1, ocr.CallCount);
+        Assert.Contains("ocrTrigger=low_uia", snap);
+        Assert.Contains("DetectedText", snap);
+    }
+
+    [Fact]
+    public void GuiServer_RunStepsSchema_ExposesMouseDragButtonAndSteps()
+    {
+        var server = new GuiServer();
+        var listResp = server.HandleMessage(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 7,
+            ["method"] = "tools/list",
+        });
+        var tools = listResp!["result"]!["tools"]!.AsArray();
+        var runSteps = tools.First(t => t!["name"]!.GetValue<string>() == "run_steps")!.AsObject();
+        var stepProps = runSteps["inputSchema"]!["properties"]!["steps"]!["items"]!["properties"]!.AsObject();
+        Assert.Contains("mouse_drag", stepProps["button"]!["description"]!.GetValue<string>());
+        Assert.NotNull(stepProps["steps"]);
+    }
+
+    private sealed class CountingOcrProvider : IOcrProvider
+    {
+        public int CallCount { get; private set; }
+        public OcrRecognitionResult Recognize(Rectangle screenBounds)
+        {
+            CallCount++;
+            return new OcrRecognitionResult(
+                OcrProvider.StatusOk,
+                [new OcrTextItem("DetectedText", 120, 220, 100, 24)]);
+        }
     }
 
     private sealed class StubUiaNode : IUiaNode

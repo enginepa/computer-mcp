@@ -1593,7 +1593,7 @@ public sealed class GuiServer
         new
         {
             name = "mouse_drag",
-            description = "从 (startX, startY) 按住鼠标拖拽到 (endX, endY)。",
+            description = "从 (startX, startY) 按住鼠标拖拽到 (endX, endY)，支持 left/right/middle 按键（适合画布平移/框选）。",
             inputSchema = new
             {
                 type = "object",
@@ -1826,7 +1826,7 @@ public sealed class GuiServer
                                 titleContains = new { type = "string", description = "focus_window: 窗口标题或进程名子串。" },
                                 elementId = new { type = "string", description = "click_element / type_into_element: 快照元素短 ID（如 '1' 或 'O1'）。" },
                                 snapshotId = new { type = "string", description = "click_element / type_into_element: 可选快照版本号。" },
-                                button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "click_element / mouse_click: 鼠标按键。" },
+                                button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "click_element / mouse_click / mouse_drag: 鼠标按键（默认 left）。" },
                                 doubleClick = new { type = "boolean", description = "click_element / mouse_click: 是否双击。" },
                                 autoRefocus = new { type = "boolean", description = "click_element / type_into_element: 前台窗口变化时自动置前重试。" },
                                 verifyVisualChange = new { type = "boolean", description = "click_element / mouse_click: 是否校验点击前后像素变化。" },
@@ -1836,6 +1836,7 @@ public sealed class GuiServer
                                 startY = new { type = "integer", description = "mouse_drag: 起点 Y 坐标。" },
                                 endX = new { type = "integer", description = "mouse_drag: 终点 X 坐标。" },
                                 endY = new { type = "integer", description = "mouse_drag: 终点 Y 坐标。" },
+                                steps = new { type = "integer", description = "mouse_drag: 拖拽插值步数（默认 12）。" },
                                 deltaX = new { type = "integer", description = "mouse_scroll: 水平滚动量。" },
                                 deltaY = new { type = "integer", description = "mouse_scroll: 垂直滚动量（正向上、负向下）。" },
                                 text = new { type = "string", description = "type_into_element / type_text: 输入文本。" },

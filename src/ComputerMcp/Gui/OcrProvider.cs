@@ -556,7 +556,7 @@ public sealed class OcrProvider : IOcrProvider
                 // even when OCR misreads mixed CJK/Latin glyphs.
                 bool uiaHasText = !string.IsNullOrWhiteSpace(uia.Name) || !string.IsNullOrWhiteSpace(uia.Value);
                 long uiaArea = (long)uia.Width * uia.Height;
-                if (uiaHasText && uiaArea > 0 && uiaArea <= 120_000)
+                if (uiaHasText && !SnapshotEngine.IsContainerRole(uia.Role) && uiaArea > 0 && uiaArea <= 120_000)
                 {
                     int overlapW = Math.Max(0, Math.Min(item.X + item.Width, uia.X + uia.Width) - Math.Max(item.X, uia.X));
                     int overlapH = Math.Max(0, Math.Min(item.Y + item.Height, uia.Y + uia.Height) - Math.Max(item.Y, uia.Y));

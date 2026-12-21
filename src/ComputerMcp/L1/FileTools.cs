@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
@@ -8,7 +9,16 @@ public sealed record FileEditHunk(string OldText, string NewText, int ExpectedOc
 
 public static class FileTools
 {
+    static FileTools()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    }
+
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly UTF8Encoding Utf8WithBom = new(true);
+    private static readonly UnicodeEncoding Utf16LeWithBom = new(bigEndian: false, byteOrderMark: true);
+    private static readonly UnicodeEncoding Utf16LeNoBom = new(bigEndian: false, byteOrderMark: false);
+    private static readonly UnicodeEncoding Utf16BeWithBom = new(bigEndian: true, byteOrderMark: true);
     private static readonly HashSet<string> DefaultIgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
     {
         ".git", "node_modules", "bin", "obj", ".vs", "__pycache__", ".venv", "dist", ".next"
@@ -156,7 +166,7 @@ public static class FileTools
             throw new FileNotFoundException($"文件不存在: {fullPath}");
         }
 
-        var (rawText, encodingName) = ReadTextSmart(fullPath);
+        var (rawText, encodingName, writeEncoding) = ReadTextSmartWithEncoding(fullPath);
         bool useCrlf = rawText.Contains("\r\n", StringComparison.Ordinal);
         string working = rawText.Replace("\r\n", "\n");
 
@@ -186,7 +196,7 @@ public static class FileTools
         string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
         try
         {
-            File.WriteAllText(tmpPath, finalContent, Utf8NoBom);
+            File.WriteAllText(tmpPath, finalContent, writeEncoding);
             File.Move(tmpPath, fullPath, overwrite: true);
         }
         catch
@@ -370,16 +380,22 @@ public static class FileTools
 
     public static (string Text, string EncodingName) ReadTextSmart(string fullPath)
     {
+        var (text, encodingName, _) = ReadTextSmartWithEncoding(fullPath);
+        return (text, encodingName);
+    }
+
+    private static (string Text, string EncodingName, Encoding WriteEncoding) ReadTextSmartWithEncoding(string fullPath)
+    {
         byte[] bytes = File.ReadAllBytes(fullPath);
-        if (bytes.Length == 0) return (string.Empty, "utf-8");
+        if (bytes.Length == 0) return (string.Empty, "utf-8", Utf8NoBom);
 
         // BOM detection
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            return (Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3), "utf-8-bom");
+            return (Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3), "utf-8-bom", Utf8WithBom);
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-            return (Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2), "utf-16le");
+            return (Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2), "utf-16le", Utf16LeWithBom);
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-            return (Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2), "utf-16be");
+            return (Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2), "utf-16be", Utf16BeWithBom);
 
         // Heuristic for BOM-less UTF-16LE (common in Windows PowerShell logs)
         int sampleLen = Math.Min(bytes.Length, 512);
@@ -395,19 +411,30 @@ public static class FileTools
         }
         if (sampleLen >= 8 && oddNulls > sampleLen / 4 && evenNulls < sampleLen / 16)
         {
-            return (Encoding.Unicode.GetString(bytes), "utf-16le-heuristic");
+            return (Encoding.Unicode.GetString(bytes), "utf-16le-heuristic", Utf16LeNoBom);
         }
 
         // Strict UTF-8 check
         try
         {
             var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-            return (strictUtf8.GetString(bytes), "utf-8");
+            return (strictUtf8.GetString(bytes), "utf-8", Utf8NoBom);
         }
         catch (DecoderFallbackException)
         {
-            // Fallback to OS ANSI/GBK code page on Windows
-            return (Encoding.Default.GetString(bytes), "system-ansi");
+            // Fallback to Windows ANSI code page (e.g., CP936/GBK on zh-CN); if ACP is UTF-8 (65001), fall back to CP936 (GBK)
+            int acp = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
+            int targetCp = acp is > 0 and not 65001 ? acp : 936;
+            try
+            {
+                Encoding cpEnc = Encoding.GetEncoding(targetCp);
+                string encLabel = targetCp == 936 ? "gbk" : $"cp{targetCp}";
+                return (cpEnc.GetString(bytes), encLabel, cpEnc);
+            }
+            catch
+            {
+                return (Encoding.Latin1.GetString(bytes), "latin1", Encoding.Latin1);
+            }
         }
     }
 

@@ -21,6 +21,7 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         Console.InputEncoding = Utf8NoBom;
         Console.OutputEncoding = Utf8NoBom;
         NativeInput.EnsureDpiAwareness();

@@ -181,6 +181,12 @@ public sealed class SnapshotEngine
         "ScrollBar", "Thumb",
     };
 
+    private static readonly HashSet<string> ContainerRoles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Window", "Pane", "ToolBar", "Document", "Group", "TitleBar", "MenuBar",
+        "StatusBar", "Custom", "List", "Tree", "Table", "Header",
+    };
+
     private readonly IUiaTreeReader _uiaReader;
     private readonly IOcrProvider _ocrProvider;
     private readonly IWindowResolver _windowResolver;
@@ -224,7 +230,7 @@ public sealed class SnapshotEngine
         string ocrStatus;
         string ocrTrigger;
         var ocrElements = new List<SnapshotElement>();
-        int uiaTextNodes = uiaElements.Count(e => !string.IsNullOrWhiteSpace(e.Name) || !string.IsNullOrWhiteSpace(e.Value));
+        int meaningfulUiaNodes = CountMeaningfulUiaNodes(uiaElements);
         bool hasExplicitRegion = opts.OcrRegion is Rectangle reqRegion && !reqRegion.IsEmpty;
 
         if (opts.OcrMode == "off")
@@ -242,9 +248,14 @@ public sealed class SnapshotEngine
             ocrTrigger = "region";
             ocrStatus = RunOcrAndMerge(opts.OcrRegion!.Value, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
         }
-        else if (uiaTextNodes < opts.MinUiaNodes)
+        else if (meaningfulUiaNodes < opts.MinUiaNodes)
         {
             ocrTrigger = "low_uia";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+        }
+        else if (truncated && meaningfulUiaNodes < opts.MinUiaNodes * 2)
+        {
+            ocrTrigger = "truncated_sparse";
             ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
         }
         else if (DetectInteriorUiaVoid(target.ClientBounds, uiaElements))
@@ -260,7 +271,7 @@ public sealed class SnapshotEngine
 
         string tier = ocrElements.Count > 0
             ? (uiaElements.Count > 0 ? "L2_UIA_OCR" : "L2_OCR")
-            : (ocrTrigger is "forced" or "region" or "low_uia" or "void_fallback" && ocrStatus == OcrProvider.StatusOk
+            : (ocrTrigger is "forced" or "region" or "low_uia" or "truncated_sparse" or "void_fallback" && ocrStatus == OcrProvider.StatusOk
                 ? "L2_UIA_OCR"
                 : "L1_UIA");
 
@@ -619,6 +630,21 @@ public sealed class SnapshotEngine
         return ocrResult.Status;
     }
 
+    internal static bool IsContainerRole(string role) => ContainerRoles.Contains(role);
+
+    internal static int CountMeaningfulUiaNodes(IReadOnlyList<SnapshotElement> uiaElements)
+    {
+        int count = 0;
+        foreach (SnapshotElement el in uiaElements)
+        {
+            if (el.IsOcr) continue;
+            if (ContainerRoles.Contains(el.Role)) continue;
+            if (string.IsNullOrWhiteSpace(el.Name) && string.IsNullOrWhiteSpace(el.Value)) continue;
+            count++;
+        }
+        return count;
+    }
+
     /// <summary>
     /// Detects windows (e.g. Electron, Chromium, Qt, GameViewer / remote-desktop streams) whose
     /// outer titlebar/chrome provides >= MinUiaNodes UIA items while the main interior content area
@@ -640,6 +666,7 @@ public sealed class SnapshotEngine
         foreach (SnapshotElement el in uiaElements)
         {
             if (el.IsOcr) continue;
+            if (ContainerRoles.Contains(el.Role)) continue;
             if (string.IsNullOrWhiteSpace(el.Name) && string.IsNullOrWhiteSpace(el.Value)) continue;
 
             long elArea = (long)el.Width * el.Height;
