@@ -19,11 +19,19 @@ public static class ScreenCapture
         public int Left, Top, Right, Bottom;
     }
 
+    private const uint PW_RENDERFULLCONTENT = 0x00000002;
+
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
     public sealed record CaptureRegion(int X, int Y, int Width, int Height);
 
@@ -49,7 +57,8 @@ public static class ScreenCapture
         double ScaleY,
         int CursorX,
         int CursorY,
-        string? SavedPath);
+        string? SavedPath,
+        string CaptureSource = "desktop_copy");
 
     public static object GetScreenInfo()
     {
@@ -170,19 +179,28 @@ public static class ScreenCapture
 
         NativeInput.GetCursorPos(out var cursorPt);
 
+        string captureSource = "desktop_copy";
         using var rawBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(rawBmp))
         {
-            try
+            bool capturedOffscreen = windowHandle.HasValue
+                && windowHandle.Value != 0
+                && TryCaptureWindowOffscreen(new IntPtr(windowHandle.Value), bounds, g, out captureSource);
+
+            if (!capturedOffscreen)
             {
-                CopyFromScreenWithRetry(g, bounds);
-            }
-            catch (Win32Exception ex)
-            {
-                throw new SnapshotException(
-                    SnapshotErrorCodes.DesktopUnavailable,
-                    $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集屏幕画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
-                    windowHandle);
+                captureSource = "desktop_copy";
+                try
+                {
+                    CopyFromScreenWithRetry(g, bounds);
+                }
+                catch (Win32Exception ex)
+                {
+                    throw new SnapshotException(
+                        SnapshotErrorCodes.DesktopUnavailable,
+                        $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集屏幕画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
+                        windowHandle);
+                }
             }
 
             if (includeCursor && bounds.Contains(cursorPt.X, cursorPt.Y))
@@ -255,7 +273,8 @@ public static class ScreenCapture
                 bounds.Height / (double)finalBmp.Height,
                 cursorPt.X,
                 cursorPt.Y,
-                writtenPath);
+                writtenPath,
+                captureSource);
         }
         finally
         {
@@ -263,6 +282,137 @@ public static class ScreenCapture
             {
                 finalBmp.Dispose();
             }
+        }
+    }
+
+    /// <summary>
+    /// Attempts occluded per-HWND window capture via PrintWindow(PW_RENDERFULLCONTENT),
+    /// validating that the captured frame is not blank/black before blitting the requested bounds.
+    /// </summary>
+    internal static bool TryCaptureWindowOffscreen(
+        IntPtr hwnd,
+        Rectangle requestedBounds,
+        Graphics targetGraphics,
+        out string captureSource)
+    {
+        captureSource = "desktop_copy";
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsIconic(hwnd))
+        {
+            return false;
+        }
+
+        if (!GetWindowRect(hwnd, out RECT winRect))
+        {
+            return false;
+        }
+
+        int winW = winRect.Right - winRect.Left;
+        int winH = winRect.Bottom - winRect.Top;
+        if (winW <= 0 || winH <= 0)
+        {
+            return false;
+        }
+
+        var windowBounds = new Rectangle(winRect.Left, winRect.Top, winW, winH);
+        Rectangle intersection = Rectangle.Intersect(windowBounds, requestedBounds);
+        if (intersection.Width <= 0 || intersection.Height <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var winBmp = new Bitmap(winW, winH, PixelFormat.Format32bppArgb);
+            bool ok;
+            string usedSource;
+            using (var wg = Graphics.FromImage(winBmp))
+            {
+                wg.Clear(Color.Transparent);
+                IntPtr hdc = wg.GetHdc();
+                try
+                {
+                    ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                    usedSource = "print_window_full_content";
+                    if (!ok)
+                    {
+                        ok = PrintWindow(hwnd, hdc, 0);
+                        usedSource = "print_window";
+                    }
+                }
+                finally
+                {
+                    wg.ReleaseHdc(hdc);
+                }
+            }
+
+            if (!ok || !HasNonBlankContent(winBmp))
+            {
+                return false;
+            }
+
+            int srcX = intersection.Left - windowBounds.Left;
+            int srcY = intersection.Top - windowBounds.Top;
+            int dstX = intersection.Left - requestedBounds.Left;
+            int dstY = intersection.Top - requestedBounds.Top;
+
+            // Fill background if requestedBounds extends beyond windowBounds (e.g. padded aroundElementId).
+            if (intersection != requestedBounds)
+            {
+                targetGraphics.Clear(Color.Black);
+            }
+
+            targetGraphics.DrawImage(
+                winBmp,
+                new Rectangle(dstX, dstY, intersection.Width, intersection.Height),
+                new Rectangle(srcX, srcY, intersection.Width, intersection.Height),
+                GraphicsUnit.Pixel);
+
+            captureSource = usedSource;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Fast O(1) 16x16 grid probe to reject completely black or transparent PrintWindow frames
+    /// (e.g. DirectX/DRM/protected surfaces) so callers cleanly fall back to desktop CopyFromScreen.
+    /// </summary>
+    internal static bool HasNonBlankContent(Bitmap bmp)
+    {
+        if (bmp.Width <= 0 || bmp.Height <= 0) return false;
+
+        int cols = Math.Min(16, bmp.Width);
+        int rows = Math.Min(16, bmp.Height);
+        BitmapData data = bmp.LockBits(
+            new Rectangle(0, 0, bmp.Width, bmp.Height),
+            ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        try
+        {
+            IntPtr scan0 = data.Scan0;
+            int stride = data.Stride;
+            for (int r = 0; r < rows; r++)
+            {
+                int y = (r * (bmp.Height - 1)) / Math.Max(1, rows - 1);
+                int rowOffset = y * stride;
+                for (int c = 0; c < cols; c++)
+                {
+                    int x = (c * (bmp.Width - 1)) / Math.Max(1, cols - 1);
+                    int argb = Marshal.ReadInt32(scan0, rowOffset + x * 4);
+                    if ((argb & 0x00FFFFFF) != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
         }
     }
 

@@ -176,6 +176,8 @@ internal interface IUiaNode
     IEnumerable<IUiaNode> GetChildren();
     bool TryBackgroundInvoke(out string patternUsed) { patternUsed = string.Empty; return false; }
     bool TryBackgroundSetValue(string text) => false;
+    bool CanBackgroundSubmit => false;
+    bool TryBackgroundSubmit() => false;
 }
 
 internal interface IUiaTreeReader
@@ -1288,6 +1290,13 @@ public sealed class SnapshotEngine
             return false;
         }
 
+        private const uint WM_KEYDOWN = 0x0100;
+        private const uint WM_KEYUP = 0x0101;
+        private static readonly IntPtr VK_RETURN = new(0x0D);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
         public bool TryBackgroundSetValue(string text)
         {
             try
@@ -1303,6 +1312,38 @@ public sealed class SnapshotEngine
                 // Fall back to physical SendInput
             }
             return false;
+        }
+
+        public bool CanBackgroundSubmit
+        {
+            get
+            {
+                try
+                {
+                    return _element.Current.NativeWindowHandle != 0;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public bool TryBackgroundSubmit()
+        {
+            try
+            {
+                int nativeHwnd = _element.Current.NativeWindowHandle;
+                if (nativeHwnd == 0) return false;
+                IntPtr hwnd = new(nativeHwnd);
+                bool down = PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, new IntPtr(0x001C0001));
+                bool up = PostMessageW(hwnd, WM_KEYUP, VK_RETURN, new IntPtr(unchecked((int)0xC01C0001)));
+                return down && up;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public IEnumerable<IUiaNode> GetChildren()

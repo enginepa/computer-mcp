@@ -491,6 +491,10 @@ public sealed class GuiServer
         if (!string.IsNullOrWhiteSpace(aroundElementId))
         {
             SnapshotElement el = _snapshotEngine.ResolveElement(aroundElementId, snapshotId);
+            if (!windowHandle.HasValue && _snapshotEngine.LastSession is { Hwnd: > 0 } activeSession)
+            {
+                windowHandle = activeSession.Hwnd;
+            }
             Rectangle rawRect = new(
                 el.X - padding,
                 el.Y - padding,
@@ -545,6 +549,7 @@ public sealed class GuiServer
         var meta = new
         {
             captureMode,
+            captureSource = cap.CaptureSource,
             imageAttached = !string.IsNullOrEmpty(cap.Base64Data),
             imageBytes,
             mimeType = cap.MimeType,
@@ -629,7 +634,7 @@ public sealed class GuiServer
         string button = NormalizeButton(GetString(args, "button") ?? "left");
         bool doubleClick = GetBool(args, "doubleClick", false);
         bool autoRefocus = GetBool(args, "autoRefocus", false);
-        bool preferBackground = GetBool(args, "preferBackground", false);
+        bool preferBackground = GetBool(args, "preferBackground", true);
         bool force = GetBool(args, "force", false);
         bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
         int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
@@ -726,7 +731,7 @@ public sealed class GuiServer
         bool clearFirst = GetBool(args, "clearFirst", false);
         bool submit = GetBool(args, "submit", false);
         bool autoRefocus = GetBool(args, "autoRefocus", false);
-        bool preferBackground = GetBool(args, "preferBackground", false);
+        bool preferBackground = GetBool(args, "preferBackground", true);
         bool force = GetBool(args, "force", false);
         string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
         int settleMs = GetInt(args, "settleMs", 60);
@@ -734,9 +739,11 @@ public sealed class GuiServer
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
 
-        if (preferBackground && !submit && !element.IsOcr &&
+        if (preferBackground && !element.IsOcr &&
             session.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode) &&
-            uiaNode.TryBackgroundSetValue(text))
+            (!submit || uiaNode.CanBackgroundSubmit) &&
+            uiaNode.TryBackgroundSetValue(text) &&
+            (!submit || uiaNode.TryBackgroundSubmit()))
         {
             return TextResult(new
             {
@@ -745,9 +752,9 @@ public sealed class GuiServer
                     elementId = element.Id,
                     snapshotId = session.SnapshotId,
                     textLength = text.Length,
-                    mode = "uia_value_pattern",
+                    mode = submit ? "uia_value_pattern+post_enter" : "uia_value_pattern",
                     clearFirst = true,
-                    submit = false,
+                    submit,
                 },
                 executionMode = "uia_background",
                 role = element.Role,
