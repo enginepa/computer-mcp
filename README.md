@@ -1,6 +1,32 @@
 # ComputerMcp
 
-A unified, native Windows **Model Context Protocol (MCP)** engine built on `.NET 11` (`net11.0-windows10.0.19041.0`), combining high-efficiency coding/CLI primitives (`L1`), Text-First Windows GUI automation (`L2-L4`), a non-CDP browser bridge extension, and a single-port multi-path MCP gateway (`--gateway`) in a single executable.
+A unified, native Windows **Model Context Protocol (MCP)** runtime built on `.NET 11` (`net11.0-windows10.0.19041.0`), combining high-efficiency coding/CLI primitives (`L1`), Text-First Windows GUI automation (`L2-L4`), a non-CDP browser bridge extension, and a single-port multi-path MCP gateway (`--gateway`) in a single executable.
+
+## Why ComputerMcp?
+
+Most agent setups treat a local computer as a loose collection of stateless wrappers: one server for shell commands, another for files, another for screenshots, another for browser control, and a separate proxy for remote auth. Each layer is blind to the others' state, safety boundaries, and token cost.
+
+**ComputerMcp takes a different approach: it treats the local machine as a single managed runtime for an agent.** One process owns execution, desktop perception, context injection, safety enforcement, observability, and remote routing—so these capabilities coordinate rather than collide.
+
+### What Makes It Different
+
+- **Escalating Interaction Model (CLI First, Semantics Second, Pixels Last)**
+  Instead of driving Windows through repeated full-screen screenshots—which are slow, coordinate-brittle, and expensive in vision tokens—the runtime enforces a tiered cost hierarchy. Agents start with deterministic CLI and file primitives (`L1`), step up to fused `UIAutomation + WinRT OCR` text snapshots with short element IDs and delta diffs (`L2`), and drop to cropped physical-pixel screenshots (`L3`) or template matching only when semantic trees are absent.
+- **One Control Plane Across CLI, GUI, Background Jobs, Workers, and Gateway**
+  Because every layer runs inside the same host, operational state is shared rather than fragmented:
+  - **Unified runtime controls**: A single hot-reloaded `RuntimeSettings` store (managed via the local `/ui` panel) governs default shell, safety rules, protected directories, worker session limits, and notification channels without restarts.
+  - **Real kill-switch & lifecycle continuity**: Long-running commands and delegated coding workers (`run_cmd`, `dispatch_worker`) wait briefly synchronously and transition automatically into tracked background jobs (`job_ctl`) with multi-channel completion notifications (`JobNotifier`). Enabling `Paused` blocks new mutations across both `L1` and GUI **and** immediately terminates active background process trees (`ProcessJobManager.KillAllActive`).
+  - **Consistent safety & audit boundaries**: `SafetyGuard` (command blocklist, symlink/junction-aware path protection, and session/cwd-scoped high-risk confirmation) applies uniformly across file writes, `edit_file(verifyCmd)`, `run_cmd`, and `dispatch_worker(verifyCmd)`. Every tool call flows through one secret-redacting JSONL `AuditLogger` and live `TokenMetricsCollector`.
+  - **Gateway as a unified capability hub**: External `stdio` and `http` MCP servers (including the non-CDP `browser-bridge`) sit behind the same OAuth 2.1 gateway and can be bridged directly through `/computer` (`upstream_tools` / `upstream_call`), avoiding duplicated auth proxies and client sprawl.
+- **Server-Owned Context & Token Discipline**
+  Traditional toolchains force the model to burn turns rediscovering the host environment, re-reading project rules, or parsing unfiltered output. ComputerMcp shifts that work to the runtime: `EnvironmentProbe` advertises the real OS/shell/CLI baseline at `initialize`, `WorkspaceRulesInjector` injects nearest-first, session-deduplicated workspace rules (with a reserved budget so untrusted project files cannot starve global rules), `edit_file` serializes per-file concurrent writes and validates `verifyCmd` before mutating disk, and `dispatch_worker` manages cache-aware persistent `agy` conversation bindings (`WorkerBindingStore`) to rotate stale sessions automatically.
+- **Designed for a Shared Human Desktop**
+  Automating a developer's active workstation requires yielding to the human, not fighting them. `UserInputWatchdog` immediately aborts GUI automation (`ERR_USER_CONTROL`) when physical mouse or keyboard input is detected, while the click-through `EdgeGlowOverlay` makes active desktop control visible without intercepting clicks.
+
+### Implemented Today vs. Planned Boundaries
+
+- **Implemented (`v1.3.1`)**: Unified `L1–L4` Windows runtime, single-port OAuth 2.1 multi-route gateway, `SafetyGuard` (with symlink/junction resolution and pre-mutation `verifyCmd` checks), per-file write locking, `ProcessJobManager` with pause-kill, cache-aware `agy` worker bindings, `WorkspaceRulesInjector` with global budget reservation, multi-channel `JobNotifier` (`toast` / `mcp` / `webhook` / `http`), redacted `AuditLogger`, live token telemetry, embedded `/ui` console, and non-CDP `browser-bridge`.
+- **Explicit Boundaries & Planned**: ComputerMcp provides **application-layer guardrails** against accidental damage and common misuse—it is not an OS/container isolation sandbox. High-risk command confirmation currently relies on a session/cwd-scoped in-band `confirmToken`; **out-of-band `/ui` interactive approval**, stricter **control-plane vs. data-plane auth separation**, and **multi-profile routing** (e.g., exposing a GUI-only `/gui` subset for local coding CLIs) are planned for upcoming minor releases.
 
 ## Key Capabilities
 
