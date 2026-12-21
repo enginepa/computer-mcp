@@ -57,9 +57,12 @@ public sealed class Phase1CoreTests : IDisposable
 
         Assert.Equal(24, names.Count);
         Assert.Contains("run_cmd", names);
+        Assert.Contains("wait_for_ui", names);
         Assert.Contains("dispatch_worker", names);
         Assert.Contains("get_screen_snapshot", names);
         Assert.Contains("run_steps", names);
+        Assert.DoesNotContain("undo_edit", names);
+        Assert.DoesNotContain("wait_ms", names);
         Assert.DoesNotContain("get_ui_elements", names);
         Assert.DoesNotContain("mouse_move", names);
         Assert.DoesNotContain("get_screen_info", names);

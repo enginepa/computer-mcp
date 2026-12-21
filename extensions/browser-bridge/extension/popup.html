@@ -77,6 +77,11 @@
     <label for="enabled" style="margin:0;color:#e5e7eb;">启用本机 DOM 桥接（无 CDP）</label>
   </div>
 
+  <div class="toggle">
+    <input type="checkbox" id="readOnly" />
+    <label for="readOnly" style="margin:0;color:#93c5fd;">只读模式 (RO)：仅允许读 DOM/文本，拦截写操作</label>
+  </div>
+
   <div class="row">
     <label for="port">本机桥接端口 (127.0.0.1)</label>
     <input type="number" id="port" min="1024" max="65535" />

@@ -1,6 +1,7 @@
 const statusBadge = document.getElementById("statusBadge");
 const errorBox = document.getElementById("errorBox");
 const enabledEl = document.getElementById("enabled");
+const readOnlyEl = document.getElementById("readOnly");
 const portEl = document.getElementById("port");
 const tokenEl = document.getElementById("token");
 const denylistEl = document.getElementById("denylist");
@@ -11,6 +12,7 @@ function renderState(res) {
   if (!res) return;
   const { config, wsState, lastError } = res;
   enabledEl.checked = Boolean(config.enabled);
+  readOnlyEl.checked = Boolean(config.readOnly);
   portEl.value = config.port || 18923;
   tokenEl.value = config.token || "";
   denylistEl.value = (config.denylist || []).join("\n");
@@ -21,7 +23,7 @@ function renderState(res) {
     statusBadge.textContent = "已暂停";
     statusBadge.classList.add("warn");
   } else if (wsState === "connected") {
-    statusBadge.textContent = "已连接";
+    statusBadge.textContent = config.readOnly ? "只读 (RO)" : "已连接";
     statusBadge.classList.add("ok");
   } else if (wsState === "auth_error") {
     statusBadge.textContent = "未认证";
@@ -45,6 +47,7 @@ saveBtn.addEventListener("click", () => {
     {
       type: "popup_save_config",
       enabled: enabledEl.checked,
+      readOnly: readOnlyEl.checked,
       port: Number(portEl.value) || 18923,
       token: tokenEl.value.trim(),
       denylist

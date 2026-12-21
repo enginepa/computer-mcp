@@ -1,4 +1,6 @@
+using System.Drawing;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Gui;
 using Xunit;
@@ -75,5 +77,143 @@ public sealed class Phase3HardeningTests
         {
             try { mgr.KillJob(started.JobId!); } catch { }
         }
+    }
+
+    [Fact]
+    public void SnapshotEngine_RootWebAreaOnly_SkipsBrowserChromeAndStartsAtDocument()
+    {
+        var docChildren = new List<IUiaNode>
+        {
+            new StubUiaNode("Button", "Page Submit", 100, 200, 120, 36, focusable: true),
+            new StubUiaNode("Edit", "Search Docs", 100, 250, 260, 32, focusable: true),
+        };
+        var browserRoot = new StubUiaNode("Window", "Edge Browser", 0, 0, 1280, 800, children:
+        [
+            new StubUiaNode("TabItem", "Browser Tab 1", 10, 5, 160, 30, focusable: true),
+            new StubUiaNode("Edit", "Address and search bar", 120, 45, 700, 32, focusable: true),
+            new StubUiaNode("Document", "My Web Page", 0, 90, 1280, 710, children: docChildren),
+        ]);
+
+        var engine = new SnapshotEngine(
+            new StubTreeReader(browserRoot),
+            new StubOcrProvider(),
+            new StubWindowResolver(new TargetWindowInfo(42, "Edge Browser", 1.0, new Rectangle(0, 0, 1280, 800))));
+
+        string fullSnap = engine.GetSnapshot(new SnapshotOptions { OcrMode = "off", RootWebAreaOnly = false });
+        Assert.Contains("Browser Tab 1", fullSnap);
+        Assert.Contains("Address and search bar", fullSnap);
+        Assert.Contains("Page Submit", fullSnap);
+
+        string webOnlySnap = engine.GetSnapshot(new SnapshotOptions { OcrMode = "off", RootWebAreaOnly = true });
+        Assert.DoesNotContain("Browser Tab 1", webOnlySnap);
+        Assert.DoesNotContain("Address and search bar", webOnlySnap);
+        Assert.Contains("Page Submit", webOnlySnap);
+        Assert.Contains("Search Docs", webOnlySnap);
+    }
+
+    [Fact]
+    public void GuiServer_WaitForUi_MatchesElementAndTimesOutWhenAbsent()
+    {
+        var root = new StubUiaNode("Window", "Installer Dialog", 0, 0, 600, 400, children:
+        [
+            new StubUiaNode("Button", "Install Now", 200, 300, 120, 36, focusable: true),
+        ]);
+
+        var engine = new SnapshotEngine(
+            new StubTreeReader(root),
+            new StubOcrProvider(),
+            new StubWindowResolver(new TargetWindowInfo(99, "Installer Dialog", 1.0, new Rectangle(0, 0, 600, 400))));
+
+        var server = new GuiServer(
+            engine,
+            getForegroundWindow: () => 99,
+            sleepMs: _ => { },
+            ensureUserIdle: _ => { },
+            pulseOverlay: () => { },
+            markAgentInput: () => { });
+
+        var okReq = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "wait_for_ui",
+                ["arguments"] = new JsonObject
+                {
+                    ["elementNameContains"] = "Install",
+                    ["elementRole"] = "Button",
+                    ["timeoutMs"] = 500,
+                    ["pollIntervalMs"] = 50,
+                }
+            }
+        };
+        JsonObject? okResp = server.HandleMessage(okReq);
+        string okText = okResp?["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? string.Empty;
+        Assert.Contains("\"matched\":true", okText);
+        Assert.Contains("Install Now", okText);
+
+        var timeoutReq = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 2,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "wait_for_ui",
+                ["arguments"] = new JsonObject
+                {
+                    ["elementNameContains"] = "NonExistentButton",
+                    ["timeoutMs"] = 250,
+                    ["pollIntervalMs"] = 50,
+                }
+            }
+        };
+        JsonObject? timeoutResp = server.HandleMessage(timeoutReq);
+        Assert.True(timeoutResp?["result"]?["isError"]?.GetValue<bool>() == true);
+        string errText = timeoutResp?["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? string.Empty;
+        Assert.Contains("wait_for_ui 等待超时", errText);
+    }
+
+    private sealed class StubUiaNode : IUiaNode
+    {
+        private readonly IReadOnlyList<IUiaNode> _children;
+        public StubUiaNode(string role, string name, double x, double y, double w, double h, bool focusable = false, IReadOnlyList<IUiaNode>? children = null)
+        {
+            Role = role;
+            Name = name;
+            RectX = x;
+            RectY = y;
+            RectWidth = w;
+            RectHeight = h;
+            IsKeyboardFocusable = focusable;
+            _children = children ?? Array.Empty<IUiaNode>();
+        }
+        public string Name { get; }
+        public string Role { get; }
+        public string Value => string.Empty;
+        public bool IsOffscreen => false;
+        public bool IsKeyboardFocusable { get; }
+        public double RectX { get; }
+        public double RectY { get; }
+        public double RectWidth { get; }
+        public double RectHeight { get; }
+        public IEnumerable<IUiaNode> GetChildren() => _children;
+    }
+
+    private sealed class StubTreeReader(IUiaNode root) : IUiaTreeReader
+    {
+        public IUiaNode GetRoot(long hwnd) => root;
+    }
+
+    private sealed class StubWindowResolver(TargetWindowInfo info) : IWindowResolver
+    {
+        public TargetWindowInfo Resolve(SnapshotOptions options) => info;
+    }
+
+    private sealed class StubOcrProvider : IOcrProvider
+    {
+        public OcrRecognitionResult Recognize(Rectangle screenBounds) => new("skipped", Array.Empty<OcrTextItem>());
     }
 }

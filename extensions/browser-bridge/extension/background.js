@@ -4,6 +4,7 @@ const DEFAULT_CONFIG = {
   port: 18923,
   token: "",
   enabled: true,
+  readOnly: false,
   denylist: [
     "1password.com",
     "bitwarden.com",
@@ -26,8 +27,21 @@ let reconnectTimer = null;
 let pingTimer = null;
 let reconnectDelayMs = 1500;
 
+const MUTATING_ACTIONS = new Set([
+  "click",
+  "type",
+  "select_option",
+  "press_key",
+  "open_tab",
+  "navigate",
+  "close_tab"
+]);
+
+const AI_TAB_GROUP_TITLE = "ComputerMcp";
+let aiTabGroupId = null;
+
 async function loadConfig() {
-  const stored = await chrome.storage.local.get(["port", "token", "enabled", "denylist"]);
+  const stored = await chrome.storage.local.get(["port", "token", "enabled", "readOnly", "denylist"]);
   let token = typeof stored.token === "string" ? stored.token.trim() : "";
   let port = Number(stored.port) || DEFAULT_CONFIG.port;
   if (!token) {
@@ -49,6 +63,7 @@ async function loadConfig() {
     port,
     token,
     enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : true,
+    readOnly: Boolean(stored.readOnly),
     denylist: Array.isArray(stored.denylist) ? stored.denylist : [...DEFAULT_CONFIG.denylist]
   };
   updateBadge();
@@ -61,8 +76,13 @@ function updateBadge() {
     return;
   }
   if (wsState === "connected") {
-    chrome.action.setBadgeText({ text: "ON" });
-    chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+    if (config.readOnly) {
+      chrome.action.setBadgeText({ text: "RO" });
+      chrome.action.setBadgeBackgroundColor({ color: "#2563eb" });
+    } else {
+      chrome.action.setBadgeText({ text: "ON" });
+      chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+    }
   } else if (wsState === "auth_error") {
     chrome.action.setBadgeText({ text: "KEY" });
     chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
@@ -330,7 +350,44 @@ async function runInContent(tabId, action, params) {
   };
 }
 
+async function attachToAiTabGroup(tabId, windowId) {
+  if (!chrome.tabs?.group || !chrome.tabGroups) return null;
+  try {
+    let targetGroupId = null;
+    if (aiTabGroupId !== null) {
+      try {
+        const existing = await chrome.tabGroups.get(aiTabGroupId);
+        if (existing && (windowId === undefined || existing.windowId === windowId)) {
+          targetGroupId = existing.id;
+        }
+      } catch {
+        aiTabGroupId = null;
+      }
+    }
+    if (targetGroupId === null && chrome.tabGroups.query) {
+      const groups = await chrome.tabGroups.query(
+        windowId !== undefined ? { title: AI_TAB_GROUP_TITLE, windowId } : { title: AI_TAB_GROUP_TITLE }
+      );
+      if (groups && groups.length > 0) {
+        targetGroupId = groups[0].id;
+      }
+    }
+    const groupId =
+      targetGroupId !== null
+        ? await chrome.tabs.group({ groupId: targetGroupId, tabIds: [tabId] })
+        : await chrome.tabs.group({ tabIds: [tabId] });
+    await chrome.tabGroups.update(groupId, { title: AI_TAB_GROUP_TITLE, color: "blue" });
+    aiTabGroupId = groupId;
+    return groupId;
+  } catch {
+    return null;
+  }
+}
+
 async function dispatchCommand(action, params) {
+  if (config.readOnly && MUTATING_ACTIONS.has(action)) {
+    throw new Error(`扩展当前处于只读模式 (RO)，已拦截写操作: ${action}。请在扩展弹窗关闭只读模式后重试。`);
+  }
   switch (action) {
     case "list_tabs": {
       const query = params.currentWindowOnly ? { lastFocusedWindow: true } : {};
@@ -357,10 +414,15 @@ async function dispatchCommand(action, params) {
         url,
         active: params.active !== false
       });
-      if (params.waitUntilLoad !== false) {
-        return await waitForTabComplete(tab.id, Number(params.timeoutMs) || 15000);
+      let tabGroupId = null;
+      if (params.useAiTabGroup !== false) {
+        tabGroupId = await attachToAiTabGroup(tab.id, tab.windowId);
       }
-      return { tabId: tab.id, url: tab.url || url, title: tab.title || "", status: tab.status || "" };
+      if (params.waitUntilLoad !== false) {
+        const loaded = await waitForTabComplete(tab.id, Number(params.timeoutMs) || 15000);
+        return { ...loaded, tabGroupId };
+      }
+      return { tabId: tab.id, url: tab.url || url, title: tab.title || "", status: tab.status || "", tabGroupId };
     }
 
     case "navigate": {
@@ -420,6 +482,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         port: Number(msg.port) || DEFAULT_CONFIG.port,
         token: String(msg.token || "").trim(),
         enabled: Boolean(msg.enabled),
+        readOnly: Boolean(msg.readOnly),
         denylist: Array.isArray(msg.denylist) ? msg.denylist : config.denylist
       };
       await chrome.storage.local.set(next);

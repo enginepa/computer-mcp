@@ -28,6 +28,7 @@ public sealed class GuiServer
         "find_icon",
         "list_windows",
         "get_ui_elements",
+        "wait_for_ui",
     };
 
     private static readonly HashSet<string> MutatingTools = new(StringComparer.Ordinal)
@@ -56,6 +57,7 @@ public sealed class GuiServer
         "type_text",
         "key_press",
         "wait_ms",
+        "wait_for_ui",
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -263,6 +265,7 @@ public sealed class GuiServer
                     GetInt(args, "maxDepth", 4),
                     GetInt(args, "maxNodes", 120))),
                 "wait_ms" => HandleWait(args),
+                "wait_for_ui" => HandleWaitForUi(args),
                 "run_steps" => HandleRunSteps(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
@@ -390,6 +393,7 @@ public sealed class GuiServer
             OcrMode = GetString(args, "ocrMode") ?? "auto",
             MinUiaNodes = GetInt(args, "minUiaNodes", 8),
             DiffFromLast = GetBool(args, "diffFromLast", false),
+            RootWebAreaOnly = GetBool(args, "rootWebAreaOnly", false),
             OcrRegion = region is null ? null : new Rectangle(region.X, region.Y, region.Width, region.Height),
         };
 
@@ -989,6 +993,108 @@ public sealed class GuiServer
         return TextResult(new { waitedMs = ms });
     }
 
+    private object HandleWaitForUi(JsonObject args)
+    {
+        string? windowTitleContains = GetString(args, "windowTitleContains");
+        string? foregroundTitleContains = GetString(args, "foregroundTitleContains");
+        string? elementNameContains = GetString(args, "elementNameContains");
+        string? elementRole = GetString(args, "elementRole");
+        long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
+        string? windowTitle = GetString(args, "windowTitle");
+        string state = (GetString(args, "state") ?? "appeared").Trim().ToLowerInvariant();
+        if (state is not ("appeared" or "disappeared"))
+        {
+            throw new ArgumentException($"wait_for_ui state 仅支持 appeared 或 disappeared，收到: '{state}'");
+        }
+
+        bool hasCondition = !string.IsNullOrWhiteSpace(windowTitleContains)
+            || !string.IsNullOrWhiteSpace(foregroundTitleContains)
+            || !string.IsNullOrWhiteSpace(elementNameContains);
+        if (!hasCondition)
+        {
+            throw new ArgumentException("wait_for_ui 至少需要提供 windowTitleContains、foregroundTitleContains 或 elementNameContains 之一");
+        }
+
+        int timeoutMs = Math.Clamp(GetInt(args, "timeoutMs", 8000), 200, 30000);
+        int pollIntervalMs = Math.Clamp(GetInt(args, "pollIntervalMs", 200), 50, 2000);
+
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            bool allMatched = true;
+            WindowTools.WindowItem? matchedWindow = null;
+            SnapshotElement? matchedElement = null;
+
+            if (!string.IsNullOrWhiteSpace(windowTitleContains) || !string.IsNullOrWhiteSpace(foregroundTitleContains))
+            {
+                List<WindowTools.WindowItem> windows = WindowTools.ListWindows(includeEmptyTitle: false);
+
+                if (!string.IsNullOrWhiteSpace(windowTitleContains))
+                {
+                    WindowTools.WindowItem? found = windows.FirstOrDefault(w =>
+                        w.Title.Contains(windowTitleContains, StringComparison.OrdinalIgnoreCase) ||
+                        w.ProcessName.Contains(windowTitleContains, StringComparison.OrdinalIgnoreCase));
+                    bool ok = state == "appeared" ? found is not null : found is null;
+                    if (!ok) allMatched = false;
+                    else matchedWindow = found;
+                }
+
+                if (allMatched && !string.IsNullOrWhiteSpace(foregroundTitleContains))
+                {
+                    WindowTools.WindowItem? fg = windows.FirstOrDefault(w => w.IsForeground);
+                    bool fgHit = fg is not null &&
+                        (fg.Title.Contains(foregroundTitleContains, StringComparison.OrdinalIgnoreCase) ||
+                         fg.ProcessName.Contains(foregroundTitleContains, StringComparison.OrdinalIgnoreCase));
+                    if (!fgHit) allMatched = false;
+                    else matchedWindow = fg;
+                }
+            }
+
+            if (allMatched && !string.IsNullOrWhiteSpace(elementNameContains))
+            {
+                SnapshotElement? foundEl = _snapshotEngine.FindElementByCondition(
+                    windowHandle,
+                    windowTitle,
+                    elementNameContains,
+                    elementRole,
+                    maxDepth: 12,
+                    timeoutMs: Math.Min(1500, Math.Max(300, timeoutMs)));
+                bool ok = state == "appeared" ? foundEl is not null : foundEl is null;
+                if (!ok) allMatched = false;
+                else matchedElement = foundEl;
+            }
+
+            if (allMatched)
+            {
+                sw.Stop();
+                return TextResult(new
+                {
+                    matched = true,
+                    state,
+                    elapsedMs = sw.ElapsedMilliseconds,
+                    window = matchedWindow is null ? null : new { hwnd = matchedWindow.Hwnd, title = matchedWindow.Title, processName = matchedWindow.ProcessName },
+                    element = matchedElement is null ? null : new
+                    {
+                        role = matchedElement.Role,
+                        name = matchedElement.Name,
+                        value = matchedElement.Value,
+                        centerX = matchedElement.CenterX,
+                        centerY = matchedElement.CenterY,
+                    },
+                });
+            }
+
+            long remaining = timeoutMs - sw.ElapsedMilliseconds;
+            if (remaining <= 0)
+            {
+                throw new TimeoutException(
+                    $"wait_for_ui 等待超时 ({timeoutMs}ms): state={state}, windowTitleContains={windowTitleContains ?? "-"}, foregroundTitleContains={foregroundTitleContains ?? "-"}, elementNameContains={elementNameContains ?? "-"}");
+            }
+
+            _sleepMs((int)Math.Min(pollIntervalMs, remaining));
+        }
+    }
+
     private object HandleRunSteps(JsonObject args)
     {
         if (args["steps"] is not JsonArray stepsArr || stepsArr.Count == 0)
@@ -1146,6 +1252,7 @@ public sealed class GuiServer
         "type_text" => HandleTypeText(stepArgs),
         "key_press" => HandleKeyPress(stepArgs),
         "wait_ms" => HandleWait(stepArgs),
+        "wait_for_ui" => HandleWaitForUi(stepArgs),
         _ => throw new ArgumentException($"不支持的批处理动作: {action}"),
     };
 
@@ -1175,6 +1282,14 @@ public sealed class GuiServer
                 break;
             case "wait_ms":
                 RequireInt(stepArgs, "milliseconds");
+                break;
+            case "wait_for_ui":
+                if (string.IsNullOrWhiteSpace(GetString(stepArgs, "windowTitleContains")) &&
+                    string.IsNullOrWhiteSpace(GetString(stepArgs, "foregroundTitleContains")) &&
+                    string.IsNullOrWhiteSpace(GetString(stepArgs, "elementNameContains")))
+                {
+                    throw new ArgumentException("wait_for_ui 至少需要 windowTitleContains、foregroundTitleContains 或 elementNameContains 之一");
+                }
                 break;
         }
     }
@@ -1348,6 +1463,7 @@ public sealed class GuiServer
                     ocrMode = new { type = "string", @enum = new[] { "auto", "force", "off" }, @default = "auto", description = "OCR 融合模式（默认 auto）。" },
                     minUiaNodes = new { type = "integer", @default = 8, description = "auto 模式触发 OCR 的 UIA 有效节点阈值（默认 8）。" },
                     diffFromLast = new { type = "boolean", @default = false, description = "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 差异。" },
+                    rootWebAreaOnly = new { type = "boolean", @default = false, description = "为 true 时若窗口存在 UIA Document 网页内容根节点，则从该节点开始遍历，自动跳过浏览器标签栏与地址栏。" },
                     region = new
                     {
                         type = "object",
@@ -1650,8 +1766,29 @@ public sealed class GuiServer
         },
         new
         {
+            name = "wait_for_ui",
+            description = "桌面 UI 事件等待：轮询等待指定窗口出现/消失、前台窗口切换、或目标窗口内某个 UIA 控件出现/消失，替代固定 sleep。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    windowTitleContains = new { type = "string", description = "等待包含此标题/进程名子串的顶层窗口出现或消失。" },
+                    foregroundTitleContains = new { type = "string", description = "等待当前前台窗口标题/进程名包含此子串。" },
+                    elementNameContains = new { type = "string", description = "等待目标窗口内包含此名称/值的 UIA 控件出现或消失。" },
+                    elementRole = new { type = "string", description = "搭配 elementNameContains 的可选 UIA 控件角色过滤（如 Button/Edit/Dialog）。" },
+                    windowHandle = new { type = new[] { "integer", "string" }, description = "搭配 elementNameContains 指定目标窗口 HWND。" },
+                    windowTitle = new { type = "string", description = "搭配 elementNameContains 按标题子串指定目标窗口。" },
+                    state = new { type = "string", @enum = new[] { "appeared", "disappeared" }, @default = "appeared", description = "等待出现 (appeared) 或消失 (disappeared)，默认 appeared。" },
+                    timeoutMs = new { type = "integer", @default = 8000, description = "超时毫秒数 200-30000（默认 8000）。" },
+                    pollIntervalMs = new { type = "integer", @default = 200, description = "轮询间隔毫秒数 50-2000（默认 200）。" }
+                }
+            }
+        },
+        new
+        {
             name = "run_steps",
-            description = "单次调用串行执行多步 GUI 动作（1-25 步：focus_window/click_element/type_into_element/mouse_click/mouse_drag/mouse_scroll/type_text/key_press/wait_ms），执行前全量预校验参数、默认遇错即停，可选末尾自动附带最新 get_screen_snapshot，显著降低往返轮次。",
+            description = "单次调用串行执行多步 GUI 动作（1-25 步：focus_window/click_element/type_into_element/mouse_click/mouse_drag/mouse_scroll/type_text/key_press/wait_ms/wait_for_ui），执行前全量预校验参数、默认遇错即停，可选末尾自动附带最新 get_screen_snapshot，显著降低往返轮次。",
             inputSchema = new
             {
                 type = "object",
@@ -1681,7 +1818,8 @@ public sealed class GuiServer
                                         "mouse_scroll",
                                         "type_text",
                                         "key_press",
-                                        "wait_ms"
+                                        "wait_ms",
+                                        "wait_for_ui"
                                     }
                                 },
                                 hwnd = new { type = "integer", description = "focus_window: 目标窗口 HWND。" },
@@ -1706,7 +1844,16 @@ public sealed class GuiServer
                                 submit = new { type = "boolean", description = "type_into_element: 末尾是否发送 Enter。" },
                                 key = new { type = "string", description = "key_press: 按键或热键组合（如 'ctrl+c'、'enter'）。" },
                                 keys = new { type = "array", items = new { type = "string" }, description = "key_press: 组合键数组。" },
-                                milliseconds = new { type = "integer", description = "wait_ms: 等待毫秒数（10-30000）。" }
+                                milliseconds = new { type = "integer", description = "wait_ms: 等待毫秒数（10-30000）。" },
+                                windowTitleContains = new { type = "string", description = "wait_for_ui: 等待窗口标题/进程名子串。" },
+                                foregroundTitleContains = new { type = "string", description = "wait_for_ui: 等待前台窗口标题/进程名子串。" },
+                                elementNameContains = new { type = "string", description = "wait_for_ui: 等待 UIA 控件名称/值子串。" },
+                                elementRole = new { type = "string", description = "wait_for_ui: 可选 UIA 控件角色过滤。" },
+                                windowHandle = new { type = new[] { "integer", "string" }, description = "wait_for_ui: 目标窗口 HWND。" },
+                                windowTitle = new { type = "string", description = "wait_for_ui: 目标窗口标题子串。" },
+                                state = new { type = "string", @enum = new[] { "appeared", "disappeared" }, description = "wait_for_ui: appeared 或 disappeared。" },
+                                timeoutMs = new { type = "integer", description = "wait_for_ui: 超时毫秒数。" },
+                                pollIntervalMs = new { type = "integer", description = "wait_for_ui: 轮询间隔毫秒数。" }
                             }
                         }
                     },

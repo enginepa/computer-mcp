@@ -299,6 +299,7 @@
   function getDomSnapshot(params = {}) {
     const maxElements = Math.min(Math.max(Number(params.maxElements) || 120, 10), 400);
     const includeViewportOnly = Boolean(params.includeViewportOnly);
+    const clusterRepeated = params.clusterRepeated !== false;
     const root = params.selector ? deepQuerySelector(params.selector, document) : document.body;
     if (!root) {
       throw new Error(`未找到根节点 selector="${params.selector}"`);
@@ -312,9 +313,34 @@
     let count = 0;
     let shadowRootCount = 0;
     let iframeCount = 0;
+    let foldedRepeated = 0;
     let truncated = false;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+
+    function getStructuralSignature(el) {
+      const tag = el.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") return "";
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return "";
+      const role = el.getAttribute("role") || "";
+      const cls =
+        typeof el.className === "string"
+          ? el.className
+              .trim()
+              .split(/\s+/)
+              .filter((c) => c && !/^(active|selected|current|focus|hover|open|first|last|odd|even)$/i.test(c))
+              .map((c) => c.replace(/\d+/g, "#"))
+              .sort()
+              .slice(0, 4)
+              .join(".")
+          : "";
+      const childTags = [];
+      for (let k = 0; k < el.children.length && childTags.length < 4; k++) {
+        childTags.push(el.children[k].tagName);
+      }
+      return `${tag}|${role}|${cls}|${childTags.join(",")}`;
+    }
 
     function visit(node, inShadow = false, inFrame = false) {
       if (!node || truncated) return;
@@ -390,9 +416,42 @@
 
       const children = node.children || node.childNodes;
       if (children) {
-        for (let i = 0; i < children.length && !truncated; i++) {
-          if (children[i].nodeType === 1) {
-            visit(children[i], inShadow, inFrame);
+        const elemChildren = [];
+        for (let i = 0; i < children.length; i++) {
+          if (children[i].nodeType === 1) elemChildren.push(children[i]);
+        }
+
+        if (clusterRepeated && elemChildren.length >= 6) {
+          const sigs = elemChildren.map(getStructuralSignature);
+          let i = 0;
+          while (i < elemChildren.length && !truncated) {
+            const sig = sigs[i];
+            if (!sig) {
+              visit(elemChildren[i], inShadow, inFrame);
+              i++;
+              continue;
+            }
+            let j = i + 1;
+            while (j < elemChildren.length && sigs[j] === sig) j++;
+            const runLen = j - i;
+            if (runLen >= 6) {
+              visit(elemChildren[i], inShadow, inFrame);
+              visit(elemChildren[i + 1], inShadow, inFrame);
+              visit(elemChildren[i + 2], inShadow, inFrame);
+              const folded = runLen - 4;
+              foldedRepeated += folded;
+              lines.push(`... (已折叠 ${folded} 个同构重复项，传 clusterRepeated=false 可展开)`);
+              visit(elemChildren[j - 1], inShadow, inFrame);
+            } else {
+              for (let k = i; k < j && !truncated; k++) {
+                visit(elemChildren[k], inShadow, inFrame);
+              }
+            }
+            i = j;
+          }
+        } else {
+          for (let i = 0; i < elemChildren.length && !truncated; i++) {
+            visit(elemChildren[i], inShadow, inFrame);
           }
         }
       }
@@ -403,7 +462,9 @@
     const header =
       `# domSnapshot=d${snapshotVersion} url="${location.href}" title="${normalizeText(document.title, 80)}" ` +
       `viewport=${vw}x${vh} scroll=${Math.round(window.scrollX)},${Math.round(window.scrollY)} ` +
-      `elements=${count} shadowRoots=${shadowRootCount} iframes=${iframeCount} truncated=${truncated}`;
+      `elements=${count} shadowRoots=${shadowRootCount} iframes=${iframeCount}` +
+      (foldedRepeated > 0 ? ` folded=${foldedRepeated}` : "") +
+      ` truncated=${truncated}`;
 
     const useDiff = Boolean(params.diffFromLast) && lastSnapshotEntries.size > 0 && lastSnapshotUrl === location.href;
     let bodyText;
@@ -442,6 +503,7 @@
       elements: count,
       shadowRoots: shadowRootCount,
       iframes: iframeCount,
+      foldedRepeated,
       truncated,
       diffMode: useDiff,
       diffStats,

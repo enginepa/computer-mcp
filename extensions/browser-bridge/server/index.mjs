@@ -392,6 +392,7 @@ const TOOLS = [
       properties: {
         url: { type: "string", description: "目标 URL（支持 http/https/file）。" },
         active: { type: "boolean", description: "是否立即切到该标签页（默认 true）。" },
+        useAiTabGroup: { type: "boolean", description: "是否自动归入独立的 ComputerMcp 蓝色标签组（默认 true）。" },
         waitUntilLoad: { type: "boolean", description: "是否等待页面 load 完成（默认 true）。" },
         timeoutMs: { type: "integer", description: "等待加载超时毫秒数（默认 15000）。" }
       }
@@ -443,6 +444,7 @@ const TOOLS = [
         selector: { type: "string", description: "可选 CSS 选择器，仅扫描指定子树。" },
         maxElements: { type: "integer", description: "最多返回的可交互元素数量（默认 120，最大 400）。" },
         includeViewportOnly: { type: "boolean", description: "是否仅保留当前视口附近元素（默认 false，保留整个页面可见元素）。" },
+        clusterRepeated: { type: "boolean", description: "是否自动折叠 6 个以上同构重复列表项（保留前 3 项 + 末 1 项，默认 true）。" },
         diffFromLast: { type: "boolean", description: "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 增量差异。" },
         includeTextSummary: { type: "boolean", description: "是否附带页面正文前 1200 字摘要（默认 false）。" }
       }

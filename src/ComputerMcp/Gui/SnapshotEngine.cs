@@ -111,6 +111,7 @@ public sealed class SnapshotOptions
     public string OcrMode { get; init; } = "auto";
     public int MinUiaNodes { get; init; } = 8;
     public bool DiffFromLast { get; init; }
+    public bool RootWebAreaOnly { get; init; }
     public Rectangle? OcrRegion { get; init; }
 
     internal SnapshotOptions Normalize() => new()
@@ -124,6 +125,7 @@ public sealed class SnapshotOptions
         OcrMode = NormalizeOcrMode(OcrMode),
         MinUiaNodes = Math.Clamp(MinUiaNodes, 0, 2000),
         DiffFromLast = DiffFromLast,
+        RootWebAreaOnly = RootWebAreaOnly,
         OcrRegion = OcrRegion,
     };
 
@@ -356,9 +358,121 @@ public sealed class SnapshotEngine
         return long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out handle);
     }
 
+    internal SnapshotElement? FindElementByCondition(
+        long? windowHandle,
+        string? windowTitle,
+        string nameContains,
+        string? roleFilter = null,
+        int maxDepth = 12,
+        int timeoutMs = 1500)
+    {
+        var opts = new SnapshotOptions
+        {
+            WindowHandle = windowHandle,
+            WindowTitle = windowTitle,
+            MaxElements = 400,
+            MaxDepth = Math.Clamp(maxDepth, 1, 20),
+            TimeoutMs = Math.Clamp(timeoutMs, 200, 5000),
+            OcrMode = "off",
+        }.Normalize();
+
+        TargetWindowInfo target;
+        try
+        {
+            target = _windowResolver.Resolve(opts);
+        }
+        catch
+        {
+            return null;
+        }
+
+        long startMs = _monotonicMs();
+        var elements = new List<SnapshotElement>();
+        var uiaNodes = new Dictionary<string, IUiaNode>(StringComparer.OrdinalIgnoreCase);
+        CollectUia(target.Hwnd, opts, startMs, elements, uiaNodes);
+
+        foreach (SnapshotElement el in elements)
+        {
+            if (!string.IsNullOrWhiteSpace(roleFilter) &&
+                !string.Equals(el.Role, roleFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool nameHit = !string.IsNullOrEmpty(el.Name) &&
+                           el.Name.Contains(nameContains, StringComparison.OrdinalIgnoreCase);
+            bool valueHit = !string.IsNullOrEmpty(el.Value) &&
+                            el.Value.Contains(nameContains, StringComparison.OrdinalIgnoreCase);
+            if (nameHit || valueHit)
+            {
+                return el;
+            }
+        }
+
+        return null;
+    }
+
+    private IUiaNode? FindDocumentRoot(IUiaNode root, int timeoutMs, long startMs)
+    {
+        var q = new Queue<(IUiaNode Node, int Depth)>();
+        q.Enqueue((root, 0));
+        IUiaNode? fallback = null;
+        int visited = 0;
+
+        while (q.Count > 0 && visited < 240)
+        {
+            if (_monotonicMs() - startMs >= timeoutMs) break;
+            var (node, depth) = q.Dequeue();
+            visited++;
+
+            try
+            {
+                string role = node.Role?.Trim() ?? string.Empty;
+                if (string.Equals(role, "Document", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!node.IsOffscreen && node.RectWidth > 0 && node.RectHeight > 0)
+                    {
+                        return node;
+                    }
+                    fallback ??= node;
+                }
+            }
+            catch
+            {
+                // ignore broken node
+            }
+
+            if (depth < 8)
+            {
+                try
+                {
+                    foreach (IUiaNode child in node.GetChildren())
+                    {
+                        q.Enqueue((child, depth + 1));
+                    }
+                }
+                catch
+                {
+                    // ignore
+                }
+            }
+        }
+
+        return fallback;
+    }
+
     private bool CollectUia(long hwnd, SnapshotOptions opts, long startMs, List<SnapshotElement> elements, Dictionary<string, IUiaNode> uiaNodes)
     {
         IUiaNode root = _uiaReader.GetRoot(hwnd);
+        if (opts.RootWebAreaOnly)
+        {
+            IUiaNode? docRoot = FindDocumentRoot(root, opts.TimeoutMs, startMs);
+            if (docRoot is not null)
+            {
+                root = docRoot;
+            }
+        }
+
         var queue = new Queue<(IUiaNode Node, int Depth)>();
         queue.Enqueue((root, 0));
         bool truncated = false;

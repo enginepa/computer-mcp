@@ -26,6 +26,7 @@ public sealed class McpServer
         "get_ui_elements",
         "mouse_move",
         "get_screen_info",
+        "wait_ms",
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -568,7 +569,7 @@ public sealed class McpServer
     {
         "run_cmd" or "job_ctl" or "read_file" or "write_file" or "edit_file" or "list_dir" or "grep_code" or "find_files" or "fs_ops" or "dispatch_worker" => "L1_CLI",
         "upstream_tools" or "upstream_call" => "UPSTREAM",
-        "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" or "run_steps" => "L2_UIA",
+        "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" or "wait_for_ui" or "run_steps" => "L2_UIA",
         "find_icon" => "L3_ICON",
         _ => "L4_VISION",
     };

@@ -5,6 +5,7 @@
   "description": "Non-CDP DOM reading & dynamic webpage automation bridge for ComputerMcp (zero chrome.debugger, localhost token-authenticated).",
   "permissions": [
     "tabs",
+    "tabGroups",
     "scripting",
     "storage",
     "alarms"
