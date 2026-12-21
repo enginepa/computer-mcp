@@ -18,6 +18,15 @@
       "autoStart": false
     },
     {
+      "path": "/browser",
+      "id": "browser-bridge",
+      "type": "stdio",
+      "command": "node",
+      "args": ["extensions/browser-bridge/server/index.mjs"],
+      "enabled": false,
+      "autoStart": false
+    },
+    {
       "path": "/qq",
       "id": "qq-bot",
       "type": "http",

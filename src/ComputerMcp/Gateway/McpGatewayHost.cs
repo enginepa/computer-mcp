@@ -119,7 +119,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.0.0",
+                version = "1.1.0",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -133,7 +133,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.0.0",
+                version = "1.1.0",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,

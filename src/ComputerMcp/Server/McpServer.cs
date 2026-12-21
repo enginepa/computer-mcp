@@ -78,7 +78,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.0.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.1.0" },
                     instructions = "Unified 4-tier Windows Computer MCP: prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) over GUI; degrade to L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard) only when no CLI/API exists. Workspace rules are auto-injected on first directory access.",
                 }) : null;
             }

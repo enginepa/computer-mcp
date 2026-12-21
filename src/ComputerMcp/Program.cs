@@ -64,7 +64,7 @@ public static class Program
 
         var host = new McpGatewayHost(cfg, password, staticToken);
         var app = host.BuildWebApplication();
-        Console.Error.WriteLine($"[ComputerMcp] Gateway v1.0.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
+        Console.Error.WriteLine($"[ComputerMcp] Gateway v1.1.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
         await app.RunAsync();
         return 0;
     }
@@ -83,7 +83,7 @@ public static class Program
         var probe = new
         {
             status = "ok",
-            version = "1.0.0",
+            version = "1.1.0",
             runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
             toolCount,
             cli = new

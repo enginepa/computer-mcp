@@ -2,6 +2,23 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.1.0] - 2026-12-21
+
+### Added
+- **DWM Accent-Color Edge-Glow Overlay (`EdgeGlowOverlay`)**: Renders 4 non-overlapping, click-through, topmost layered edge strips with resolution-adaptive wide ambient bloom (`44–72px`), clean mitered corners, and ~50 FPS clockwise luminous marquee flow anchored to the live Windows DWM accent color (toggleable via `COMPUTER_MCP_EDGE_GLOW`).
+- **Physical User Input Watchdog (`UserInputWatchdog`)**: Detects active human mouse/keyboard input via `GetLastInputInfo` and automatically yields control (`ERR_USER_CONTROL`) instead of stealing focus, while permitting agent self-input within the echo window or explicit `force: true` (configurable via `COMPUTER_MCP_USER_GUARD_MS`).
+- **Event-Driven UI Waiting (`wait_for_ui`) & Background UIA Operations**: Added `wait_for_ui` (as both a standalone tool and a `run_steps` action) to poll for window/foreground/UIA control appearance or disappearance without fixed sleeps; added UIA background `InvokePattern`/`ValuePattern` paths where supported.
+- **Browser-Aware Snapshot Filtering (`rootWebAreaOnly`)**: Added `rootWebAreaOnly` option to `get_screen_snapshot` to skip browser chrome (tabs/address bar) and anchor directly at the web `Document` subtree.
+- **Interactive Stdin Feeding (`job_ctl` `send_input`)**: Added `send_input` action to feed stdin lines into background interactive jobs and capture incremental output.
+- **Non-CDP Browser Bridge Extension (`extensions/browser-bridge`)**: Added a zero-CDP Manifest V3 Chrome/Edge extension + local stdio MCP server (`server/index.mjs`) with localhost token auth, AI tab-group isolation, read-only browsing mode, repeated list clustering, anti-honeypot visibility filtering, and DOM delta diffing.
+
+### Fixed
+- **Tool Surface Hygiene**: Fixed `run_steps` JSON schema validation and hid legacy top-level `wait_ms` (retained inside `run_steps`), keeping `/computer` focused at 26 tools (10 L1 + 14 L2–L4 + 2 upstream bridge).
+- **Overlay & Watchdog Stability**: Fixed `Marshal.Copy` buffer type in `EdgeGlowOverlay` and signed tick-delta arithmetic in `UserInputWatchdog`'s agent echo window.
+
+### Security
+- **Gateway Host Header Validation**: Added strict `Host` header allowlisting (`localhost`, `127.0.0.1`, `[::1]`, and configured `externalUrl` host) to defend against DNS rebinding attacks.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added
