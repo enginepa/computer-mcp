@@ -18,6 +18,7 @@ public static class SnapshotErrorCodes
     public const string FocusChanged = "ERR_FOCUS_CHANGED";
     public const string DesktopUnavailable = "ERR_DESKTOP_UNAVAILABLE";
     public const string ElevatedWindow = "ERR_ELEVATED_WINDOW";
+    public const string UserControl = "ERR_USER_CONTROL";
 }
 
 public sealed class SnapshotException : Exception
@@ -93,6 +94,7 @@ public sealed class SnapshotSession
     public string Tier { get; init; } = "L1_UIA";
     public required IReadOnlyList<SnapshotElement> OrderedElements { get; init; }
     public required Dictionary<string, SnapshotElement> Elements { get; init; }
+    internal Dictionary<string, IUiaNode> UiaNodes { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public int UiaCount => OrderedElements.Count(e => !e.IsOcr);
     public int OcrCount => OrderedElements.Count(e => e.IsOcr);
@@ -153,6 +155,8 @@ internal interface IUiaNode
     double RectWidth { get; }
     double RectHeight { get; }
     IEnumerable<IUiaNode> GetChildren();
+    bool TryBackgroundInvoke(out string patternUsed) { patternUsed = string.Empty; return false; }
+    bool TryBackgroundSetValue(string text) => false;
 }
 
 internal interface IUiaTreeReader
@@ -212,7 +216,8 @@ public sealed class SnapshotEngine
         long startMs = _monotonicMs();
 
         var uiaElements = new List<SnapshotElement>();
-        bool truncated = CollectUia(target.Hwnd, opts, startMs, uiaElements);
+        var uiaNodes = new Dictionary<string, IUiaNode>(StringComparer.OrdinalIgnoreCase);
+        bool truncated = CollectUia(target.Hwnd, opts, startMs, uiaElements, uiaNodes);
 
         string ocrStatus;
         string ocrTrigger;
@@ -283,6 +288,7 @@ public sealed class SnapshotEngine
             Tier = tier,
             OrderedElements = ordered,
             Elements = lookup,
+            UiaNodes = uiaNodes,
         };
 
         LastSession = session;
@@ -350,7 +356,7 @@ public sealed class SnapshotEngine
         return long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out handle);
     }
 
-    private bool CollectUia(long hwnd, SnapshotOptions opts, long startMs, List<SnapshotElement> elements)
+    private bool CollectUia(long hwnd, SnapshotOptions opts, long startMs, List<SnapshotElement> elements, Dictionary<string, IUiaNode> uiaNodes)
     {
         IUiaNode root = _uiaReader.GetRoot(hwnd);
         var queue = new Queue<(IUiaNode Node, int Depth)>();
@@ -415,6 +421,7 @@ public sealed class SnapshotEngine
 
                 string id = (elements.Count + 1).ToString(CultureInfo.InvariantCulture);
                 elements.Add(SnapshotElement.CreateUia(id, role, name, value, x, y, w, h, interactive, depth));
+                uiaNodes[id] = node;
             }
 
             if (depth < opts.MaxDepth)
@@ -919,6 +926,63 @@ public sealed class SnapshotEngine
         public double RectY { get { EnsureLoaded(); return _rectY; } }
         public double RectWidth { get { EnsureLoaded(); return _rectWidth; } }
         public double RectHeight { get { EnsureLoaded(); return _rectHeight; } }
+
+        public bool TryBackgroundInvoke(out string patternUsed)
+        {
+            patternUsed = string.Empty;
+            try
+            {
+                if (_element.TryGetCurrentPattern(InvokePattern.Pattern, out object? inv) && inv is InvokePattern invokePattern)
+                {
+                    invokePattern.Invoke();
+                    patternUsed = "InvokePattern";
+                    return true;
+                }
+                if (_element.TryGetCurrentPattern(TogglePattern.Pattern, out object? tog) && tog is TogglePattern togglePattern)
+                {
+                    togglePattern.Toggle();
+                    patternUsed = "TogglePattern";
+                    return true;
+                }
+                if (_element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? sel) && sel is SelectionItemPattern selectionPattern)
+                {
+                    selectionPattern.Select();
+                    patternUsed = "SelectionItemPattern";
+                    return true;
+                }
+                if (_element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? exp) && exp is ExpandCollapsePattern expandPattern)
+                {
+                    if (expandPattern.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                        expandPattern.Expand();
+                    else
+                        expandPattern.Collapse();
+                    patternUsed = "ExpandCollapsePattern";
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall back to physical SendInput
+            }
+            return false;
+        }
+
+        public bool TryBackgroundSetValue(string text)
+        {
+            try
+            {
+                if (_element.TryGetCurrentPattern(ValuePattern.Pattern, out object? val) && val is ValuePattern valuePattern && !valuePattern.Current.IsReadOnly)
+                {
+                    valuePattern.SetValue(text);
+                    return true;
+                }
+            }
+            catch
+            {
+                // Fall back to physical SendInput
+            }
+            return false;
+        }
 
         public IEnumerable<IUiaNode> GetChildren()
         {

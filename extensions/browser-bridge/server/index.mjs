@@ -212,7 +212,21 @@ function sendExtensionCommand(action, params = {}, timeoutMs = 20000) {
 
 // ---------- Localhost HTTP + WebSocket Server ----------
 
+function isAllowedHostHeader(hostHeader) {
+  const raw = String(hostHeader || "").trim().toLowerCase();
+  if (!raw) return false;
+  const hostOnly = raw.startsWith("[")
+    ? raw.slice(0, raw.indexOf("]") + 1)
+    : raw.split(":")[0];
+  return hostOnly === "127.0.0.1" || hostOnly === "localhost" || hostOnly === "[::1]";
+}
+
 const httpServer = http.createServer((req, res) => {
+  if (!isAllowedHostHeader(req.headers.host)) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Forbidden: disallowed Host header");
+    return;
+  }
   if (req.url === "/health" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(
@@ -229,6 +243,12 @@ const httpServer = http.createServer((req, res) => {
 });
 
 httpServer.on("upgrade", (req, socket) => {
+  if (!isAllowedHostHeader(req.headers.host)) {
+    logErr(`Rejected WebSocket upgrade with disallowed Host: ${req.headers.host || "<empty>"}`);
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const origin = String(req.headers.origin || "");
   const isAllowedOrigin =
     origin.startsWith("chrome-extension://") ||
@@ -423,6 +443,7 @@ const TOOLS = [
         selector: { type: "string", description: "可选 CSS 选择器，仅扫描指定子树。" },
         maxElements: { type: "integer", description: "最多返回的可交互元素数量（默认 120，最大 400）。" },
         includeViewportOnly: { type: "boolean", description: "是否仅保留当前视口附近元素（默认 false，保留整个页面可见元素）。" },
+        diffFromLast: { type: "boolean", description: "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 增量差异。" },
         includeTextSummary: { type: "boolean", description: "是否附带页面正文前 1200 字摘要（默认 false）。" }
       }
     }

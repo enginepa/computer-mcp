@@ -286,6 +286,52 @@ public sealed class ProcessJobManager
         };
     }
 
+    public async Task<object> SendInputAsync(
+        string jobId,
+        string input,
+        bool appendNewline = true,
+        int waitMs = 500,
+        int tailLines = 80)
+    {
+        if (!_jobs.TryGetValue(jobId, out ManagedJob? job))
+        {
+            throw new KeyNotFoundException($"未找到后台任务: {jobId}");
+        }
+
+        if (job.Status != JobStatus.Running || job.Process.HasExited)
+        {
+            throw new InvalidOperationException($"任务 {jobId} 已结束（status={job.Status.ToString().ToLowerInvariant()}），无法继续写入 stdin。");
+        }
+
+        var (beforeOut, beforeErr) = job.SnapshotOutput();
+        string payload = appendNewline ? input + "\n" : input;
+        await job.Process.StandardInput.WriteAsync(payload);
+        await job.Process.StandardInput.FlushAsync();
+
+        int clampedWait = Math.Clamp(waitMs, 0, 10_000);
+        if (clampedWait > 0)
+        {
+            await Task.Delay(clampedWait);
+        }
+
+        var (afterOut, afterErr) = job.SnapshotOutput();
+        string deltaOut = afterOut.Length >= beforeOut.Length ? afterOut[beforeOut.Length..] : afterOut;
+        string deltaErr = afterErr.Length >= beforeErr.Length ? afterErr[beforeErr.Length..] : afterErr;
+
+        return new
+        {
+            jobId = job.JobId,
+            sent = true,
+            bytesWritten = Encoding.UTF8.GetByteCount(payload),
+            status = job.Status.ToString().ToLowerInvariant(),
+            exitCode = job.ExitCode,
+            deltaStdout = deltaOut,
+            deltaStderr = deltaErr,
+            stdoutTail = TailLines(afterOut, Math.Clamp(tailLines, 1, 500)),
+            stderrTail = TailLines(afterErr, Math.Clamp(tailLines, 1, 500)),
+        };
+    }
+
     private static (ProcessStartInfo Psi, string ResolvedShell) BuildStartInfo(
         string command,
         string shell,

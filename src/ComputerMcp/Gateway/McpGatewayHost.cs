@@ -65,9 +65,28 @@ public sealed class McpGatewayHost
 
         var app = builder.Build();
 
-        // Global baseline security headers
+        // DNS Rebinding protection: strict Host header allowlist (loopback + configured externalUrl host)
+        var allowedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        };
+        if (Uri.TryCreate(_config.ExternalUrl, UriKind.Absolute, out Uri? extUri) && !string.IsNullOrWhiteSpace(extUri.Host))
+        {
+            allowedHosts.Add(extUri.Host);
+        }
+
+        // Global baseline security headers + Host validation
         app.Use(async (ctx, next) =>
         {
+            string reqHost = ctx.Request.Host.Host ?? string.Empty;
+            if (!allowedHosts.Contains(reqHost))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsync("Forbidden: disallowed Host header");
+                return;
+            }
             ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
             ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
             await next();

@@ -156,7 +156,7 @@ public sealed class McpServer
             object payload = name switch
             {
                 "run_cmd" => await HandleRunCmdAsync(args),
-                "job_ctl" => HandleJobCtl(args),
+                "job_ctl" => await HandleJobCtlAsync(args),
                 "read_file" => HandleReadFile(args),
                 "write_file" => HandleWriteFile(args),
                 "edit_file" => await HandleEditFileAsync(args),
@@ -205,15 +205,21 @@ public sealed class McpServer
         return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background);
     }
 
-    private object HandleJobCtl(JsonObject args)
+    private async Task<object> HandleJobCtlAsync(JsonObject args)
     {
         string action = (GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
         return action switch
         {
             "list" => _jobManager.ListJobs(),
             "status" or "read_output" => _jobManager.GetJobStatus(RequireString(args, "jobId"), GetInt(args, "tailLines", 80)),
+            "send_input" => await _jobManager.SendInputAsync(
+                RequireString(args, "jobId"),
+                args["input"]?.GetValue<string>() ?? throw new ArgumentException("send_input 缺少 input 参数"),
+                GetBool(args, "appendNewline", true),
+                GetInt(args, "waitMs", 500),
+                GetInt(args, "tailLines", 80)),
             "kill" => _jobManager.KillJob(RequireString(args, "jobId")),
-            _ => throw new ArgumentException($"不支持的 job_ctl action: {action}（允许: list | status | read_output | kill）"),
+            _ => throw new ArgumentException($"不支持的 job_ctl action: {action}（允许: list | status | read_output | send_input | kill）"),
         };
     }
 
@@ -641,15 +647,18 @@ public sealed class McpServer
         new
         {
             name = "job_ctl",
-            description = "管理后台运行中的命令或 Worker 任务（list / status / read_output / kill）。",
+            description = "管理后台运行中的命令或 Worker 任务（list / status / read_output / send_input / kill）。",
             inputSchema = new
             {
                 type = "object",
                 required = new[] { "action" },
                 properties = new
                 {
-                    action = new { type = "string", @enum = new[] { "list", "status", "read_output", "kill" } },
-                    jobId = new { type = "string", description = "status / read_output / kill 时必填。" },
+                    action = new { type = "string", @enum = new[] { "list", "status", "read_output", "send_input", "kill" } },
+                    jobId = new { type = "string", description = "status / read_output / send_input / kill 时必填。" },
+                    input = new { type = "string", description = "send_input 时要写入进程 stdin 的文本。" },
+                    appendNewline = new { type = "boolean", description = "send_input 时是否在末尾自动追加换行符（默认 true）。" },
+                    waitMs = new { type = "integer", description = "send_input 写入后短等增量输出的毫秒数（默认 500，范围 0-10000）。" },
                     tailLines = new { type = "integer", description = "返回输出尾部行数（默认 80）。" },
                 }
             }

@@ -77,6 +77,9 @@ public sealed class GuiServer
     private readonly Func<long, WindowTools.WindowElevationInfo> _elevationProbe;
     private readonly Func<bool?> _currentElevationProbe;
     private readonly Func<int, int, int, IconMatcher.GrayImage> _capturePatch;
+    private readonly Action<bool> _ensureUserIdle;
+    private readonly Action _pulseOverlay;
+    private readonly Action _markAgentInput;
 
     public GuiServer()
         : this(new SnapshotEngine())
@@ -95,8 +98,12 @@ public sealed class GuiServer
         Func<bool?>? currentElevationProbe = null,
         Func<int, int, int, IconMatcher.GrayImage>? capturePatch = null,
         Action<string, string, int, int>? typeTextWithMode = null,
-        AuditLogger? auditLogger = null)
+        AuditLogger? auditLogger = null,
+        Action<bool>? ensureUserIdle = null,
+        Action? pulseOverlay = null,
+        Action? markAgentInput = null)
     {
+        bool isMockedInput = clickMouse is not null || typeText is not null || typeTextWithMode is not null || pressHotkey is not null;
         _snapshotEngine = snapshotEngine ?? throw new ArgumentNullException(nameof(snapshotEngine));
         _auditLogger = auditLogger ?? new AuditLogger();
         _getForegroundWindow = getForegroundWindow ?? WindowTools.GetForegroundWindowHandle;
@@ -119,6 +126,9 @@ public sealed class GuiServer
         _elevationProbe = elevationProbe ?? WindowTools.GetWindowElevationInfo;
         _currentElevationProbe = currentElevationProbe ?? WindowTools.IsCurrentProcessElevated;
         _capturePatch = capturePatch ?? IconMatcher.CapturePatchGrayscale;
+        _ensureUserIdle = ensureUserIdle ?? (isMockedInput ? static _ => { } : force => UserInputWatchdog.EnsureUserIdle(force));
+        _pulseOverlay = pulseOverlay ?? (isMockedInput ? static () => { } : () => EdgeGlowOverlay.Pulse());
+        _markAgentInput = markAgentInput ?? (isMockedInput ? static () => { } : UserInputWatchdog.MarkAgentInput);
     }
 
     public static bool IsReadOnlyTool(string name) => ReadOnlyTools.Contains(name);
@@ -541,6 +551,8 @@ public sealed class GuiServer
         string button = NormalizeButton(GetString(args, "button") ?? "left");
         bool doubleClick = GetBool(args, "doubleClick", false);
         bool autoRefocus = GetBool(args, "autoRefocus", false);
+        bool preferBackground = GetBool(args, "preferBackground", false);
+        bool force = GetBool(args, "force", false);
         bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
         int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
         int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
@@ -548,10 +560,34 @@ public sealed class GuiServer
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
 
+        if (preferBackground && !doubleClick && button == "left" && !element.IsOcr &&
+            session.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode) &&
+            uiaNode.TryBackgroundInvoke(out string patternUsed))
+        {
+            return TextResult(new
+            {
+                clicked = new
+                {
+                    elementId = element.Id,
+                    snapshotId = session.SnapshotId,
+                    x = element.CenterX,
+                    y = element.CenterY,
+                    button,
+                    doubleClick,
+                },
+                executionMode = "uia_background",
+                uiaPattern = patternUsed,
+                role = element.Role,
+                name = element.Name,
+            });
+        }
+
         return InputGuard.RunSerialized(() =>
         {
+            _ensureUserIdle(force);
             EnsureInputAllowed(session);
             EnsureTargetFocused(session, autoRefocus);
+            _pulseOverlay();
 
             IconMatcher.GrayImage? beforePatch = verifyVisualChange
                 ? _capturePatch(element.CenterX, element.CenterY, verifyRadius)
@@ -560,6 +596,7 @@ public sealed class GuiServer
             try
             {
                 _clickMouse(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1);
+                _markAgentInput();
             }
             finally
             {
@@ -593,6 +630,7 @@ public sealed class GuiServer
                     button,
                     doubleClick,
                 },
+                executionMode = preferBackground ? "send_input_fallback" : "send_input",
                 role = element.Role,
                 name = element.Name,
                 visualCheck,
@@ -609,16 +647,43 @@ public sealed class GuiServer
         bool clearFirst = GetBool(args, "clearFirst", false);
         bool submit = GetBool(args, "submit", false);
         bool autoRefocus = GetBool(args, "autoRefocus", false);
+        bool preferBackground = GetBool(args, "preferBackground", false);
+        bool force = GetBool(args, "force", false);
         string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
         int settleMs = GetInt(args, "settleMs", 60);
 
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
 
+        if (preferBackground && !submit && !element.IsOcr &&
+            session.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode) &&
+            uiaNode.TryBackgroundSetValue(text))
+        {
+            return TextResult(new
+            {
+                typed = new
+                {
+                    elementId = element.Id,
+                    snapshotId = session.SnapshotId,
+                    textLength = text.Length,
+                    mode = "uia_value_pattern",
+                    clearFirst = true,
+                    submit = false,
+                },
+                executionMode = "uia_background",
+                role = element.Role,
+                name = element.Name,
+                x = element.CenterX,
+                y = element.CenterY,
+            });
+        }
+
         return InputGuard.RunSerialized(() =>
         {
+            _ensureUserIdle(force);
             EnsureInputAllowed(session);
             EnsureTargetFocused(session, autoRefocus);
+            _pulseOverlay();
 
             try
             {
@@ -640,6 +705,7 @@ public sealed class GuiServer
                 {
                     _pressHotkey(new[] { "enter" });
                 }
+                _markAgentInput();
             }
             finally
             {
@@ -657,6 +723,7 @@ public sealed class GuiServer
                     clearFirst,
                     submit,
                 },
+                executionMode = preferBackground ? "send_input_fallback" : "send_input",
                 role = element.Role,
                 name = element.Name,
                 x = element.CenterX,
@@ -807,7 +874,10 @@ public sealed class GuiServer
 
     private object HandleMouseClick(JsonObject args)
     {
+        bool force = GetBool(args, "force", false);
+        _ensureUserIdle(force);
         EnsureRequiredForeground(args);
+        _pulseOverlay();
         int x = RequireInt(args, "x");
         int y = RequireInt(args, "y");
         string button = GetString(args, "button") ?? "left";
@@ -821,6 +891,7 @@ public sealed class GuiServer
             : null;
 
         _clickMouse(x, y, button, clicks);
+        _markAgentInput();
 
         object? visualCheck = null;
         if (verifyVisualChange && beforePatch is not null)
@@ -843,7 +914,9 @@ public sealed class GuiServer
 
     private object HandleMouseDrag(JsonObject args)
     {
+        _ensureUserIdle(GetBool(args, "force", false));
         EnsureRequiredForeground(args);
+        _pulseOverlay();
         int startX = RequireInt(args, "startX");
         int startY = RequireInt(args, "startY");
         int endX = RequireInt(args, "endX");
@@ -851,34 +924,43 @@ public sealed class GuiServer
         string button = GetString(args, "button") ?? "left";
         int steps = GetInt(args, "steps", 12);
         NativeInput.DragMouse(startX, startY, endX, endY, button, steps);
+        _markAgentInput();
         return TextResult(new { dragged = new { startX, startY, endX, endY, button } });
     }
 
     private object HandleMouseScroll(JsonObject args)
     {
+        _ensureUserIdle(GetBool(args, "force", false));
         EnsureRequiredForeground(args);
+        _pulseOverlay();
         int? x = GetIntNullable(args, "x");
         int? y = GetIntNullable(args, "y");
         int deltaY = GetInt(args, "deltaY", 0);
         int deltaX = GetInt(args, "deltaX", 0);
         NativeInput.ScrollMouse(x, y, deltaY, deltaX);
+        _markAgentInput();
         return TextResult(new { scrolled = new { x, y, deltaY, deltaX } });
     }
 
     private object HandleTypeText(JsonObject args)
     {
+        _ensureUserIdle(GetBool(args, "force", false));
         EnsureRequiredForeground(args);
+        _pulseOverlay();
         string text = args["text"]?.GetValue<string>() ?? throw new ArgumentException("缺少 text 参数");
         int delayMs = GetInt(args, "delayMs", 4);
         string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
         int settleMs = GetInt(args, "settleMs", 60);
         _typeTextWithMode(text, mode, delayMs, settleMs);
+        _markAgentInput();
         return TextResult(new { typedLength = text.Length, mode });
     }
 
     private object HandleKeyPress(JsonObject args)
     {
+        _ensureUserIdle(GetBool(args, "force", false));
         EnsureRequiredForeground(args);
+        _pulseOverlay();
         var keys = new List<string>();
         if (args["keys"] is JsonArray arr)
         {
@@ -896,6 +978,7 @@ public sealed class GuiServer
 
         bool useScancode = GetBool(args, "useScancode", false);
         NativeInput.PressHotkey(keys, useScancode);
+        _markAgentInput();
         return TextResult(new { pressed = keys, useScancode });
     }
 
@@ -1477,6 +1560,8 @@ public sealed class GuiServer
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" }, @default = "left" },
                     doubleClick = new { type = "boolean", @default = false },
                     autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
+                    preferBackground = new { type = "boolean", @default = false, description = "为 true 时优先通过 UIA Pattern 后台直操（不移动鼠标、不抢焦点），不支持时自动降级 SendInput。" },
+                    force = new { type = "boolean", @default = false, description = "为 true 时跳过人机防抢键鼠保护（ERR_USER_CONTROL）。" },
                     verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
                     verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
                     verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" }
@@ -1500,7 +1585,9 @@ public sealed class GuiServer
                     settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
                     clearFirst = new { type = "boolean", @default = false, description = "为 true 时先发送 Ctrl+A 与 BackSpace。" },
                     submit = new { type = "boolean", @default = false, description = "为 true 时末尾发送 Enter。" },
-                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" }
+                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
+                    preferBackground = new { type = "boolean", @default = false, description = "为 true 时优先通过 UIA ValuePattern 后台设值（不抢焦点），不支持时自动降级 SendInput。" },
+                    force = new { type = "boolean", @default = false, description = "为 true 时跳过人机防抢键鼠保护（ERR_USER_CONTROL）。" }
                 }
             }
         },

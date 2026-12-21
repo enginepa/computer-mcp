@@ -6,6 +6,8 @@
 
   const refMap = new Map(); // refId ("b1") -> Element
   let snapshotVersion = 0;
+  let lastSnapshotEntries = new Map(); // signatureKey -> renderedLine
+  let lastSnapshotUrl = "";
 
   const INTERACTIVE_TAGS = new Set([
     "A",
@@ -46,15 +48,134 @@
     return cleaned.slice(0, maxLen - 1) + "…";
   }
 
+  // Deep elementsFromPoint that pierces open ShadowRoot chains
+  function deepElementsFromPoint(x, y) {
+    const chain = [];
+    let root = document;
+    const seenRoots = new Set();
+    while (root && !seenRoots.has(root)) {
+      seenRoots.add(root);
+      const hits = typeof root.elementsFromPoint === "function" ? root.elementsFromPoint(x, y) : [];
+      if (!hits || hits.length === 0) break;
+      for (const h of hits) {
+        if (!chain.includes(h)) chain.push(h);
+      }
+      const top = hits[0];
+      if (top && top.shadowRoot) {
+        root = top.shadowRoot;
+      } else {
+        break;
+      }
+    }
+    return chain;
+  }
+
+  function isOccludedInViewport(el, rect) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    // Only hit-test elements currently intersecting the viewport
+    const visLeft = Math.max(0, rect.left);
+    const visRight = Math.min(vw, rect.right);
+    const visTop = Math.max(0, rect.top);
+    const visBottom = Math.min(vh, rect.bottom);
+    if (visRight - visLeft < 2 || visBottom - visTop < 2) return false;
+
+    const cx = (visLeft + visRight) / 2;
+    const cy = (visTop + visBottom) / 2;
+    const hits = deepElementsFromPoint(cx, cy);
+    if (hits.length === 0) return false;
+
+    const top = hits[0];
+    if (top === el || el.contains(top) || top.contains(el)) return false;
+    // Allow clicking an associated <label> wrapping or targeting the control
+    if (el.id && top.tagName === "LABEL" && top.getAttribute("for") === el.id) return false;
+    return true;
+  }
+
+  function isClippedByAncestor(el, rect) {
+    let cur = el.parentElement || (el.getRootNode() instanceof ShadowRoot ? el.getRootNode().host : null);
+    let left = rect.left;
+    let right = rect.right;
+    let top = rect.top;
+    let bottom = rect.bottom;
+    let depth = 0;
+    while (cur && cur !== document.documentElement && depth < 25) {
+      depth++;
+      const style = window.getComputedStyle(cur);
+      if (style) {
+        if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+          return true;
+        }
+        if (cur.hasAttribute("inert")) return true;
+        const ovx = style.overflowX;
+        const ovy = style.overflowY;
+        if (ovx === "hidden" || ovx === "clip" || ovy === "hidden" || ovy === "clip") {
+          const cr = cur.getBoundingClientRect();
+          left = Math.max(left, cr.left);
+          right = Math.min(right, cr.right);
+          top = Math.max(top, cr.top);
+          bottom = Math.min(bottom, cr.bottom);
+          if (right - left < 3 || bottom - top < 3) return true;
+        }
+        const clipPath = style.clipPath;
+        if (clipPath && (clipPath.includes("inset(50%") || clipPath.includes("inset(100%") || clipPath === "circle(0px)" || clipPath === "polygon(0px 0px)")) {
+          return true;
+        }
+      }
+      cur = cur.parentElement || (cur.getRootNode() instanceof ShadowRoot ? cur.getRootNode().host : null);
+    }
+    return false;
+  }
+
+  // 5-layer anti-honeypot visibility & occlusion funnel
   function isElementVisible(el) {
     if (!el || !el.isConnected) return false;
+    if (el.hasAttribute("inert")) return false;
+
+    // Layer 1: Native Chromium checkVisibility (handles display, visibility, ancestor opacity, content-visibility)
+    if (typeof el.checkVisibility === "function") {
+      try {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })) {
+          return false;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
     const style = window.getComputedStyle(el);
     if (!style) return false;
     if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
       return false;
     }
+    if (style.pointerEvents === "none") return false;
+    const clip = style.clip;
+    if (clip && (clip === "rect(0px, 0px, 0px, 0px)" || clip === "rect(1px, 1px, 1px, 1px)")) return false;
+    const clipPath = style.clipPath;
+    if (clipPath && (clipPath.includes("inset(50%") || clipPath.includes("inset(100%") || clipPath === "circle(0px)")) return false;
+
+    // Layer 2: Minimum effective size & off-document negative-coordinate trap (-9999px honeypots)
     const rect = el.getBoundingClientRect();
-    if (rect.width < 1 && rect.height < 1) return false;
+    if (rect.width < 4 || rect.height < 4) return false;
+    const docRight = rect.right + window.scrollX;
+    const docBottom = rect.bottom + window.scrollY;
+    if (docRight <= 2 || docBottom <= 2) return false;
+
+    // Layer 3: Anti-honeypot semantic shield on form inputs
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      if (el.getAttribute("aria-hidden") === "true") return false;
+      if (el.getAttribute("tabindex") === "-1" && (el.getAttribute("autocomplete") === "off" || el.getAttribute("autocomplete") === "new-password")) {
+        return false;
+      }
+    }
+
+    // Layer 4: Ancestor overflow/clip-path intersection check
+    if (isClippedByAncestor(el, rect)) return false;
+
+    // Layer 5: Viewport hit-test occlusion check (blocks z-index:-1 / covered honeypots & modal-covered forms)
+    if (isOccludedInViewport(el, rect)) return false;
+
     return true;
   }
 
@@ -187,6 +308,7 @@
     snapshotVersion++;
 
     const lines = [];
+    const currentEntries = new Map();
     let count = 0;
     let shadowRootCount = 0;
     let iframeCount = 0;
@@ -240,7 +362,11 @@
             const cx = Math.round(rect.left + rect.width / 2);
             const cy = Math.round(rect.top + rect.height / 2);
             const extraStr = extras.length ? " " + extras.join(" ") : "";
-            lines.push(`[${ref}] ${tagDesc} "${label}" (${cx},${cy})${extraStr}`);
+            const rendered = `[${ref}] ${tagDesc} "${label}" (${cx},${cy})${extraStr}`;
+            lines.push(rendered);
+            const sigKey = `${tagDesc}|${node.id || ""}|${label}|${inShadow ? "s" : ""}${inFrame ? "f" : ""}`;
+            const uniqueKey = currentEntries.has(sigKey) ? `${sigKey}#${count}` : sigKey;
+            currentEntries.set(uniqueKey, rendered);
           }
         }
 
@@ -279,6 +405,36 @@
       `viewport=${vw}x${vh} scroll=${Math.round(window.scrollX)},${Math.round(window.scrollY)} ` +
       `elements=${count} shadowRoots=${shadowRootCount} iframes=${iframeCount} truncated=${truncated}`;
 
+    const useDiff = Boolean(params.diffFromLast) && lastSnapshotEntries.size > 0 && lastSnapshotUrl === location.href;
+    let bodyText;
+    let diffStats = null;
+    if (useDiff) {
+      const added = [];
+      const changed = [];
+      const removed = [];
+      for (const [k, line] of currentEntries.entries()) {
+        if (!lastSnapshotEntries.has(k)) {
+          added.push(`+ ${line}`);
+        } else {
+          const prev = lastSnapshotEntries.get(k);
+          // Compare without ref prefix ([bN]) to avoid spurious ref-shift diffs
+          const prevNoRef = prev.replace(/^\[b\d+\]\s*/, "");
+          const curNoRef = line.replace(/^\[b\d+\]\s*/, "");
+          if (prevNoRef !== curNoRef) changed.push(`~ ${line}`);
+        }
+      }
+      for (const [k, line] of lastSnapshotEntries.entries()) {
+        if (!currentEntries.has(k)) removed.push(`- ${line}`);
+      }
+      diffStats = { added: added.length, changed: changed.length, removed: removed.length };
+      bodyText = [...added, ...changed, ...removed].join("\n") || "(无元素变化)";
+    } else {
+      bodyText = lines.join("\n");
+    }
+
+    lastSnapshotEntries = currentEntries;
+    lastSnapshotUrl = location.href;
+
     const result = {
       snapshotVersion,
       url: location.href,
@@ -287,7 +443,9 @@
       shadowRoots: shadowRootCount,
       iframes: iframeCount,
       truncated,
-      snapshot: header + "\n" + lines.join("\n")
+      diffMode: useDiff,
+      diffStats,
+      snapshot: header + (useDiff ? " mode=diff\n" : "\n") + bodyText
     };
 
     if (params.includeTextSummary) {
