@@ -8,8 +8,10 @@ namespace ComputerMcp.Core;
 public sealed class WorkspaceRulesInjector
 {
     private const int DefaultMaxBytes = 12 * 1024;
+    private sealed record CachedRuleSnapshot(long MtimeTicks, long FileLength, string ShortHash, string HeadContent);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _sessionInjected = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, object> _sessionLocks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CachedRuleSnapshot> _ruleFileCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly int _maxBytes;
 
     public WorkspaceRulesInjector(int maxBytes = DefaultMaxBytes)
@@ -184,7 +186,39 @@ public sealed class WorkspaceRulesInjector
         return claimed;
     }
 
-    private static void TryAppendRuleFile(
+    private CachedRuleSnapshot GetOrReadRuleHead(string fullPath, long mtimeTicks, long fileLen)
+    {
+        if (_ruleFileCache.TryGetValue(fullPath, out var cached) &&
+            cached.MtimeTicks == mtimeTicks &&
+            cached.FileLength == fileLen)
+        {
+            return cached;
+        }
+
+        int maxReadBytes = Math.Max(_maxBytes * 2, 32 * 1024);
+        string headContent;
+        using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            int toRead = (int)Math.Min(fileLen, maxReadBytes);
+            byte[] buf = new byte[toRead];
+            int totalRead = 0;
+            while (totalRead < toRead)
+            {
+                int n = fs.Read(buf, totalRead, toRead - totalRead);
+                if (n <= 0) break;
+                totalRead += n;
+            }
+            int offset = (totalRead >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3 : 0;
+            headContent = Encoding.UTF8.GetString(buf, offset, totalRead - offset);
+        }
+
+        var snap = new CachedRuleSnapshot(mtimeTicks, fileLen, ComputeShortHash(headContent), headContent);
+        if (_ruleFileCache.Count > 256) _ruleFileCache.Clear();
+        _ruleFileCache[fullPath] = snap;
+        return snap;
+    }
+
+    private void TryAppendRuleFile(
         StringBuilder sb,
         ConcurrentDictionary<string, string> seen,
         string filePath,
@@ -197,7 +231,10 @@ public sealed class WorkspaceRulesInjector
         try
         {
             string fullPath = Path.GetFullPath(filePath);
-            long mtimeTicks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+            var fi = new FileInfo(fullPath);
+            if (!fi.Exists) return;
+            long mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            long fileLen = fi.Length;
             string skippedMarker = $"budget-skipped:{mtimeTicks}";
 
             // If this exact file version was already skipped due to budget in this session, don't
@@ -214,8 +251,8 @@ public sealed class WorkspaceRulesInjector
                 return;
             }
 
-            string content = File.ReadAllText(fullPath, Encoding.UTF8);
-            string fingerprint = $"{mtimeTicks}|{ComputeShortHash(content)}";
+            var snap = GetOrReadRuleHead(fullPath, mtimeTicks, fileLen);
+            string fingerprint = $"{mtimeTicks}|{fileLen}|{snap.ShortHash}";
 
             if (!TryClaimVersion(seen, fullPath, fingerprint)) return;
 
@@ -224,7 +261,7 @@ public sealed class WorkspaceRulesInjector
             if (excluded is not null && excluded.Contains(fullPath)) return;
 
             string header = $"<!-- [{tag}] {filePath} -->\n";
-            string body = content.Trim();
+            string body = snap.HeadContent.Trim();
             int needed = Encoding.UTF8.GetByteCount(header) + Encoding.UTF8.GetByteCount(body) + 2;
             if (needed > remaining)
             {

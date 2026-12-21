@@ -50,7 +50,7 @@ public static class FileTools
         string ext = Path.GetExtension(fullPath);
         if (ImageMimeTypes.TryGetValue(ext, out string? mime))
         {
-            byte[] imgBytes = File.ReadAllBytes(fullPath);
+            byte[] imgBytes = ReadAllBytesSharedWithRetry(fullPath);
             return new
             {
                 isImage = true,
@@ -59,6 +59,14 @@ public static class FileTools
                 sizeBytes = imgBytes.Length,
                 base64 = Convert.ToBase64String(imgBytes),
             };
+        }
+
+        // Stream large text files (> 4 MB) in O(length) memory instead of loading multi-hundred-MB
+        // payloads into byte[] + string + string[] on the LOH.
+        long fileLen = new FileInfo(fullPath).Length;
+        if (fileLen > 4 * 1024 * 1024)
+        {
+            return ReadFileStreaming(fullPath, offset, length, lineNumbers);
         }
 
         var (text, encodingName) = ReadTextSmart(fullPath);
@@ -133,7 +141,7 @@ public static class FileTools
                 try
                 {
                     File.WriteAllText(tmpPath, content, Utf8NoBom);
-                    File.Move(tmpPath, fullPath, overwrite: true);
+                    MoveOverwriteWithRetry(tmpPath, fullPath);
                 }
                 catch
                 {
@@ -234,7 +242,7 @@ public static class FileTools
             try
             {
                 File.WriteAllText(tmpPath, finalContent, writeEncoding);
-                File.Move(tmpPath, fullPath, overwrite: true);
+                MoveOverwriteWithRetry(tmpPath, fullPath);
             }
             catch
             {
@@ -421,9 +429,169 @@ public static class FileTools
         return (text, encodingName);
     }
 
+    private static byte[] ReadAllBytesSharedWithRetry(string fullPath)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+                using var ms = new MemoryStream(fs.CanSeek && fs.Length <= int.MaxValue ? (int)fs.Length : 4096);
+                fs.CopyTo(ms);
+                return ms.ToArray();
+            }
+            catch (Exception ex) when (attempt < 8 && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(Math.Min(120, 5 * (1 << Math.Min(attempt, 4))));
+            }
+        }
+    }
+
+    private static void MoveOverwriteWithRetry(string tmpPath, string fullPath)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(tmpPath, fullPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < 8 && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(Math.Min(120, 5 * (1 << Math.Min(attempt, 4))));
+            }
+        }
+    }
+
+    private static (Encoding ReadEncoding, string EncodingName, int BomBytes) DetectEncodingFromSample(byte[] sample, int sampleLen)
+    {
+        if (sampleLen >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF)
+            return (Encoding.UTF8, "utf-8-bom", 3);
+        if (sampleLen >= 2 && sample[0] == 0xFF && sample[1] == 0xFE)
+            return (Encoding.Unicode, "utf-16le", 2);
+        if (sampleLen >= 2 && sample[0] == 0xFE && sample[1] == 0xFF)
+            return (Encoding.BigEndianUnicode, "utf-16be", 2);
+
+        int hLen = Math.Min(sampleLen, 512);
+        int oddNulls = 0, evenNulls = 0;
+        for (int i = 0; i < hLen; i++)
+        {
+            if (sample[i] == 0)
+            {
+                if ((i & 1) == 1) oddNulls++;
+                else evenNulls++;
+            }
+        }
+        if (hLen >= 8 && oddNulls > hLen / 4 && evenNulls < hLen / 16)
+            return (Encoding.Unicode, "utf-16le-heuristic", 0);
+
+        // Validate UTF-8 on sample (trimming up to 3 trailing bytes in case sample cut mid-character)
+        int utf8CheckLen = sampleLen;
+        while (utf8CheckLen > 0 && (sample[utf8CheckLen - 1] & 0xC0) == 0x80) utf8CheckLen--;
+        if (utf8CheckLen > 0 && (sample[utf8CheckLen - 1] & 0x80) != 0 && sampleLen - utf8CheckLen < 4) utf8CheckLen--;
+        try
+        {
+            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            _ = strictUtf8.GetString(sample, 0, Math.Max(0, utf8CheckLen));
+            return (Encoding.UTF8, "utf-8", 0);
+        }
+        catch (DecoderFallbackException)
+        {
+            int acp = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
+            int targetCp = acp is > 0 and not 65001 ? acp : 936;
+            try
+            {
+                Encoding cpEnc = Encoding.GetEncoding(targetCp);
+                return (cpEnc, targetCp == 936 ? "gbk" : $"cp{targetCp}", 0);
+            }
+            catch
+            {
+                return (Encoding.Latin1, "latin1", 0);
+            }
+        }
+    }
+
+    private static object ReadFileStreaming(string fullPath, int offset, int length, bool lineNumbers)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 131072, FileOptions.SequentialScan);
+                byte[] sample = new byte[Math.Min(65536, (int)Math.Min(fs.Length, 65536))];
+                int sampleRead = fs.Read(sample, 0, sample.Length);
+                var (readEnc, encodingName, bomBytes) = DetectEncodingFromSample(sample, sampleRead);
+
+                fs.Position = bomBytes;
+                using var reader = new StreamReader(fs, readEnc, detectEncodingFromByteOrderMarks: false, bufferSize: 131072, leaveOpen: true);
+
+                var collected = new List<string>();
+                int totalLines = 0;
+                int startIdx;
+
+                if (offset < 0)
+                {
+                    int keep = Math.Clamp(Math.Abs(offset), 1, 2000);
+                    var ring = new Queue<string>(keep);
+                    string? line;
+                    while ((line = reader.ReadLine()) is not null)
+                    {
+                        totalLines++;
+                        if (ring.Count == keep) ring.Dequeue();
+                        ring.Enqueue(line);
+                    }
+                    collected.AddRange(ring);
+                    startIdx = Math.Max(0, totalLines - collected.Count);
+                }
+                else
+                {
+                    startIdx = Math.Max(0, offset);
+                    int maxLen = Math.Clamp(length, 1, 2000);
+                    string? line;
+                    while ((line = reader.ReadLine()) is not null)
+                    {
+                        if (totalLines >= startIdx && collected.Count < maxLen)
+                        {
+                            collected.Add(line);
+                        }
+                        totalLines++;
+                    }
+                    if (startIdx > totalLines) startIdx = totalLines;
+                }
+
+                var sb = new StringBuilder();
+                for (int i = 0; i < collected.Count; i++)
+                {
+                    int lineNum = startIdx + i + 1;
+                    if (lineNumbers)
+                        sb.Append($"{lineNum,4} | {collected[i]}\n");
+                    else
+                        sb.Append(collected[i]).Append('\n');
+                }
+
+                var (content, truncated) = ProcessJobManager.TruncateOutput(sb.ToString().TrimEnd('\n'), 20_000);
+                return new
+                {
+                    path = fullPath,
+                    encoding = encodingName,
+                    totalLines,
+                    startLine = collected.Count > 0 ? startIdx + 1 : 0,
+                    endLine = collected.Count > 0 ? startIdx + collected.Count : 0,
+                    remainingLines = Math.Max(0, totalLines - (startIdx + collected.Count)),
+                    truncated,
+                    content,
+                };
+            }
+            catch (Exception ex) when (attempt < 8 && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(Math.Min(120, 5 * (1 << Math.Min(attempt, 4))));
+            }
+        }
+    }
+
     private static (string Text, string EncodingName, Encoding WriteEncoding) ReadTextSmartWithEncoding(string fullPath)
     {
-        byte[] bytes = File.ReadAllBytes(fullPath);
+        byte[] bytes = ReadAllBytesSharedWithRetry(fullPath);
         if (bytes.Length == 0) return (string.Empty, "utf-8", Utf8NoBom);
 
         // BOM detection
