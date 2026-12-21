@@ -193,7 +193,7 @@ public sealed class Phase2GatewayTests : IDisposable
             Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
             Assert.True(listResp.Headers.Contains("Mcp-Session-Id"));
             var listJson = JsonNode.Parse(await listResp.Content.ReadAsStringAsync())!.AsObject();
-            Assert.Equal(24, listJson["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(25, listJson["result"]!["tools"]!.AsArray().Count);
 
             var callResp = await client.PostAsync("/computer", new StringContent(
                 "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"run_cmd\",\"arguments\":{\"command\":\"echo gateway-ok\",\"shell\":\"cmd\"}}}",
@@ -535,13 +535,13 @@ public sealed class Phase2GatewayTests : IDisposable
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
 
-            // 1. /computer tools/list exposes 26 tools (24 native + 2 upstream bridge tools)
+            // 1. /computer tools/list exposes 27 tools (25 native + 2 upstream bridge tools)
             var listResp = await client.PostAsync("/computer", new StringContent(
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
             var listJson = System.Text.Json.Nodes.JsonNode.Parse(await listResp.Content.ReadAsStringAsync())!.AsObject();
             var toolsArr = listJson["result"]!["tools"]!.AsArray();
-            Assert.Equal(26, toolsArr.Count);
+            Assert.Equal(27, toolsArr.Count);
             Assert.Contains(toolsArr, t => t?["name"]?.GetValue<string>() == "upstream_tools");
             Assert.Contains(toolsArr, t => t?["name"]?.GetValue<string>() == "upstream_call");
 

@@ -40,6 +40,7 @@ public sealed class McpServer
     private readonly ProcessJobManager _jobManager;
     private readonly WorkspaceRulesInjector _rulesInjector;
     private readonly Core.AuditLogger _auditLogger;
+    private readonly TokenMetricsCollector _tokenMetrics;
     private readonly GuiServer _guiServer;
     private readonly HashSet<string> _guiToolNames;
     private readonly IReadOnlyDictionary<string, IMcpUpstream> _upstreams;
@@ -49,15 +50,20 @@ public sealed class McpServer
         WorkspaceRulesInjector? rulesInjector = null,
         Core.AuditLogger? auditLogger = null,
         GuiServer? guiServer = null,
-        IReadOnlyDictionary<string, IMcpUpstream>? upstreams = null)
+        IReadOnlyDictionary<string, IMcpUpstream>? upstreams = null,
+        TokenMetricsCollector? tokenMetrics = null)
     {
         _jobManager = jobManager ?? new ProcessJobManager();
         _rulesInjector = rulesInjector ?? new WorkspaceRulesInjector();
         _auditLogger = auditLogger ?? new Core.AuditLogger();
+        _tokenMetrics = tokenMetrics ?? new TokenMetricsCollector();
         _guiServer = guiServer ?? new GuiServer();
         _guiToolNames = ExtractGuiToolNames(_guiServer);
         _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
+        _tokenMetrics.RecordRouteSchema("/computer", GetAllToolDefinitions());
     }
+
+    public TokenMetricsCollector TokenMetrics => _tokenMetrics;
 
     public void ClearSession(string sessionId) => _rulesInjector.ClearSession(sessionId);
 
@@ -113,6 +119,7 @@ public sealed class McpServer
         string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
         JsonObject args = paramsObj?["arguments"] as JsonObject ?? new JsonObject();
         string tier = ResolveTier(name);
+        int estInTokens = TokenEstimator.EstimateTextTokens(name) + TokenEstimator.EstimateJsonTokens(args);
         var sw = Stopwatch.StartNew();
 
         _auditLogger.LogStart(name, args, tier, origin);
@@ -135,9 +142,15 @@ public sealed class McpServer
                 };
                 JsonObject? guiResp = await _guiServer.HandleMessageAsync(guiReq);
                 sw.Stop();
-                bool guiOk = guiResp?["error"] is null && guiResp?["result"]?["isError"]?.GetValue<bool>() != true;
-                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, guiOk, tier, originOverride: origin);
-                return guiResp ?? Ok(idNode, MakeTextResult(new { ok = true }));
+                JsonObject finalGuiResp = guiResp ?? Ok(idNode, MakeTextResult(new { ok = true }));
+                bool guiOk = finalGuiResp["error"] is null && finalGuiResp["result"]?["isError"]?.GetValue<bool>() != true;
+                var (outTextTok, outImgTok) = TokenEstimator.EstimateMcpResponseTokens(finalGuiResp);
+                int savedImgTok = guiOk && name == "get_screen_snapshot" && outImgTok == 0
+                    ? TokenEstimator.EstimateSavedImageTokens()
+                    : 0;
+                _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, guiOk, estInTokens, outTextTok, outImgTok, savedImgTok);
+                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, guiOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: outTextTok, estImgTokens: outImgTok);
+                return finalGuiResp;
             }
 
             // Bridge calls to configured gateway upstreams (/qq, /bb, etc.)
@@ -146,7 +159,11 @@ public sealed class McpServer
                 JsonObject upResp = await HandleUpstreamCallAsync(idNode, args);
                 sw.Stop();
                 bool upOk = upResp["error"] is null && upResp["result"]?["isError"]?.GetValue<bool>() != true;
-                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, upOk, tier, originOverride: origin);
+                var (upTextTok, upImgTok) = TokenEstimator.EstimateMcpResponseTokens(upResp);
+                string upRoute = args["route"]?.GetValue<string>() ?? "upstream";
+                string upTool = args["tool"]?.GetValue<string>() ?? name;
+                _tokenMetrics.RecordToolCall($"/{upRoute.TrimStart('/')}", upTool, sessionId, origin, sw.ElapsedMilliseconds, upOk, estInTokens, upTextTok, upImgTok);
+                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, upOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: upTextTok, estImgTokens: upImgTok);
                 return upResp;
             }
 
@@ -171,19 +188,25 @@ public sealed class McpServer
             };
 
             sw.Stop();
-            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: true, tier, originOverride: origin);
-            return Ok(idNode, FormatL1Result(payload, injectedRules));
+            JsonObject l1Resp = Ok(idNode, FormatL1Result(payload, injectedRules));
+            var (l1TextTok, l1ImgTok) = TokenEstimator.EstimateMcpResponseTokens(l1Resp);
+            _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: true, estInTokens, l1TextTok, l1ImgTok);
+            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: true, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
+            return l1Resp;
         }
         catch (Exception ex)
         {
             sw.Stop();
-            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: false, tier, error: ex.Message, originOverride: origin);
+            string errMsg = $"工具执行失败 ({name}): {ex.Message}";
+            int errTok = TokenEstimator.EstimateTextTokens(errMsg);
+            _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: false, estInTokens, errTok, 0);
+            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: false, tier, error: ex.Message, originOverride: origin, estInTokens: estInTokens, estOutTokens: errTok, estImgTokens: 0);
             return Ok(idNode, new
             {
                 isError = true,
                 content = new object[]
                 {
-                    new { type = "text", text = $"工具执行失败 ({name}): {ex.Message}" }
+                    new { type = "text", text = errMsg }
                 }
             });
         }
@@ -196,6 +219,12 @@ public sealed class McpServer
         if (!check.Allowed)
         {
             throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
+        }
+
+        var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", command, GetString(args, "confirmToken"));
+        if (!confirmCheck.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
         }
 
         string shell = GetString(args, "shell") ?? "bash";
@@ -305,6 +334,14 @@ public sealed class McpServer
         string path = RequireString(args, "path");
         string? destination = GetString(args, "destination");
         bool recursive = GetBool(args, "recursive", false);
+        if (string.Equals(action, "delete", StringComparison.OrdinalIgnoreCase) && recursive)
+        {
+            var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("fs_ops:delete_recursive", path, GetString(args, "confirmToken"));
+            if (!confirmCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
+            }
+        }
         return FileTools.FsOps(action, path, destination, recursive);
     }
 
@@ -569,7 +606,7 @@ public sealed class McpServer
     {
         "run_cmd" or "job_ctl" or "read_file" or "write_file" or "edit_file" or "list_dir" or "grep_code" or "find_files" or "fs_ops" or "dispatch_worker" => "L1_CLI",
         "upstream_tools" or "upstream_call" => "UPSTREAM",
-        "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" or "wait_for_ui" or "run_steps" => "L2_UIA",
+        "list_windows" or "focus_window" or "get_screen_snapshot" or "click_element" or "type_into_element" or "wait_for_ui" or "run_steps" or "annotate_screen" => "L2_UIA",
         "find_icon" => "L3_ICON",
         _ => "L4_VISION",
     };
@@ -642,6 +679,7 @@ public sealed class McpServer
                     cwd = new { type = "string", description = "可选工作目录绝对路径。" },
                     timeoutMs = new { type = "integer", description = "同步等待毫秒数（默认 25000，超时自动转后台）。" },
                     background = new { type = "boolean", description = "为 true 时立即后台运行并返回 jobId。" },
+                    confirmToken = new { type = "string", description = "可选：高危系统命令触发 ERR_CONFIRM_REQUIRED 后，获用户明确同意并传入的一次性确认令牌。" },
                 }
             }
         },
@@ -799,6 +837,7 @@ public sealed class McpServer
                     path = new { type = "string" },
                     destination = new { type = "string", description = "move 时必填。" },
                     recursive = new { type = "boolean", description = "delete 目录时是否递归。" },
+                    confirmToken = new { type = "string", description = "可选：递归删除触发 ERR_CONFIRM_REQUIRED 后传入的一次性确认令牌。" },
                 }
             }
         },

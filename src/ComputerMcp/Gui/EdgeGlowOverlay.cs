@@ -116,9 +116,24 @@ public static class EdgeGlowOverlay
         return v is not ("0" or "false" or "off" or "no");
     }
 
+    private const int QunsRunningD3DFullScreen = 3;
+
+    public static bool IsExclusiveD3DFullscreen()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            return SHQueryUserNotificationState(out int state) == 0 && state == QunsRunningD3DFullScreen;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static void Pulse(int holdMs = 1400)
     {
-        if (!Enabled || !OperatingSystem.IsWindows()) return;
+        if (!Enabled || !OperatingSystem.IsWindows() || IsExclusiveD3DFullscreen()) return;
         EnsureStarted();
         uint tid = Volatile.Read(ref _uiThreadId);
         if (tid != 0)
@@ -253,6 +268,20 @@ public static class EdgeGlowOverlay
             {
                 if (msg.message == WmAppPulse)
                 {
+                    if (IsExclusiveD3DFullscreen())
+                    {
+                        if (visible)
+                        {
+                            foreach (IntPtr hwnd in strips)
+                            {
+                                if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwHide);
+                            }
+                            visible = false;
+                            currentOpacity = 0.0;
+                            KillTimer(IntPtr.Zero, AnimTimerId);
+                        }
+                        continue;
+                    }
                     int holdMs = (int)Math.Clamp((long)msg.wParam, 200, 15000);
                     lastW = GetSystemMetrics(SmCxScreen);
                     lastH = GetSystemMetrics(SmCyScreen);
@@ -277,6 +306,17 @@ public static class EdgeGlowOverlay
                 if (msg.message == WmTimer)
                 {
                     if (!visible) continue;
+                    if (IsExclusiveD3DFullscreen())
+                    {
+                        foreach (IntPtr hwnd in strips)
+                        {
+                            if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SwHide);
+                        }
+                        visible = false;
+                        currentOpacity = 0.0;
+                        KillTimer(IntPtr.Zero, AnimTimerId);
+                        continue;
+                    }
                     long now = Environment.TickCount64;
                     // ~0.0062 per 20ms frame => calm ~3.2s per full clockwise revolution
                     phase += 0.0062;
@@ -675,6 +715,7 @@ public static class EdgeGlowOverlay
         public uint bmiColors;
     }
 
+    [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out int pquns);
     [DllImport("dwmapi.dll")] private static extern int DwmGetColorizationColor(out uint pcrColorization, out bool pfOpaqueBlend);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);

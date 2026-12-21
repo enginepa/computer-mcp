@@ -364,7 +364,7 @@ public sealed class OcrProvider : IOcrProvider
         try
         {
             using Graphics graphics = Graphics.FromImage(bitmap);
-            graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+            ScreenCapture.CopyFromScreenWithRetry(graphics, bounds);
             return bitmap;
         }
         catch

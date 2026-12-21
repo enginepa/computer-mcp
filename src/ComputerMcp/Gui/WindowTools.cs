@@ -65,6 +65,14 @@ public static class WindowTools
     [DllImport("user32.dll")]
     private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    private const int ASFW_ANY = -1;
+
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
@@ -92,6 +100,14 @@ public static class WindowTools
     internal sealed record WindowElevationInfo(string ProcessName, bool? IsElevated);
 
     public static long GetForegroundWindowHandle() => GetForegroundWindow().ToInt64();
+
+    public static string GetWindowClassName(long hwnd)
+    {
+        if (hwnd == 0) return string.Empty;
+        var sb = new StringBuilder(256);
+        int len = GetClassName(new IntPtr(hwnd), sb, sb.Capacity);
+        return len > 0 ? sb.ToString() : string.Empty;
+    }
 
     internal static WindowElevationInfo GetWindowElevationInfo(long hwnd)
     {
@@ -241,14 +257,16 @@ public static class WindowTools
                 attachedTarget = AttachThreadInput(currentThread, targetThread, true);
             }
 
+            AllowSetForegroundWindow(ASFW_ANY);
             BringWindowToTop(ptr);
-            ShowWindow(ptr, SW_SHOW);
+            ShowWindow(ptr, IsIconic(ptr) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(ptr);
 
             if (GetForegroundWindow() != ptr)
             {
                 SwitchToThisWindow(ptr, true);
                 Thread.Sleep(50);
+                ShowWindow(ptr, SW_RESTORE);
                 BringWindowToTop(ptr);
                 SetForegroundWindow(ptr);
             }

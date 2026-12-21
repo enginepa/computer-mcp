@@ -175,7 +175,7 @@ public static class ScreenCapture
         {
             try
             {
-                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                CopyFromScreenWithRetry(g, bounds);
             }
             catch (Win32Exception ex)
             {
@@ -265,4 +265,69 @@ public static class ScreenCapture
             }
         }
     }
+
+    internal static void CopyFromScreenWithRetry(Graphics g, Rectangle bounds)
+    {
+        try
+        {
+            g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+        catch (Win32Exception)
+        {
+            // Transient invalid handle during rapid window creation / foreground transition: retry once after 50ms.
+            Thread.Sleep(50);
+            g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+    }
+
+    /// <summary>
+    /// Computes a lightweight 64-bit grayscale difference hash (9x8 downsampled dHash) for L0 frame-change gating.
+    /// Returns null if the region cannot be sampled (e.g. during display mode change).
+    /// </summary>
+    internal static ulong? TryComputeRegionDHash(Rectangle bounds)
+    {
+        if (bounds.Width <= 0 || bounds.Height <= 0) return null;
+
+        try
+        {
+            using var raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(raw))
+            {
+                CopyFromScreenWithRetry(g, bounds);
+            }
+
+            using var small = new Bitmap(9, 8, PixelFormat.Format32bppArgb);
+            using (var sg = Graphics.FromImage(small))
+            {
+                sg.InterpolationMode = InterpolationMode.Bilinear;
+                sg.DrawImage(raw, 0, 0, 9, 8);
+            }
+
+            ulong hash = 0;
+            int bit = 0;
+            for (int y = 0; y < 8; y++)
+            {
+                for (int x = 0; x < 8; x++)
+                {
+                    Color c1 = small.GetPixel(x, y);
+                    Color c2 = small.GetPixel(x + 1, y);
+                    int l1 = (c1.R * 299 + c1.G * 587 + c1.B * 114) / 1000;
+                    int l2 = (c2.R * 299 + c2.G * 587 + c2.B * 114) / 1000;
+                    if (l1 > l2)
+                    {
+                        hash |= 1UL << bit;
+                    }
+                    bit++;
+                }
+            }
+
+            return hash;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static int HammingDistance(ulong a, ulong b) => System.Numerics.BitOperations.PopCount(a ^ b);
 }

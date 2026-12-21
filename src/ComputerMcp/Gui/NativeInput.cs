@@ -180,8 +180,9 @@ public static class NativeInput
         }
     }
 
-    public static void ClickMouse(int x, int y, string button = "left", int clicks = 1)
+    public static void ClickMouse(int x, int y, string button = "left", int clicks = 1, int holdMs = 35)
     {
+        int clampedHoldMs = Math.Clamp(holdMs, 0, 500);
         InputGuard.RunSerialized(() =>
         {
             try
@@ -200,13 +201,19 @@ public static class NativeInput
                 int count = Math.Clamp(clicks, 1, 3);
                 for (int i = 0; i < count; i++)
                 {
-                    var inputs = new INPUT[]
-                    {
-                        new() { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } },
-                        new() { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } },
-                    };
+                    var down = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
+                    var up = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
                     InputGuard.TrackMouseDown(buttonName);
-                    SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                    if (clampedHoldMs > 0)
+                    {
+                        SendInput(1, [down], Marshal.SizeOf<INPUT>());
+                        Thread.Sleep(clampedHoldMs);
+                        SendInput(1, [up], Marshal.SizeOf<INPUT>());
+                    }
+                    else
+                    {
+                        SendInput(2, [down, up], Marshal.SizeOf<INPUT>());
+                    }
                     InputGuard.TrackMouseUp(buttonName);
                     if (i < count - 1) Thread.Sleep(45);
                 }

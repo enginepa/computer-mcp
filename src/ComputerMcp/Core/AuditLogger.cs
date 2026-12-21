@@ -65,7 +65,10 @@ public sealed class AuditLogger
         string? tier = null,
         string? captureMode = null,
         string? error = null,
-        string? originOverride = null)
+        string? originOverride = null,
+        int? estInTokens = null,
+        int? estOutTokens = null,
+        int? estImgTokens = null)
     {
         WriteRecord(new
         {
@@ -81,6 +84,9 @@ public sealed class AuditLogger
             captureMode,
             elapsedMs,
             ok,
+            estInTokens,
+            estOutTokens,
+            estImgTokens,
             error = TruncateString(error, 400),
             arguments = SanitizeArgs(arguments),
         });

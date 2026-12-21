@@ -80,13 +80,16 @@ public static class Program
             ["method"] = "tools/list",
         }).GetAwaiter().GetResult();
 
-        int toolCount = listResp?["result"]?["tools"] is JsonArray arr ? arr.Count : 0;
+        JsonArray? toolsArr = listResp?["result"]?["tools"] as JsonArray;
+        int toolCount = toolsArr?.Count ?? 0;
+        var schemaTokens = TokenEstimator.AnalyzeToolSchemas(toolsArr, topN: 8);
         var probe = new
         {
             status = "ok",
             version = "1.1.0",
             runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
             toolCount,
+            schemaTokens,
             cli = new
             {
                 gitBash = ProcessJobManager.ResolveGitBashPath(),

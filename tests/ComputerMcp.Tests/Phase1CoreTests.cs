@@ -55,7 +55,8 @@ public sealed class Phase1CoreTests : IDisposable
         var tools = list!["result"]!["tools"]!.AsArray();
         var names = tools.Select(t => t!["name"]!.GetValue<string>()).ToHashSet();
 
-        Assert.Equal(24, names.Count);
+        Assert.Equal(25, names.Count);
+        Assert.Contains("annotate_screen", names);
         Assert.Contains("run_cmd", names);
         Assert.Contains("wait_for_ui", names);
         Assert.Contains("dispatch_worker", names);

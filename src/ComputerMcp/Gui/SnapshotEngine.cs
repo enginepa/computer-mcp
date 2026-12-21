@@ -19,6 +19,7 @@ public static class SnapshotErrorCodes
     public const string DesktopUnavailable = "ERR_DESKTOP_UNAVAILABLE";
     public const string ElevatedWindow = "ERR_ELEVATED_WINDOW";
     public const string UserControl = "ERR_USER_CONTROL";
+    public const string UserAborted = "ERR_USER_ABORTED";
 }
 
 public sealed class SnapshotException : Exception
@@ -92,6 +93,10 @@ public sealed class SnapshotSession
     public required string OcrStatus { get; init; }
     public string OcrTrigger { get; init; } = "skipped";
     public string Tier { get; init; } = "L1_UIA";
+    public string DecisionPath { get; init; } = "L1_UIA";
+    public string Status { get; init; } = "ok";
+    public ulong? VisualHash { get; init; }
+    public string? UiaDigest { get; init; }
     public required IReadOnlyList<SnapshotElement> OrderedElements { get; init; }
     public required Dictionary<string, SnapshotElement> Elements { get; init; }
     internal Dictionary<string, IUiaNode> UiaNodes { get; init; } = new(StringComparer.OrdinalIgnoreCase);
@@ -112,6 +117,8 @@ public sealed class SnapshotOptions
     public int MinUiaNodes { get; init; } = 8;
     public bool DiffFromLast { get; init; }
     public bool RootWebAreaOnly { get; init; }
+    public bool SkipIfUnchanged { get; init; }
+    public bool ForceRefresh { get; init; }
     public Rectangle? OcrRegion { get; init; }
 
     internal SnapshotOptions Normalize() => new()
@@ -126,6 +133,8 @@ public sealed class SnapshotOptions
         MinUiaNodes = Math.Clamp(MinUiaNodes, 0, 2000),
         DiffFromLast = DiffFromLast,
         RootWebAreaOnly = RootWebAreaOnly,
+        SkipIfUnchanged = SkipIfUnchanged,
+        ForceRefresh = ForceRefresh,
         OcrRegion = OcrRegion,
     };
 
@@ -192,12 +201,22 @@ public sealed class SnapshotEngine
     private readonly IWindowResolver _windowResolver;
     private readonly Func<DateTime> _utcNow;
     private readonly Func<long> _monotonicMs;
+    private readonly StrategyCache _strategyCache;
+    private readonly Func<Rectangle, ulong?>? _dhashProvider;
     private long _snapshotCounter;
 
     public SnapshotSession? LastSession { get; private set; }
+    public StrategyCache StrategyCache => _strategyCache;
 
     public SnapshotEngine()
-        : this(new AutomationUiaTreeReader(), new OcrProvider(), new Win32WindowResolver(), null, null)
+        : this(
+            new AutomationUiaTreeReader(),
+            new OcrProvider(),
+            new Win32WindowResolver(),
+            null,
+            null,
+            new StrategyCache(),
+            DefaultDHashProvider)
     {
     }
 
@@ -206,14 +225,21 @@ public sealed class SnapshotEngine
         IOcrProvider ocrProvider,
         IWindowResolver windowResolver,
         Func<DateTime>? utcNow = null,
-        Func<long>? monotonicMs = null)
+        Func<long>? monotonicMs = null,
+        StrategyCache? strategyCache = null,
+        Func<Rectangle, ulong?>? dhashProvider = null)
     {
         _uiaReader = uiaReader ?? throw new ArgumentNullException(nameof(uiaReader));
         _ocrProvider = ocrProvider ?? throw new ArgumentNullException(nameof(ocrProvider));
         _windowResolver = windowResolver ?? throw new ArgumentNullException(nameof(windowResolver));
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _monotonicMs = monotonicMs ?? DefaultMonotonicMs;
+        _strategyCache = strategyCache ?? new StrategyCache();
+        _dhashProvider = dhashProvider;
     }
+
+    private static ulong? DefaultDHashProvider(Rectangle bounds) =>
+        ScreenCapture.TryComputeRegionDHash(bounds);
 
     public string GetSnapshot(SnapshotOptions? options = null)
     {
@@ -223,9 +249,82 @@ public sealed class SnapshotEngine
         DateTime now = _utcNow();
         long startMs = _monotonicMs();
 
+        var pathSteps = new List<string>(4);
+        ulong? currentDHash = null;
+        if (_dhashProvider is not null && !target.ClientBounds.IsEmpty)
+        {
+            try { currentDHash = _dhashProvider(target.ClientBounds); } catch { currentDHash = null; }
+        }
+
+        bool canShortCircuit = opts.SkipIfUnchanged &&
+                               !opts.ForceRefresh &&
+                               previous is not null &&
+                               previous.Hwnd == target.Hwnd &&
+                               now - previous.CreatedAtUtc <= DiffMaxAge;
+
+        if (canShortCircuit &&
+            currentDHash.HasValue &&
+            previous!.VisualHash.HasValue &&
+            ScreenCapture.HammingDistance(currentDHash.Value, previous.VisualHash.Value) <= 3)
+        {
+            string hwndHex = (previous.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
+            string dpiText = previous.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
+            return $"# snapshotId={previous.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(previous.WindowTitle)}\" dpi={dpiText} uia={previous.UiaCount} ocr={previous.OcrCount} truncated={(previous.Truncated ? "true" : "false")} ocrStatus={previous.OcrStatus} tier={previous.Tier} ocrTrigger={previous.OcrTrigger} status=unchanged decisionPath=L0(unchanged)";
+        }
+
+        if (opts.SkipIfUnchanged && !opts.ForceRefresh)
+        {
+            pathSteps.Add("L0(changed)");
+        }
+        else if (opts.ForceRefresh)
+        {
+            pathSteps.Add("L0(force)");
+        }
+
         var uiaElements = new List<SnapshotElement>();
         var uiaNodes = new Dictionary<string, IUiaNode>(StringComparer.OrdinalIgnoreCase);
-        bool truncated = CollectUia(target.Hwnd, opts, startMs, uiaElements, uiaNodes);
+        bool truncated = false;
+        bool uiaFailed = false;
+        try
+        {
+            truncated = CollectUia(target.Hwnd, opts, startMs, uiaElements, uiaNodes);
+            pathSteps.Add("L1_UIA");
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or Win32Exception)
+        {
+            // Fullscreen WM_DISPLAYCHANGE / transient UIA error: degrade gracefully to OCR fallback
+            uiaFailed = true;
+            pathSteps.Add("L1_UIA(degraded)");
+        }
+
+        string uiaDigest = ComputeUiaDigest(uiaElements);
+        if (canShortCircuit &&
+            !currentDHash.HasValue &&
+            !uiaFailed &&
+            previous!.OcrCount == 0 &&
+            string.Equals(previous.UiaDigest, uiaDigest, StringComparison.Ordinal))
+        {
+            string hwndHex = (previous.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
+            string dpiText = previous.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
+            return $"# snapshotId={previous.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(previous.WindowTitle)}\" dpi={dpiText} uia={previous.UiaCount} ocr={previous.OcrCount} truncated={(previous.Truncated ? "true" : "false")} ocrStatus={previous.OcrStatus} tier={previous.Tier} ocrTrigger={previous.OcrTrigger} status=unchanged decisionPath=L0(unchanged)";
+        }
+
+        string? procName = null;
+        string? winClass = null;
+        if (target.Hwnd != 0 && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                var elev = WindowTools.GetWindowElevationInfo(target.Hwnd);
+                procName = elev.ProcessName;
+                winClass = WindowTools.GetWindowClassName(target.Hwnd);
+            }
+            catch { }
+        }
+
+        string? cachedOcrHint = (opts.OcrMode == "auto" && !opts.ForceRefresh && !string.IsNullOrEmpty(procName))
+            ? _strategyCache.RecommendOcrMode(procName, winClass)
+            : null;
 
         string ocrStatus;
         string ocrTrigger;
@@ -242,26 +341,43 @@ public sealed class SnapshotEngine
         {
             ocrTrigger = hasExplicitRegion ? "region" : "forced";
             ocrStatus = RunOcrAndMerge(hasExplicitRegion ? opts.OcrRegion!.Value : target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add($"L2_OCR({ocrTrigger})");
         }
         else if (hasExplicitRegion)
         {
             ocrTrigger = "region";
             ocrStatus = RunOcrAndMerge(opts.OcrRegion!.Value, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add("L2_OCR(region)");
+        }
+        else if (uiaFailed)
+        {
+            ocrTrigger = "uia_degraded";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add("L2_OCR(uia_degraded)");
+        }
+        else if (string.Equals(cachedOcrHint, "force", StringComparison.Ordinal))
+        {
+            ocrTrigger = "cache_hint";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add("L2_OCR(cache_hint)");
         }
         else if (meaningfulUiaNodes < opts.MinUiaNodes)
         {
             ocrTrigger = "low_uia";
             ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add("L2_OCR(low_uia)");
         }
         else if (truncated && meaningfulUiaNodes < opts.MinUiaNodes * 2)
         {
             ocrTrigger = "truncated_sparse";
             ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add("L2_OCR(truncated_sparse)");
         }
         else if (DetectInteriorUiaVoid(target.ClientBounds, uiaElements))
         {
             ocrTrigger = "void_fallback";
             ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, opts.MaxOcrElements, uiaElements, ocrElements, ref truncated);
+            pathSteps.Add("L2_OCR(void_fallback)");
         }
         else
         {
@@ -271,13 +387,21 @@ public sealed class SnapshotEngine
 
         string tier = ocrElements.Count > 0
             ? (uiaElements.Count > 0 ? "L2_UIA_OCR" : "L2_OCR")
-            : (ocrTrigger is "forced" or "region" or "low_uia" or "truncated_sparse" or "void_fallback" && ocrStatus == OcrProvider.StatusOk
+            : (ocrTrigger is "forced" or "region" or "low_uia" or "truncated_sparse" or "void_fallback" or "cache_hint" or "uia_degraded" && ocrStatus == OcrProvider.StatusOk
                 ? "L2_UIA_OCR"
                 : "L1_UIA");
+
+        string decisionPath = string.Join("->", pathSteps);
 
         var ordered = new List<SnapshotElement>(uiaElements.Count + ocrElements.Count);
         ordered.AddRange(uiaElements);
         ordered.AddRange(ocrElements);
+
+        if (!string.IsNullOrEmpty(procName))
+        {
+            long elapsedMs = Math.Max(0, _monotonicMs() - startMs);
+            _strategyCache.RecordOutcome(procName, winClass, tier, ordered.Count > 0, elapsedMs, ordered.Count);
+        }
 
         var lookup = new Dictionary<string, SnapshotElement>(StringComparer.OrdinalIgnoreCase);
         foreach (SnapshotElement element in ordered)
@@ -299,6 +423,10 @@ public sealed class SnapshotEngine
             OcrStatus = ocrStatus,
             OcrTrigger = ocrTrigger,
             Tier = tier,
+            DecisionPath = decisionPath,
+            Status = "ok",
+            VisualHash = currentDHash,
+            UiaDigest = uiaDigest,
             OrderedElements = ordered,
             Elements = lookup,
             UiaNodes = uiaNodes,
@@ -318,6 +446,20 @@ public sealed class SnapshotEngine
         return canDiff
             ? FormatDiff(previous!, session)
             : FormatFull(session, " mode=full_fallback");
+    }
+
+    private static string ComputeUiaDigest(IReadOnlyList<SnapshotElement> elements)
+    {
+        var sb = new StringBuilder(elements.Count * 24);
+        sb.Append(elements.Count).Append('|');
+        int limit = Math.Min(elements.Count, 120);
+        for (int i = 0; i < limit; i++)
+        {
+            var e = elements[i];
+            sb.Append(e.Role).Append(':').Append(e.Name).Append(':').Append(e.Value)
+              .Append('@').Append(e.X).Append(',').Append(e.Y).Append(';');
+        }
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..16];
     }
 
     public SnapshotElement ResolveElement(string elementId, string? snapshotId = null)
@@ -691,7 +833,7 @@ public sealed class SnapshotEngine
         string hwndHex = (session.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
         string dpiText = session.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
         string truncatedText = session.Truncated ? "true" : "false";
-        return $"# snapshotId={session.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(session.WindowTitle)}\" dpi={dpiText} uia={session.UiaCount} ocr={session.OcrCount} truncated={truncatedText} ocrStatus={session.OcrStatus} tier={session.Tier} ocrTrigger={session.OcrTrigger}{modeSuffix}";
+        return $"# snapshotId={session.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(session.WindowTitle)}\" dpi={dpiText} uia={session.UiaCount} ocr={session.OcrCount} truncated={truncatedText} ocrStatus={session.OcrStatus} tier={session.Tier} ocrTrigger={session.OcrTrigger} decisionPath={session.DecisionPath}{modeSuffix}";
     }
 
     internal static string FormatElementLine(SnapshotElement element)

@@ -23,6 +23,7 @@ public sealed class McpGatewayHost
     private readonly GatewayConfig _config;
     private readonly OAuthStore _oauth;
     private readonly AuditLogger _auditLogger;
+    private readonly TokenMetricsCollector _tokenMetrics;
     private readonly McpServer _computerServer;
     private readonly Dictionary<string, IMcpUpstream> _upstreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
@@ -39,6 +40,7 @@ public sealed class McpGatewayHost
         _config = config;
         _oauth = new OAuthStore(config.DataDir, password, staticBearerToken);
         _auditLogger = new AuditLogger(config.AuditLogPath, serverId: "computer-mcp", origin: "remote");
+        _tokenMetrics = new TokenMetricsCollector(Path.Combine(config.DataDir, "token-usage.jsonl"));
 
         foreach (var route in config.Routes.Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Path)))
         {
@@ -50,7 +52,7 @@ public sealed class McpGatewayHost
                 : new StdioUpstreamHost(route, upAudit);
         }
 
-        _computerServer = new McpServer(auditLogger: _auditLogger, upstreams: _upstreams);
+        _computerServer = new McpServer(auditLogger: _auditLogger, upstreams: _upstreams, tokenMetrics: _tokenMetrics);
     }
 
     public WebApplication BuildWebApplication()
@@ -152,6 +154,12 @@ public sealed class McpGatewayHost
                     u.LastError,
                 }).ToArray(),
             });
+        });
+
+        app.MapGet("/metrics/tokens", (HttpContext ctx) =>
+        {
+            if (!AuthorizeOrChallenge(ctx, _config.ComputerRoutePath)) return Results.Empty;
+            return Results.Json(_tokenMetrics.GetSnapshot());
         });
 
         // 2. Unified Root OAuth 2.1 + PKCE S256 + DCR + RFC 9728 discovery
@@ -425,9 +433,29 @@ public sealed class McpGatewayHost
                 return;
             }
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             JsonObject? resp = isInProcessComputer
                 ? await _computerServer.HandleMessageAsync(msg, sessionId: sessionId, origin: "remote")
                 : await upstream!.ForwardAsync(msg, ctx.RequestAborted);
+            sw.Stop();
+
+            if (!isInProcessComputer && resp is not null)
+            {
+                string method = msg["method"]?.GetValue<string>() ?? string.Empty;
+                if (method == "tools/list" && resp["result"]?["tools"] is JsonArray upTools)
+                {
+                    _tokenMetrics.RecordRouteSchema(routePath, upTools);
+                }
+                else if (method == "tools/call")
+                {
+                    JsonObject? callParams = msg["params"] as JsonObject;
+                    string toolName = callParams?["name"]?.GetValue<string>() ?? "unknown";
+                    int inTok = TokenEstimator.EstimateTextTokens(toolName) + TokenEstimator.EstimateJsonTokens(callParams?["arguments"]);
+                    var (outTextTok, outImgTok) = TokenEstimator.EstimateMcpResponseTokens(resp);
+                    bool ok = resp["error"] is null && resp["result"]?["isError"]?.GetValue<bool>() != true;
+                    _tokenMetrics.RecordToolCall(routePath, toolName, sessionId, "remote", sw.ElapsedMilliseconds, ok, inTok, outTextTok, outImgTok);
+                }
+            }
 
             if (resp is null)
             {

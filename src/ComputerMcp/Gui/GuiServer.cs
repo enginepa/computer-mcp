@@ -29,6 +29,7 @@ public sealed class GuiServer
         "list_windows",
         "get_ui_elements",
         "wait_for_ui",
+        "annotate_screen",
     };
 
     private static readonly HashSet<string> MutatingTools = new(StringComparer.Ordinal)
@@ -70,7 +71,7 @@ public sealed class GuiServer
     private readonly SnapshotEngine _snapshotEngine;
     private readonly AuditLogger _auditLogger;
     private readonly Func<long> _getForegroundWindow;
-    private readonly Action<int, int, string, int> _clickMouse;
+    private readonly Action<int, int, string, int, int> _clickMouseWithHold;
     private readonly Action<string, int> _typeText;
     private readonly Action<string, string, int, int> _typeTextWithMode;
     private readonly Action<IReadOnlyList<string>> _pressHotkey;
@@ -82,6 +83,7 @@ public sealed class GuiServer
     private readonly Action<bool> _ensureUserIdle;
     private readonly Action _pulseOverlay;
     private readonly Action _markAgentInput;
+    private readonly bool _isMockedInput;
 
     public GuiServer()
         : this(new SnapshotEngine())
@@ -106,10 +108,13 @@ public sealed class GuiServer
         Action? markAgentInput = null)
     {
         bool isMockedInput = clickMouse is not null || typeText is not null || typeTextWithMode is not null || pressHotkey is not null;
+        _isMockedInput = isMockedInput;
         _snapshotEngine = snapshotEngine ?? throw new ArgumentNullException(nameof(snapshotEngine));
         _auditLogger = auditLogger ?? new AuditLogger();
         _getForegroundWindow = getForegroundWindow ?? WindowTools.GetForegroundWindowHandle;
-        _clickMouse = clickMouse ?? ((x, y, button, clicks) => NativeInput.ClickMouse(x, y, button, clicks));
+        _clickMouseWithHold = clickMouse is not null
+            ? (x, y, button, clicks, _) => clickMouse(x, y, button, clicks)
+            : (x, y, button, clicks, holdMs) => NativeInput.ClickMouse(x, y, button, clicks, holdMs);
         _typeText = typeText ?? ((text, delayMs) => NativeInput.TypeUnicodeText(text, delayMs));
         _typeTextWithMode = typeTextWithMode ?? ((text, mode, delayMs, settleMs) =>
         {
@@ -267,6 +272,7 @@ public sealed class GuiServer
                 "wait_ms" => HandleWait(args),
                 "wait_for_ui" => HandleWaitForUi(args),
                 "run_steps" => HandleRunSteps(args),
+                "annotate_screen" => HandleAnnotateScreen(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
 
@@ -394,6 +400,8 @@ public sealed class GuiServer
             MinUiaNodes = GetInt(args, "minUiaNodes", 8),
             DiffFromLast = GetBool(args, "diffFromLast", false),
             RootWebAreaOnly = GetBool(args, "rootWebAreaOnly", false),
+            SkipIfUnchanged = GetBool(args, "skipIfUnchanged", false),
+            ForceRefresh = GetBool(args, "forceRefresh", false),
             OcrRegion = region is null ? null : new Rectangle(region.X, region.Y, region.Width, region.Height),
         };
 
@@ -599,7 +607,8 @@ public sealed class GuiServer
 
             try
             {
-                _clickMouse(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1);
+                int holdMs = Math.Clamp(GetInt(args, "holdMs", 35), 0, 500);
+                _clickMouseWithHold(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1, holdMs);
                 _markAgentInput();
             }
             finally
@@ -691,7 +700,7 @@ public sealed class GuiServer
 
             try
             {
-                _clickMouse(element.CenterX, element.CenterY, "left", 1);
+                _clickMouseWithHold(element.CenterX, element.CenterY, "left", 1, 35);
                 Thread.Sleep(50);
 
                 if (clearFirst)
@@ -886,6 +895,7 @@ public sealed class GuiServer
         int y = RequireInt(args, "y");
         string button = GetString(args, "button") ?? "left";
         int clicks = GetInt(args, "clicks", 1);
+        int holdMs = Math.Clamp(GetInt(args, "holdMs", 35), 0, 500);
         bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
         int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
         int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
@@ -894,7 +904,7 @@ public sealed class GuiServer
             ? _capturePatch(x, y, verifyRadius)
             : null;
 
-        _clickMouse(x, y, button, clicks);
+        _clickMouseWithHold(x, y, button, clicks, holdMs);
         _markAgentInput();
 
         object? visualCheck = null;
@@ -993,6 +1003,52 @@ public sealed class GuiServer
         return TextResult(new { waitedMs = ms });
     }
 
+    private object HandleAnnotateScreen(JsonObject args)
+    {
+        bool clear = GetBool(args, "clear", false);
+        if (clear)
+        {
+            CoachOverlay.Clear();
+            return TextResult(new { cleared = true });
+        }
+
+        int durationMs = Math.Clamp(GetInt(args, "durationMs", 2500), 150, 15000);
+        var items = new List<ScreenAnnotation>();
+
+        if (args["annotations"] is JsonArray arr)
+        {
+            foreach (JsonNode? node in arr)
+            {
+                if (node is not JsonObject obj) continue;
+                string shape = GetString(obj, "shape") ?? "box";
+                int x = RequireInt(obj, "x");
+                int y = RequireInt(obj, "y");
+                int w = GetInt(obj, "width", 40);
+                int h = GetInt(obj, "height", 40);
+                string? label = GetString(obj, "label");
+                string? color = GetString(obj, "color");
+                items.Add(new ScreenAnnotation(shape, x, y, w, h, label, color));
+            }
+        }
+        else if (GetString(args, "elementId") is string elId && !string.IsNullOrWhiteSpace(elId))
+        {
+            SnapshotElement el = _snapshotEngine.ResolveElement(elId, GetString(args, "snapshotId"));
+            items.Add(new ScreenAnnotation(
+                GetString(args, "shape") ?? "box",
+                el.X, el.Y, Math.Max(16, el.Width), Math.Max(16, el.Height),
+                GetString(args, "label") ?? el.Name,
+                GetString(args, "color")));
+        }
+
+        if (items.Count == 0)
+        {
+            throw new ArgumentException("annotate_screen 需要提供 annotations 数组、elementId 或 clear=true");
+        }
+
+        bool shown = _isMockedInput || CoachOverlay.ShowAnnotations(items, durationMs);
+        return TextResult(new { shown, count = items.Count, durationMs });
+    }
+
     private object HandleWaitForUi(JsonObject args)
     {
         string? windowTitleContains = GetString(args, "windowTitleContains");
@@ -1001,26 +1057,47 @@ public sealed class GuiServer
         string? elementRole = GetString(args, "elementRole");
         long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
         string? windowTitle = GetString(args, "windowTitle");
+        int visualStableMs = Math.Clamp(GetInt(args, "visualStableMs", 0), 0, 10000);
+        bool regionChanged = GetBool(args, "regionChanged", false);
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
         string state = (GetString(args, "state") ?? "appeared").Trim().ToLowerInvariant();
         if (state is not ("appeared" or "disappeared"))
         {
             throw new ArgumentException($"wait_for_ui state 仅支持 appeared 或 disappeared，收到: '{state}'");
         }
 
+        bool hasVisualCondition = visualStableMs > 0 || regionChanged;
         bool hasCondition = !string.IsNullOrWhiteSpace(windowTitleContains)
             || !string.IsNullOrWhiteSpace(foregroundTitleContains)
-            || !string.IsNullOrWhiteSpace(elementNameContains);
+            || !string.IsNullOrWhiteSpace(elementNameContains)
+            || hasVisualCondition;
         if (!hasCondition)
         {
-            throw new ArgumentException("wait_for_ui 至少需要提供 windowTitleContains、foregroundTitleContains 或 elementNameContains 之一");
+            throw new ArgumentException("wait_for_ui 至少需要提供 windowTitleContains、foregroundTitleContains、elementNameContains、visualStableMs 或 regionChanged 之一");
         }
 
         int timeoutMs = Math.Clamp(GetInt(args, "timeoutMs", 8000), 200, 30000);
-        int pollIntervalMs = Math.Clamp(GetInt(args, "pollIntervalMs", 200), 50, 2000);
+        int pollIntervalMs = Math.Clamp(GetInt(args, "pollIntervalMs", hasVisualCondition ? 50 : 200), 50, 2000);
 
+        Rectangle visualRect = region is not null
+            ? new Rectangle(region.X, region.Y, region.Width, region.Height)
+            : System.Windows.Forms.SystemInformation.VirtualScreen;
+
+        ulong? baselineHash = null;
+        ulong? lastHash = null;
+        long stableSinceMs = -1;
+        if (hasVisualCondition && ScreenCapture.TryComputeRegionDHash(visualRect) is ulong initHash)
+        {
+            baselineHash = initHash;
+            lastHash = initHash;
+        }
+
+        using var emergencyStop = _isMockedInput ? null : new EmergencyStopScope();
         var sw = Stopwatch.StartNew();
         while (true)
         {
+            emergencyStop?.ThrowIfAborted();
+
             bool allMatched = true;
             WindowTools.WindowItem? matchedWindow = null;
             SnapshotElement? matchedElement = null;
@@ -1064,6 +1141,48 @@ public sealed class GuiServer
                 else matchedElement = foundEl;
             }
 
+            if (allMatched && hasVisualCondition)
+            {
+                if (ScreenCapture.TryComputeRegionDHash(visualRect) is ulong curHash)
+                {
+                    if (regionChanged)
+                    {
+                        if (!baselineHash.HasValue)
+                        {
+                            baselineHash = curHash;
+                            allMatched = false;
+                        }
+                        else if (ScreenCapture.HammingDistance(baselineHash.Value, curHash) <= 3)
+                        {
+                            allMatched = false;
+                        }
+                    }
+
+                    if (allMatched && visualStableMs > 0)
+                    {
+                        if (lastHash.HasValue && ScreenCapture.HammingDistance(lastHash.Value, curHash) <= 2)
+                        {
+                            if (stableSinceMs < 0) stableSinceMs = sw.ElapsedMilliseconds;
+                            if (sw.ElapsedMilliseconds - stableSinceMs < visualStableMs)
+                            {
+                                allMatched = false;
+                            }
+                        }
+                        else
+                        {
+                            stableSinceMs = -1;
+                            allMatched = false;
+                        }
+                    }
+
+                    lastHash = curHash;
+                }
+                else
+                {
+                    allMatched = false;
+                }
+            }
+
             if (allMatched)
             {
                 sw.Stop();
@@ -1072,6 +1191,8 @@ public sealed class GuiServer
                     matched = true,
                     state,
                     elapsedMs = sw.ElapsedMilliseconds,
+                    visualStableMs = visualStableMs > 0 ? visualStableMs : (int?)null,
+                    regionChanged = regionChanged ? true : (bool?)null,
                     window = matchedWindow is null ? null : new { hwnd = matchedWindow.Hwnd, title = matchedWindow.Title, processName = matchedWindow.ProcessName },
                     element = matchedElement is null ? null : new
                     {
@@ -1088,7 +1209,7 @@ public sealed class GuiServer
             if (remaining <= 0)
             {
                 throw new TimeoutException(
-                    $"wait_for_ui 等待超时 ({timeoutMs}ms): state={state}, windowTitleContains={windowTitleContains ?? "-"}, foregroundTitleContains={foregroundTitleContains ?? "-"}, elementNameContains={elementNameContains ?? "-"}");
+                    $"wait_for_ui 等待超时 ({timeoutMs}ms): state={state}, windowTitleContains={windowTitleContains ?? "-"}, foregroundTitleContains={foregroundTitleContains ?? "-"}, elementNameContains={elementNameContains ?? "-"}, visualStableMs={visualStableMs}, regionChanged={regionChanged}");
             }
 
             _sleepMs((int)Math.Min(pollIntervalMs, remaining));
@@ -1157,13 +1278,33 @@ public sealed class GuiServer
         var stepResults = new List<object>(parsedSteps.Count);
         int completedSteps = 0;
         int? failedIndex = null;
+        using var emergencyStop = _isMockedInput ? null : new EmergencyStopScope();
 
         for (int i = 0; i < parsedSteps.Count; i++)
         {
             var (action, stepArgs) = parsedSteps[i];
+            if (emergencyStop is { WasTriggered: true })
+            {
+                failedIndex ??= i;
+                stepResults.Add(new
+                {
+                    index = i,
+                    action,
+                    ok = false,
+                    elapsedMs = 0L,
+                    errorCode = SnapshotErrorCodes.UserAborted,
+                    error = $"{SnapshotErrorCodes.UserAborted}: 用户双击 Esc 触发紧急中断，已中止后续步骤。",
+                });
+                break;
+            }
+
             var stepSw = Stopwatch.StartNew();
             try
             {
+                if (!_isMockedInput)
+                {
+                    TryFlashStepReticle(action, stepArgs);
+                }
                 object stepOut = ExecuteBatchStep(action, stepArgs);
                 stepSw.Stop();
                 completedSteps++;
@@ -1237,6 +1378,30 @@ public sealed class GuiServer
         return allOk
             ? new { content = contentBlocks }
             : new { isError = true, content = contentBlocks };
+    }
+
+    private void TryFlashStepReticle(string action, JsonObject stepArgs)
+    {
+        try
+        {
+            if (action == "mouse_click" && GetIntNullable(stepArgs, "x") is int cx && GetIntNullable(stepArgs, "y") is int cy)
+            {
+                CoachOverlay.FlashReticle(cx, cy, "click");
+            }
+            else if (action == "mouse_drag" && GetIntNullable(stepArgs, "startX") is int sx && GetIntNullable(stepArgs, "startY") is int sy)
+            {
+                CoachOverlay.FlashReticle(sx, sy, "drag");
+            }
+            else if (action == "click_element" && GetString(stepArgs, "elementId") is string elId)
+            {
+                SnapshotElement el = _snapshotEngine.ResolveElement(elId, GetString(stepArgs, "snapshotId"));
+                CoachOverlay.FlashReticle(el.CenterX, el.CenterY, el.Id);
+            }
+        }
+        catch
+        {
+            // Never block step execution for overlay rendering
+        }
     }
 
     private object ExecuteBatchStep(string action, JsonObject stepArgs) => action switch
@@ -1464,6 +1629,8 @@ public sealed class GuiServer
                     minUiaNodes = new { type = "integer", @default = 8, description = "auto 模式触发 OCR 的 UIA 有效节点阈值（默认 8）。" },
                     diffFromLast = new { type = "boolean", @default = false, description = "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 差异。" },
                     rootWebAreaOnly = new { type = "boolean", @default = false, description = "为 true 时若窗口存在 UIA Document 网页内容根节点，则从该节点开始遍历，自动跳过浏览器标签栏与地址栏。" },
+                    skipIfUnchanged = new { type = "boolean", @default = false, description = "L0 变更门控：为 true 且窗口画面/UIA 无实质变化时直接返回极短 unchanged 响应，跳过全量遍历。" },
+                    forceRefresh = new { type = "boolean", @default = false, description = "为 true 时跳过 L0 变更门控与策略缓存，强制全量重新采集。" },
                     region = new
                     {
                         type = "object",
@@ -1583,6 +1750,7 @@ public sealed class GuiServer
                     y = new { type = "integer" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
                     clicks = new { type = "integer", description = "点击次数 1-3（默认 1，双击填 2）。" },
+                    holdMs = new { type = "integer", @default = 35, description = "按下到抬起驻留毫秒数 0-500（默认 35ms，适配高刷/游戏窗口帧采样）。" },
                     verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
                     verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
                     verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" },
@@ -1675,6 +1843,7 @@ public sealed class GuiServer
                     snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" }, @default = "left" },
                     doubleClick = new { type = "boolean", @default = false },
+                    holdMs = new { type = "integer", @default = 35, description = "按下到抬起驻留毫秒数 0-500（默认 35ms）。" },
                     autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
                     preferBackground = new { type = "boolean", @default = false, description = "为 true 时优先通过 UIA Pattern 后台直操（不移动鼠标、不抢焦点），不支持时自动降级 SendInput。" },
                     force = new { type = "boolean", @default = false, description = "为 true 时跳过人机防抢键鼠保护（ERR_USER_CONTROL）。" },
@@ -1780,8 +1949,62 @@ public sealed class GuiServer
                     windowHandle = new { type = new[] { "integer", "string" }, description = "搭配 elementNameContains 指定目标窗口 HWND。" },
                     windowTitle = new { type = "string", description = "搭配 elementNameContains 按标题子串指定目标窗口。" },
                     state = new { type = "string", @enum = new[] { "appeared", "disappeared" }, @default = "appeared", description = "等待出现 (appeared) 或消失 (disappeared)，默认 appeared。" },
+                    visualStableMs = new { type = "integer", @default = 0, description = "等待目标区域像素哈希持续稳定至少指定毫秒数（0-10000，用于动画/加载完成检测）。" },
+                    regionChanged = new { type = "boolean", @default = false, description = "为 true 时等待指定区域（或全屏）相对初始画面发生像素变化。" },
+                    region = new
+                    {
+                        type = "object",
+                        description = "搭配 visualStableMs / regionChanged 的监测区域 {x, y, width, height}。",
+                        properties = new
+                        {
+                            x = new { type = "integer" },
+                            y = new { type = "integer" },
+                            width = new { type = "integer" },
+                            height = new { type = "integer" }
+                        },
+                        required = new[] { "x", "y", "width", "height" }
+                    },
                     timeoutMs = new { type = "integer", @default = 8000, description = "超时毫秒数 200-30000（默认 8000）。" },
                     pollIntervalMs = new { type = "integer", @default = 200, description = "轮询间隔毫秒数 50-2000（默认 200）。" }
+                }
+            }
+        },
+        new
+        {
+            name = "annotate_screen",
+            description = "透明点击穿透 Coach Overlay：在屏幕上高亮绘制框选/圆圈/准星与标签用于可视化引导（不抢焦点、遇独占全屏自动让路）。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    clear = new { type = "boolean", @default = false, description = "为 true 时立即清除所有标注。" },
+                    durationMs = new { type = "integer", @default = 2500, description = "自动消失毫秒数 150-15000（默认 2500）。" },
+                    elementId = new { type = "string", description = "可选：直接高亮当前快照中的元素短 ID。" },
+                    snapshotId = new { type = "string", description = "可选：搭配 elementId 校验快照版本。" },
+                    shape = new { type = "string", @enum = new[] { "box", "circle", "reticle" }, @default = "box" },
+                    label = new { type = "string", description = "可选文本标签。" },
+                    color = new { type = "string", description = "可选十六进制颜色（如 #00D2FF）。" },
+                    annotations = new
+                    {
+                        type = "array",
+                        description = "批量标注列表，每项包含 {shape?, x, y, width?, height?, label?, color?}。",
+                        items = new
+                        {
+                            type = "object",
+                            required = new[] { "x", "y" },
+                            properties = new
+                            {
+                                shape = new { type = "string", @enum = new[] { "box", "circle", "reticle" } },
+                                x = new { type = "integer" },
+                                y = new { type = "integer" },
+                                width = new { type = "integer" },
+                                height = new { type = "integer" },
+                                label = new { type = "string" },
+                                color = new { type = "string" }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -1828,6 +2051,7 @@ public sealed class GuiServer
                                 snapshotId = new { type = "string", description = "click_element / type_into_element: 可选快照版本号。" },
                                 button = new { type = "string", @enum = new[] { "left", "right", "middle" }, description = "click_element / mouse_click / mouse_drag: 鼠标按键（默认 left）。" },
                                 doubleClick = new { type = "boolean", description = "click_element / mouse_click: 是否双击。" },
+                                holdMs = new { type = "integer", description = "click_element / mouse_click: 按下驻留毫秒数 0-500（默认 35）。" },
                                 autoRefocus = new { type = "boolean", description = "click_element / type_into_element: 前台窗口变化时自动置前重试。" },
                                 verifyVisualChange = new { type = "boolean", description = "click_element / mouse_click: 是否校验点击前后像素变化。" },
                                 x = new { type = "integer", description = "mouse_click / mouse_scroll: 物理像素 X 坐标。" },

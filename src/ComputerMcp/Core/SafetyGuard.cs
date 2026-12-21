@@ -1,11 +1,21 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
 namespace ComputerMcp.Core;
 
-public sealed record SafetyCheckResult(bool Allowed, string? Code = null, string? Reason = null, string? Alternative = null)
+public sealed record SafetyCheckResult(
+    bool Allowed,
+    string? Code = null,
+    string? Reason = null,
+    string? Alternative = null,
+    bool RequiresConfirmation = false,
+    string? ConfirmToken = null)
 {
     public static SafetyCheckResult Ok() => new(true);
     public static SafetyCheckResult Deny(string code, string reason, string alternative) => new(false, code, reason, alternative);
+    public static SafetyCheckResult RequireConfirm(string token, string reason) =>
+        new(false, "ERR_CONFIRM_REQUIRED", reason, $"请向用户复述上述高危影响，获明确同意后携带 confirmToken=\"{token}\" 重试（60秒内单次有效）。", RequiresConfirmation: true, ConfirmToken: token);
 }
 
 public static class SafetyGuard
@@ -31,6 +41,70 @@ public static class SafetyGuard
     private static readonly Regex SensitiveFilePattern = new(
         @"(^|[/\\])(\.env(\.[^/\\]+)?|\.local([/\\]|$)|id_rsa|id_ed25519|credentials\.ya?ml|secrets?\.(json|ya?ml|ps1|txt))$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly (Regex Pattern, string RiskLabel)[] ConfirmableCommandPatterns =
+    [
+        (new Regex(@"\b(HKLM|HKEY_LOCAL_MACHINE)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "涉及 HKLM 系统级注册表操作"),
+        (new Regex(@"\b(netsh\s+advfirewall|New-NetFirewallRule|Set-NetFirewallProfile|Remove-NetFirewallRule)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "涉及 Windows 防火墙规则修改"),
+        (new Regex(@"\b(sc(\.exe)?\s+(config|delete|stop)|Stop-Service|Remove-Service)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "涉及 Windows 系统服务变更"),
+        (new Regex(@"\b(schtasks(\.exe)?\s+/(create|delete|change)|Register-ScheduledTask|Unregister-ScheduledTask)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "涉及 Windows 计划任务变更"),
+    ];
+
+    private sealed record PendingConfirmation(string Fingerprint, DateTimeOffset ExpiresAtUtc);
+    private static readonly ConcurrentDictionary<string, PendingConfirmation> PendingConfirmations = new(StringComparer.Ordinal);
+    private static readonly TimeSpan ConfirmTtl = TimeSpan.FromSeconds(60);
+
+    public static SafetyCheckResult CheckHighRiskConfirmation(string tool, string targetOrCommand, string? confirmToken)
+    {
+        PruneExpiredConfirmations();
+
+        string? matchedRisk = null;
+        if (string.Equals(tool, "run_cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var (pattern, label) in ConfirmableCommandPatterns)
+            {
+                if (pattern.IsMatch(targetOrCommand))
+                {
+                    matchedRisk = label;
+                    break;
+                }
+            }
+        }
+        else if (string.Equals(tool, "fs_ops:delete_recursive", StringComparison.OrdinalIgnoreCase))
+        {
+            matchedRisk = $"即将递归删除目录: {targetOrCommand}";
+        }
+
+        if (matchedRisk is null)
+        {
+            return SafetyCheckResult.Ok();
+        }
+
+        string fingerprint = $"{tool.ToLowerInvariant()}|{targetOrCommand.Trim()}";
+        if (!string.IsNullOrWhiteSpace(confirmToken) &&
+            PendingConfirmations.TryRemove(confirmToken.Trim(), out PendingConfirmation? pending) &&
+            pending.ExpiresAtUtc >= DateTimeOffset.UtcNow &&
+            string.Equals(pending.Fingerprint, fingerprint, StringComparison.Ordinal))
+        {
+            return SafetyCheckResult.Ok();
+        }
+
+        string newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        PendingConfirmations[newToken] = new PendingConfirmation(fingerprint, DateTimeOffset.UtcNow.Add(ConfirmTtl));
+        return SafetyCheckResult.RequireConfirm(newToken, $"[高危确认门禁] {matchedRisk}。");
+    }
+
+    private static void PruneExpiredConfirmations()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (var kv in PendingConfirmations)
+        {
+            if (kv.Value.ExpiresAtUtc < now)
+            {
+                PendingConfirmations.TryRemove(kv.Key, out _);
+            }
+        }
+    }
 
     public static SafetyCheckResult CheckCommand(string command)
     {
