@@ -1809,7 +1809,7 @@ public sealed class GuiServer
         {
             name = "mouse_click",
             description = "Click (x,y).",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -1832,7 +1832,7 @@ public sealed class GuiServer
         {
             name = "mouse_drag",
             description = "Drag start->end.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -1871,7 +1871,7 @@ public sealed class GuiServer
         {
             name = "type_text",
             description = "Type text.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -1890,7 +1890,7 @@ public sealed class GuiServer
         {
             name = "key_press",
             description = "Send key/hotkey.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -1907,7 +1907,7 @@ public sealed class GuiServer
         {
             name = "click_element",
             description = "Click elementId.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -1932,7 +1932,7 @@ public sealed class GuiServer
         {
             name = "type_into_element",
             description = "Type into elementId.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -2094,7 +2094,7 @@ public sealed class GuiServer
         {
             name = "run_steps",
             description = "Run 1-25 GUI steps.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",

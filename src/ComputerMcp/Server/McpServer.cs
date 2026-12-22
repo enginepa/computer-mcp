@@ -848,7 +848,7 @@ public sealed class McpServer
         {
             name = "job_ctl",
             description = "Manage background jobs.",
-            annotations = Annot(false, false, false),
+            annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
@@ -1061,7 +1061,7 @@ public sealed class McpServer
             {
                 name = "upstream_call",
                 description = $"Call tool on upstream MCP route ({routesHint}).",
-                annotations = Annot(false, false, false),
+                annotations = Annot(false, true, false),
                 inputSchema = new
                 {
                     type = "object",
