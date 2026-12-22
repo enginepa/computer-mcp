@@ -648,7 +648,7 @@ public sealed class McpGatewayHost
             {
                 patch = await JsonSerializer.DeserializeAsync<RuntimeSettingsPatch>(
                     ctx.Request.Body,
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true },
+                    CaseInsensitiveJsonOpts,
                     ctx.RequestAborted);
             }
             catch (Exception ex)
@@ -693,7 +693,7 @@ public sealed class McpGatewayHost
             {
                 body = await JsonSerializer.DeserializeAsync<NotifyRequest>(
                     ctx.Request.Body,
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true },
+                    CaseInsensitiveJsonOpts,
                     ctx.RequestAborted);
             }
             catch (Exception ex)
@@ -852,6 +852,11 @@ public sealed class McpGatewayHost
         }
         return true;
     }
+
+    private static readonly JsonSerializerOptions CaseInsensitiveJsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
 
     internal static bool HasJsonContentType(HttpContext ctx)
     {

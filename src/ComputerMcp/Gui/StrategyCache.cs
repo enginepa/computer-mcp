@@ -92,19 +92,6 @@ public sealed class StrategyCache
         }
     }
 
-    public int GetRecommendedHoldMs(string? processName, string? windowClass)
-    {
-        string key = BuildKey(processName, windowClass);
-        if (_profiles.TryGetValue(key, out WindowStrategyProfile? profile))
-        {
-            lock (profile)
-            {
-                return Math.Clamp(profile.RecommendedHoldMs, 0, 500);
-            }
-        }
-        return 35;
-    }
-
     public void RecordOutcome(
         string? processName,
         string? windowClass,

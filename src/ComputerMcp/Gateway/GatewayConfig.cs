@@ -65,6 +65,13 @@ public sealed class GatewayConfig
     [JsonPropertyName("routes")]
     public List<ExternalRouteConfig> Routes { get; set; } = [];
 
+    private static readonly JsonSerializerOptions LoadJsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
     public static GatewayConfig Load(string? configPath)
     {
         GatewayConfig cfg = new();
@@ -75,12 +82,7 @@ public sealed class GatewayConfig
         if (!string.IsNullOrWhiteSpace(resolvedPath) && File.Exists(resolvedPath))
         {
             string json = File.ReadAllText(resolvedPath);
-            cfg = JsonSerializer.Deserialize<GatewayConfig>(json, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                ReadCommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true,
-            }) ?? new GatewayConfig();
+            cfg = JsonSerializer.Deserialize<GatewayConfig>(json, LoadJsonOpts) ?? new GatewayConfig();
         }
 
         string? envListen = Environment.GetEnvironmentVariable("COMPUTER_MCP_LISTEN");

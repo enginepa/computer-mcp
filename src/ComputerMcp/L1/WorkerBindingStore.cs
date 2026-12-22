@@ -243,17 +243,6 @@ public sealed class WorkerBindingStore
         }
     }
 
-    public IReadOnlyList<WorkerBindingEntry> ListAll()
-    {
-        lock (_gate)
-        {
-            return _entries.Values
-                .OrderByDescending(e => e.LastUsedAtUtc)
-                .Select(e => e.Clone())
-                .ToList();
-        }
-    }
-
     private void LoadFromDiskUnsafe()
     {
         if (string.IsNullOrWhiteSpace(_persistPath) || !File.Exists(_persistPath)) return;

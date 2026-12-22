@@ -114,48 +114,6 @@ public sealed class TrayIconHost : ApplicationContext
         _pollTimer.Start();
     }
 
-    public void ShowNotification(string title, string text, bool isError = false)
-    {
-        if (_disposed) return;
-        string safeTitle = string.IsNullOrWhiteSpace(title) ? "ComputerMcp" : title.Trim();
-        if (safeTitle.Length > 63) safeTitle = safeTitle[..60] + "...";
-        string safeText = string.IsNullOrWhiteSpace(text) ? safeTitle : text.Trim();
-        if (safeText.Length > 250) safeText = safeText[..247] + "...";
-
-        void Show()
-        {
-            if (_disposed) return;
-            try
-            {
-                _notifyIcon.ShowBalloonTip(
-                    timeout: 4000,
-                    tipTitle: safeTitle,
-                    tipText: safeText,
-                    tipIcon: isError ? ToolTipIcon.Error : ToolTipIcon.Info);
-            }
-            catch
-            {
-                // Never crash tray loop on balloon notification failure
-            }
-        }
-
-        try
-        {
-            if (_uiSyncContext is not null)
-            {
-                _uiSyncContext.Post(_ => Show(), null);
-            }
-            else
-            {
-                Show();
-            }
-        }
-        catch
-        {
-            // Ignore shutdown races
-        }
-    }
-
     public bool ShowBalloonTip(string title, string text, ToolTipIcon icon = ToolTipIcon.Info, int timeoutMs = 4000)
     {
         if (_disposed) return false;

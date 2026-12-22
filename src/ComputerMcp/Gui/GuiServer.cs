@@ -21,18 +21,6 @@ public sealed class GuiServer
         "2024-11-05",
     };
 
-    private static readonly HashSet<string> ReadOnlyTools = new(StringComparer.Ordinal)
-    {
-        "get_screen_info",
-        "take_screenshot",
-        "get_screen_snapshot",
-        "find_icon",
-        "list_windows",
-        "get_ui_elements",
-        "wait_for_ui",
-        "annotate_screen",
-    };
-
     private static readonly HashSet<string> MutatingTools = new(StringComparer.Ordinal)
     {
         "mouse_move",
@@ -139,10 +127,6 @@ public sealed class GuiServer
         _markAgentInput = markAgentInput ?? (isMockedInput ? static () => { } : UserInputWatchdog.MarkAgentInput);
     }
 
-    public static bool IsReadOnlyTool(string name) => ReadOnlyTools.Contains(name);
-
-    public static bool IsMutatingTool(string name) => MutatingTools.Contains(name);
-
     internal SnapshotEngine SnapshotEngine => _snapshotEngine;
 
     public JsonObject? HandleMessage(JsonObject msg)
@@ -162,7 +146,7 @@ public sealed class GuiServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "desktop-use", version = "1.2.1" },
+                    serverInfo = new { name = "computer-mcp", version = "1.3.1" },
                 }) : null;
             }
 
@@ -1556,14 +1540,6 @@ public sealed class GuiServer
         content = new object[]
         {
             new { type = "text", text = JsonSerializer.Serialize(data, JsonOpts) }
-        }
-    };
-
-    private static object RawTextResult(string text) => new
-    {
-        content = new object[]
-        {
-            new { type = "text", text }
         }
     };
 

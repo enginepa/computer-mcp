@@ -8,6 +8,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Automation;
+using static ComputerMcp.Gui.Win32Native;
 
 namespace ComputerMcp.Gui;
 
@@ -1059,30 +1060,6 @@ public sealed class SnapshotEngine
 
     private sealed class Win32WindowResolver : IWindowResolver
     {
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT
-        {
-            public int Left, Top, Right, Bottom;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct POINT
-        {
-            public int X, Y;
-        }
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        private static extern bool IsWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-        [DllImport("user32.dll")]
-        private static extern int GetWindowTextLength(IntPtr hWnd);
-
         [DllImport("user32.dll")]
         private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
 
@@ -1091,9 +1068,6 @@ public sealed class SnapshotEngine
 
         [DllImport("user32.dll")]
         private static extern uint GetDpiForWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         public TargetWindowInfo Resolve(SnapshotOptions options)
         {
@@ -1169,9 +1143,6 @@ public sealed class SnapshotEngine
 
     private sealed class AutomationUiaTreeReader : IUiaTreeReader
     {
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
         public IUiaNode GetRoot(long hwnd)
         {
             var ptr = new IntPtr(hwnd);
