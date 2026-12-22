@@ -146,7 +146,7 @@ public sealed class GuiServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.4.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.5.0" },
                 }) : null;
             }
 

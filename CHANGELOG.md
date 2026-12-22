@@ -2,6 +2,21 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.5.0] - 2026-12-22
+
+### Added
+- **Connected CLI/App Overview, Live Model Discovery & Hard Disable Policy (`WorkerModelDiscovery`, `RuntimeSettings`, `WorkerTools`, `SettingsUiPage`)**: Inspect connected CLI worker channels (`agy`, `dsh`, `dsh-1214`, `opencode`, `claude`) and mounted upstream App/MCP routes directly in `/ui`, refresh live model catalogs via `POST /api/workers/models/refresh`, toggle individual channels/models, and enforce global wildcard blocklists (e.g., `*claude*`, `*carbon*`) server-side with `ERR_WORKER_CHANNEL_DISABLED` / `ERR_WORKER_MODEL_DISABLED`.
+- **Tier-Based Model Routing (`WorkerTierRoute`, `dispatch_worker`)**: Added configurable `coding`, `deep`, and `free` routing tiers editable from `/ui` (`POST /api/settings`). Passing `tier` to `dispatch_worker` abstracts underlying CLI/model names from agents and automatically skips disabled or rate-limited (`429`) candidates before returning `ERR_WORKER_TIER_EXHAUSTED` if exhausted.
+- **Out-of-Band Approval Queue (`ApprovalQueue`, `/ui/approve`)**: Added signed human approval links and `/ui` approvals integration with notification hooks.
+- **Async Background Mode for `dispatch_worker`**: Added `background: true` to return `running` + `jobId` immediately and track via `job_ctl`, with safe `bindingLease` release.
+
+### Changed
+- **Short-Timeout Defaults for 20s Gateways**: Lowered default synchronous wait thresholds to `15000ms` for `run_cmd` (`ProcessJobManager.DefaultTimeoutMs`) and `12000ms` for `dispatch_worker` (`WorkerTools.DefaultTimeoutMs`), auto-transitioning to background `jobId` on timeout.
+- **Audit & Notifier Polish**: Populated structured failure errors, summarized `edit_file` audit payloads, and reduced notifier noise.
+
+### Security
+- **Paused & Redirect Hardening**: Blocked `job_ctl send_input` and `upstream_call` while gateway `Paused` is active, and disabled automatic HTTP redirects in `HttpUpstreamHost`.
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

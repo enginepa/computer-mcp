@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ComputerMcp</AssemblyName>
     <RootNamespace>ComputerMcp</RootNamespace>
-    <Version>1.4.0</Version>
+    <Version>1.5.0</Version>
     <Description>Unified native Windows Computer MCP server (L1 CLI/file/search/worker + L2-L4 GUI automation) and multi-path gateway.</Description>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
   </PropertyGroup>
