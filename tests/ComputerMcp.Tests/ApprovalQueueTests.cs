@@ -1,7 +1,12 @@
 // Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
 
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
+using ComputerMcp.Gateway;
 using ComputerMcp.Server;
 using Xunit;
 
@@ -128,5 +133,286 @@ public sealed class ApprovalQueueTests
         {
             try { File.Delete(tmpSettings); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task InitializeRecordsClientInfoNameAndClearSessionRemovesIt()
+    {
+        var server = new McpServer();
+        const string sid = "sess-client-info-1";
+
+        Assert.Null(server.GetClientName(sid));
+
+        var initResp = await server.HandleMessageAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "initialize",
+            ["params"] = new JsonObject
+            {
+                ["protocolVersion"] = "2025-03-26",
+                ["clientInfo"] = new JsonObject
+                {
+                    ["name"] = "unit-test-client",
+                    ["version"] = "1.0.0",
+                },
+            },
+        }, sessionId: sid);
+
+        Assert.NotNull(initResp);
+        Assert.Equal("unit-test-client", server.GetClientName(sid));
+
+        server.ClearSession(sid);
+        Assert.Null(server.GetClientName(sid));
+    }
+
+    [Fact]
+    public async Task EditFileAndDispatchWorkerVerifyCmdRouteThroughApprovalQueue()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp_vcmd_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string targetFile = Path.Combine(tempDir, "sample.txt");
+        File.WriteAllText(targetFile, "hello world\n", Encoding.UTF8);
+        string settingsPath = Path.Combine(tempDir, "settings.json");
+
+        try
+        {
+            var settings = new RuntimeSettings(settingsPath, persistOnChange: false);
+            settings.ApplyPatch(new RuntimeSettingsPatch { HighRiskConfirmEnabled = true });
+            var queue = new ApprovalQueue(TimeSpan.FromMinutes(5), TimeSpan.Zero);
+            var server = new McpServer(settings: settings, approvalQueue: queue);
+
+            // 1. edit_file with high-risk verifyCmd must enqueue ApprovalQueue and NOT mutate file
+            const string highRiskVerify = "echo HKLM check && exit 0";
+            var editReq1 = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 10,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "edit_file",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["path"] = targetFile,
+                        ["oldText"] = "hello world",
+                        ["newText"] = "hello approved",
+                        ["verifyCmd"] = highRiskVerify,
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-edit");
+
+            string resp1Text = editReq1!.ToJsonString();
+            Assert.Contains("ERR_APPROVAL_REQUIRED", resp1Text);
+            Assert.Equal("hello world\n", File.ReadAllText(targetFile, Encoding.UTF8));
+
+            ApprovalRecord pendingEdit = Assert.Single(queue.ListAll());
+            Assert.Equal("run_cmd", pendingEdit.Tool);
+            Assert.Equal(ApprovalStatus.Pending, pendingEdit.Status);
+
+            // Approve out-of-band, then retry edit_file carrying confirmToken
+            Assert.True(queue.TryDecide(pendingEdit.Id, approve: true, decidedBy: "ui-test"));
+            var editReq2 = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 11,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "edit_file",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["path"] = targetFile,
+                        ["oldText"] = "hello world",
+                        ["newText"] = "hello approved",
+                        ["verifyCmd"] = highRiskVerify,
+                        ["cwd"] = tempDir,
+                        ["confirmToken"] = pendingEdit.Id,
+                    },
+                },
+            }, sessionId: "sess-edit");
+
+            Assert.True(editReq2!["result"]?["isError"]?.GetValue<bool>() != true, editReq2.ToJsonString());
+            Assert.Equal("hello approved\n", File.ReadAllText(targetFile, Encoding.UTF8));
+            Assert.Equal(ApprovalStatus.Consumed, queue.GetById(pendingEdit.Id)!.Status);
+
+            // 2. dispatch_worker with high-risk verifyCmd must also enqueue ApprovalQueue before launching worker
+            var workerReq = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 12,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "dispatch_worker",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["workdir"] = tempDir,
+                        ["taskSpec"] = "noop spec",
+                        ["verifyCmd"] = "sc stop demo_service",
+                    },
+                },
+            }, sessionId: "sess-worker");
+
+            Assert.Contains("ERR_APPROVAL_REQUIRED", workerReq!.ToJsonString());
+            Assert.Contains(queue.ListAll(), r => r.SessionId == "sess-worker" && r.Status == ApprovalStatus.Pending);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task GatewayApprovalHttpEndpoints_EnforceSignatureAndUpdateStatus()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp_gw_apr_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        int port = GetFreePort();
+        string baseUrl = $"http://127.0.0.1:{port}";
+
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{port}",
+            ExternalUrl = "https://gateway.example.test",
+            DataDir = Path.Combine(tempDir, "data"),
+            AuditLogPath = Path.Combine(tempDir, "audit.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes = [],
+        };
+
+        var host = new McpGatewayHost(cfg, password: "pw", staticBearerToken: "apr-test-token", setGlobalSettings: false);
+        var app = host.BuildWebApplication();
+        await app.StartAsync();
+
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(baseUrl) };
+
+            // 1. /ui includes Approvals console panel
+            string uiHtml = await client.GetStringAsync("/ui");
+            Assert.Contains("/api/approvals", uiHtml);
+            Assert.Contains("decideApproval", uiHtml);
+
+            // 2. Create two pending approvals via host.Approvals (short wait won't run if we cancel quickly? Use separate CheckOrEnqueueAsync with canceled ct? No, create with immediate cancel or Task)
+            // Start enqueue tasks concurrently so they stay Pending while we inspect/decide via HTTP
+            using var enqueueCts1 = new CancellationTokenSource();
+            var enqueueTask1 = host.Approvals.CheckOrEnqueueAsync(
+                "run_cmd", "netsh advfirewall set allprofiles state off", "涉及 Windows 防火墙规则修改",
+                null, "sess-http-1", tempDir, enqueueCts1.Token);
+
+            ApprovalRecord? rec1 = null;
+            for (int i = 0; i < 30 && rec1 is null; i++)
+            {
+                rec1 = host.Approvals.ListAll().FirstOrDefault(r => r.SessionId == "sess-http-1");
+                if (rec1 is null) await Task.Delay(25);
+            }
+            Assert.NotNull(rec1);
+
+            // 3. GET /api/approvals returns the pending record
+            var listResp = await client.GetAsync("/api/approvals");
+            Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
+            using (var doc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync()))
+            {
+                var items = doc.RootElement.GetProperty("items");
+                Assert.True(items.GetArrayLength() >= 1);
+                var first = items.EnumerateArray().First(el => el.GetProperty("id").GetString() == rec1!.Id);
+                Assert.Equal("pending", first.GetProperty("status").GetString());
+                Assert.Equal("run_cmd", first.GetProperty("tool").GetString());
+            }
+
+            // 4. GET /ui/approve/{id} rejects missing or tampered signature with 403
+            var noSigGet = await client.GetAsync($"/ui/approve/{rec1!.Id}");
+            Assert.Equal(HttpStatusCode.Forbidden, noSigGet.StatusCode);
+
+            var badSigGet = await client.GetAsync($"/ui/approve/{rec1.Id}?sig=00000000000000000000000000000000");
+            Assert.Equal(HttpStatusCode.Forbidden, badSigGet.StatusCode);
+
+            // Valid signature GET returns 200 with approval buttons
+            var goodSigGet = await client.GetAsync($"/ui/approve/{rec1.Id}?sig={rec1.Signature}");
+            Assert.Equal(HttpStatusCode.OK, goodSigGet.StatusCode);
+            string goodHtml = await goodSigGet.Content.ReadAsStringAsync();
+            Assert.Contains("允许执行", goodHtml);
+            Assert.Contains(rec1.Id, goodHtml);
+
+            // 5. POST /ui/approve/{id} rejects tampered signature with 403
+            var badSigPost = await client.PostAsync(
+                $"/ui/approve/{rec1.Id}",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["sig"] = "deadbeefdeadbeefdeadbeefdeadbeef",
+                    ["decision"] = "approve",
+                }));
+            Assert.Equal(HttpStatusCode.Forbidden, badSigPost.StatusCode);
+            Assert.Equal(ApprovalStatus.Pending, host.Approvals.GetById(rec1.Id)!.Status);
+
+            // Cancel waiter before deciding via mobile link so status remains Approved (not auto-consumed by in-flight waiter)
+            enqueueCts1.Cancel();
+            try { await enqueueTask1; } catch { }
+
+            // 6. POST /ui/approve/{id} with valid signature transitions Pending -> Approved
+            var goodSigPost = await client.PostAsync(
+                $"/ui/approve/{rec1.Id}",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["sig"] = rec1.Signature,
+                    ["decision"] = "approve",
+                }));
+            Assert.Equal(HttpStatusCode.OK, goodSigPost.StatusCode);
+            Assert.Equal(ApprovalStatus.Approved, host.Approvals.GetById(rec1.Id)!.Status);
+
+            // 7. POST /api/approvals/{id}/decide on a second pending record approves via JSON API
+            using var enqueueCts2 = new CancellationTokenSource();
+            var enqueueTask2 = host.Approvals.CheckOrEnqueueAsync(
+                "run_cmd", "sc stop demo2", "涉及 Windows 系统服务变更",
+                null, "sess-http-2", tempDir, enqueueCts2.Token);
+
+            ApprovalRecord? rec2 = null;
+            for (int i = 0; i < 30 && rec2 is null; i++)
+            {
+                rec2 = host.Approvals.ListAll().FirstOrDefault(r => r.SessionId == "sess-http-2");
+                if (rec2 is null) await Task.Delay(25);
+            }
+            Assert.NotNull(rec2);
+            enqueueCts2.Cancel();
+            try { await enqueueTask2; } catch { }
+
+            // Non-JSON Content-Type -> 415
+            var wrongCt = await client.PostAsync(
+                $"/api/approvals/{rec2!.Id}/decide",
+                new StringContent("{\"approve\":true}", Encoding.UTF8, "text/plain"));
+            Assert.Equal(HttpStatusCode.UnsupportedMediaType, wrongCt.StatusCode);
+
+            // Valid JSON approve -> 200 & status becomes approved
+            var decideResp = await client.PostAsync(
+                $"/api/approvals/{rec2.Id}/decide",
+                new StringContent("{\"approve\":true}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, decideResp.StatusCode);
+            using (var decDoc = JsonDocument.Parse(await decideResp.Content.ReadAsStringAsync()))
+            {
+                Assert.True(decDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("approved", decDoc.RootElement.GetProperty("status").GetString());
+            }
+            Assert.Equal(ApprovalStatus.Approved, host.Approvals.GetById(rec2.Id)!.Status);
+
+            // Re-deciding an already approved record -> 409 Conflict
+            var replayDecide = await client.PostAsync(
+                $"/api/approvals/{rec2.Id}/decide",
+                new StringContent("{\"approve\":false}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Conflict, replayDecide.StatusCode);
+        }
+        finally
+        {
+            await app.StopAsync();
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }

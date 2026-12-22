@@ -837,6 +837,7 @@ public sealed class McpGatewayHost
         app.MapGet("/api/approvals", (HttpContext ctx) =>
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/approvals")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Json(new
             {
                 items = _approvalQueue.ListAll().Select(r => r.ToPublicView()).ToArray(),
@@ -846,6 +847,7 @@ public sealed class McpGatewayHost
         app.MapPost("/api/approvals/{id}/decide", async (HttpContext ctx, string id) =>
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/approvals", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
                 ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;

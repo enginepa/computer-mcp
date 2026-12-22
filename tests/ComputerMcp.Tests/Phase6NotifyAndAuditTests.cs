@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Gateway;
 using ComputerMcp.Gui;
+using ComputerMcp.Server;
 using Xunit;
 
 namespace ComputerMcp.Tests;
@@ -710,6 +711,226 @@ public sealed class Phase6NotifyAndAuditTests : IDisposable
         Assert.Contains("ok=1", cmdSanitized);
     }
 
+    [Fact]
+    public void AuditLogger_SanitizeArgs_SummarizesEditFileEditsAndAnnotatesLongStrings()
+    {
+        string longOld = "const prefix = 'start'; " + new string('a', 400) + " Bearer super_secret_tok_999";
+        string syntheticKey = "sk" + "-1234567890abcdef123456";
+        string longNew = "const prefix = 'updated'; " + new string('b', 450) + $" API_KEY={syntheticKey}";
+
+        var args = new JsonObject
+        {
+            ["path"] = "src/example.ts",
+            ["oldText"] = longOld,
+            ["newText"] = longNew,
+            ["edits"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["oldText"] = "let auth = 'Bearer leaked_edit_secret_1';\nline2",
+                    ["newText"] = "let auth = 'API_KEY=leaked_edit_secret_2';\nline2",
+                },
+                new JsonObject
+                {
+                    ["oldText"] = new string('x', 500),
+                    ["newText"] = new string('y', 600),
+                },
+            },
+            ["otherArray"] = new JsonArray { "a", "b", "c" },
+        };
+
+        var sanitized = Core.AuditLogger.SanitizeArgs(args);
+
+        string editsSummary = Assert.IsType<string>(sanitized["edits"]);
+        Assert.NotEqual("[array:2]", editsSummary);
+        Assert.Contains("edits:2", editsSummary);
+        Assert.Contains("oldChars=", editsSummary);
+        Assert.Contains("newChars=", editsSummary);
+        Assert.Contains("first=", editsSummary);
+        Assert.True(editsSummary.Length <= 320);
+        Assert.DoesNotContain("leaked_edit_secret_1", editsSummary);
+        Assert.DoesNotContain("leaked_edit_secret_2", editsSummary);
+        Assert.Contains("[REDACTED]", editsSummary);
+
+        string sanitizedOld = Assert.IsType<string>(sanitized["oldText"]);
+        Assert.Contains("...[truncated", sanitizedOld);
+        Assert.Contains($"len={longOld.Length}", sanitizedOld);
+        Assert.DoesNotContain("super_secret_tok_999", sanitizedOld);
+        Assert.True(sanitizedOld.Length <= 320);
+
+        string sanitizedNew = Assert.IsType<string>(sanitized["newText"]);
+        Assert.Contains("...[truncated", sanitizedNew);
+        Assert.Contains($"len={longNew.Length}", sanitizedNew);
+        Assert.DoesNotContain(syntheticKey, sanitizedNew);
+        Assert.True(sanitizedNew.Length <= 320);
+
+        Assert.Equal("[array:3]", sanitized["otherArray"]);
+    }
+
+    [Fact]
+    public void JobNotifier_FormatJobCompletion_StripsAnsiFiltersNoiseAndPrioritizesFailureSignals()
+    {
+        string noisyFailedStdout = string.Join('\n', new[]
+        {
+            "\x1b[36mDetermining projects to restore...\x1b[0m",
+            "All projects are up-to-date for restore.",
+            "Restored Demo.csproj (in 42 ms).",
+            "========================================",
+            "Downloading 10%\rDownloading 50%\r100%",
+            "\x1b[31msrc/App.cs(18,9): error CS1002: ; expected\x1b[0m",
+            "\x1b[31msrc/App.cs(18,9): error CS1002: ; expected\x1b[0m", // duplicate should be deduped
+            "Build FAILED.",
+            "Normal summary line 1",
+            "Normal summary line 2",
+            "Normal summary line 3",
+            "Normal summary line 4",
+            "Normal summary line 5",
+        });
+
+        var (_, failText) = JobNotifier.FormatJobCompletion(new JobCompletionInfo(
+            "job-fail-1",
+            "dotnet build",
+            _tempDir,
+            JobStatus.Failed,
+            ExitCode: 1,
+            Elapsed: TimeSpan.FromSeconds(3.2),
+            StdoutTail: noisyFailedStdout,
+            StderrTail: "\x1b]0;window-title\x07\x1b[31mUnhandled exception: System.InvalidOperationException: boom\x1b[0m",
+            IsBackground: true));
+
+        Assert.DoesNotContain("\x1b[", failText);
+        Assert.DoesNotContain("\x1b]", failText);
+        Assert.DoesNotContain("Determining projects to restore", failText);
+        Assert.DoesNotContain("All projects are up-to-date for restore", failText);
+        Assert.DoesNotContain("Restored Demo.csproj", failText);
+        Assert.DoesNotContain("========================================", failText);
+        Assert.Contains("Unhandled exception: System.InvalidOperationException: boom", failText);
+        Assert.Contains("src/App.cs(18,9): error CS1002: ; expected", failText);
+        Assert.Contains("Build FAILED.", failText);
+        Assert.True(failText.Length <= JobNotifier.MaxSummaryChars);
+
+        // Deduplicated error line appears only once
+        int firstIdx = failText.IndexOf("error CS1002", StringComparison.Ordinal);
+        int lastIdx = failText.LastIndexOf("error CS1002", StringComparison.Ordinal);
+        Assert.Equal(firstIdx, lastIdx);
+
+        // Carriage return overwrite keeps final visible segment on success
+        var (_, crText) = JobNotifier.FormatJobCompletion(new JobCompletionInfo(
+            "job-ok-cr",
+            "download",
+            _tempDir,
+            JobStatus.Completed,
+            ExitCode: 0,
+            Elapsed: TimeSpan.FromSeconds(1.0),
+            StdoutTail: "Progress 10%\rProgress 60%\rArtifact saved successfully.",
+            StderrTail: "",
+            IsBackground: true));
+        Assert.Contains("Artifact saved successfully.", crText);
+        Assert.DoesNotContain("Progress 10%", crText);
+
+        // All-noise output falls back to retaining original non-empty lines instead of swallowing
+        var (_, fallbackText) = JobNotifier.FormatJobCompletion(new JobCompletionInfo(
+            "job-ok-noise",
+            "dotnet restore",
+            _tempDir,
+            JobStatus.Completed,
+            ExitCode: 0,
+            Elapsed: TimeSpan.FromSeconds(0.5),
+            StdoutTail: "Determining projects to restore...\nAll projects are up-to-date for restore.",
+            StderrTail: "",
+            IsBackground: true));
+        Assert.Contains("All projects are up-to-date for restore.", fallbackText);
+    }
+
+    [Fact]
+    public async Task McpServer_LogDonePopulatesErrorOnL1NonZeroGuiFailureAndUpstreamFailure()
+    {
+        string logPath = Path.Combine(_tempDir, "mcp-errors-audit.jsonl");
+        var auditLogger = new Core.AuditLogger(logPath, serverId: "computer-mcp", origin: "local");
+        var fakeUpstream = new FailingFakeUpstream("fake-up", "/fake-up");
+        var upstreams = new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["/fake-up"] = fakeUpstream,
+        };
+        var server = new McpServer(auditLogger: auditLogger, upstreams: upstreams);
+
+        // 1. L1 run_cmd returning non-zero exit code
+        var l1Resp = await server.HandleMessageAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "run_cmd",
+                ["arguments"] = new JsonObject
+                {
+                    ["command"] = "echo boom_err_line 1>&2 & exit /b 7",
+                    ["shell"] = "cmd",
+                    ["cwd"] = _tempDir,
+                },
+            },
+        });
+        Assert.NotNull(l1Resp);
+
+        // 2. GUI tool returning failure (missing required arguments for click_element -> isError: true)
+        var guiResp = await server.HandleMessageAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 2,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "click_element",
+                ["arguments"] = new JsonObject(),
+            },
+        });
+        Assert.NotNull(guiResp);
+        Assert.True(guiResp!["error"] is not null || guiResp["result"]?["isError"]?.GetValue<bool>() == true);
+
+        // 3. upstream_call returning JSON-RPC error
+        var upResp = await server.HandleMessageAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 3,
+            ["method"] = "tools/call",
+            ["params"] = new JsonObject
+            {
+                ["name"] = "upstream_call",
+                ["arguments"] = new JsonObject
+                {
+                    ["route"] = "fake-up",
+                    ["tool"] = "broken_tool",
+                },
+            },
+        });
+        Assert.NotNull(upResp);
+
+        var doneRecords = File.ReadAllLines(logPath, Encoding.UTF8)
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .Select(l => JsonNode.Parse(l)!.AsObject())
+            .Where(o => o["phase"]?.GetValue<string>() == "error")
+            .ToList();
+
+        var l1Record = Assert.Single(doneRecords, r => r["tool"]?.GetValue<string>() == "run_cmd");
+        Assert.False(l1Record["ok"]!.GetValue<bool>());
+        string? l1Error = l1Record["error"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(l1Error));
+        Assert.Contains("exitCode=7", l1Error);
+        Assert.Contains("boom_err_line", l1Error);
+
+        var guiRecord = Assert.Single(doneRecords, r => r["tool"]?.GetValue<string>() == "click_element");
+        Assert.False(guiRecord["ok"]!.GetValue<bool>());
+        string? guiError = guiRecord["error"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(guiError));
+
+        var upRecord = Assert.Single(doneRecords, r => r["tool"]?.GetValue<string>() == "upstream_call");
+        Assert.False(upRecord["ok"]!.GetValue<bool>());
+        string? upError = upRecord["error"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(upError));
+        Assert.Contains("upstream boom", upError);
+    }
+
     [Theory]
     [InlineData("off", true)]
     [InlineData("auto", true)]
@@ -801,5 +1022,31 @@ public sealed class Phase6NotifyAndAuditTests : IDisposable
         public double RectWidth => w;
         public double RectHeight => h;
         public IEnumerable<IUiaNode> GetChildren() => children;
+    }
+
+    private sealed class FailingFakeUpstream(string id, string routePath) : IMcpUpstream
+    {
+        public string Id => id;
+        public string RoutePath => routePath;
+        public string Mode => "fake";
+        public UpstreamState State => UpstreamState.Connected;
+        public DateTimeOffset? LastActivityUtc => DateTimeOffset.UtcNow;
+        public string? LastError => null;
+
+        public Task<JsonObject?> ForwardAsync(JsonObject message, CancellationToken ct = default)
+        {
+            return Task.FromResult<JsonObject?>(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = message["id"]?.DeepClone(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32000,
+                    ["message"] = "upstream boom",
+                },
+            });
+        }
+
+        public void Dispose() { }
     }
 }

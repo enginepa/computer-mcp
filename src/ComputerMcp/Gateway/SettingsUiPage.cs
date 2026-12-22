@@ -205,6 +205,33 @@ internal static class SettingsUiPage
           </header>
 
           <main>
+            <!-- Section 0: Pending Out-of-Band Approvals -->
+            <section class="card" id="approvalsCard">
+              <div class="card-head">
+                <div>
+                  <h2><span data-i18n="secApprovalsTitle">待审批</span> <span id="approvalPendingCount" class="badge">0</span></h2>
+                  <div class="sub" data-i18n="secApprovalsSub">高危操作带外人工确认队列（批准后单次有效）</div>
+                </div>
+                <button class="btn small" onclick="loadApprovals()" data-i18n="btnRefresh">刷新状态</button>
+              </div>
+              <div style="overflow:auto">
+                <table id="approvalsTable">
+                  <thead>
+                    <tr>
+                      <th data-i18n="thApprovalId">ID</th>
+                      <th data-i18n="thRisk">风险标签</th>
+                      <th data-i18n="thTool">工具</th>
+                      <th data-i18n="thDir">目录</th>
+                      <th data-i18n="thTarget">目标预览</th>
+                      <th data-i18n="thExpires">过期时间</th>
+                      <th data-i18n="thActions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody><tr><td colspan="7" class="muted" data-i18n="noPendingApprovals">当前无待审批请求</td></tr></tbody>
+                </table>
+              </div>
+            </section>
+
             <!-- Section 1: 3-Layer Environment -->
             <section class="card">
               <div class="card-head">
@@ -356,6 +383,10 @@ internal static class SettingsUiPage
                 subRoutes: '路由健康状态', subRouteTok: '按路由 Token 统计',
                 thPath: '路径', thMode: '模式', thRoute: '路由', thCalls: '调用', thIoTok: '入 / 出 / 图像', thSaved: '省流',
                 updatedAt: '更新于 ',
+                secApprovalsTitle: '待审批', secApprovalsSub: '高危操作带外人工确认队列（批准后单次有效）',
+                thApprovalId: 'ID', thRisk: '风险标签', thDir: '目录', thTarget: '目标预览', thExpires: '过期时间', thActions: '操作',
+                btnApprove: '允许', btnDeny: '拒绝', noPendingApprovals: '当前无待审批请求',
+                approvalApproved: '已允许该审批单', approvalDenied: '已拒绝该审批单', approvalFailed: '审批操作失败: ',
               },
               en: {
                 title: 'ComputerMcp Console', stateRunning: 'Running', statePaused: 'Paused',
@@ -382,6 +413,10 @@ internal static class SettingsUiPage
                 subRoutes: 'Route Health', subRouteTok: 'Tokens by Route',
                 thPath: 'Path', thMode: 'Mode', thRoute: 'Route', thCalls: 'Calls', thIoTok: 'In / Out / Img', thSaved: 'Saved',
                 updatedAt: 'Updated ',
+                secApprovalsTitle: 'Approvals', secApprovalsSub: 'Out-of-band human approval queue for high-risk actions (single-use)',
+                thApprovalId: 'ID', thRisk: 'Risk', thDir: 'Directory', thTarget: 'Target Preview', thExpires: 'Expires', thActions: 'Actions',
+                btnApprove: 'Approve', btnDeny: 'Deny', noPendingApprovals: 'No pending approvals',
+                approvalApproved: 'Approval granted', approvalDenied: 'Approval denied', approvalFailed: 'Approval action failed: ',
               }
             };
 
@@ -413,10 +448,12 @@ internal static class SettingsUiPage
               curLang = curLang === 'zh' ? 'en' : 'zh';
               localStorage.setItem('cmcp_lang', curLang);
               applyI18n();
+              renderApprovals();
             }
 
             let curSettings = null;
             let curEnv = null;
+            let curApprovals = [];
             let draftChannels = [];
 
             function toast(msg) {
@@ -852,6 +889,65 @@ internal static class SettingsUiPage
               ).join('') || '<tr><td colspan="4" class="muted">暂无调用</td></tr>';
             }
 
+            function renderApprovals() {
+              const pending = (curApprovals || []).filter(item => item && item.status === 'pending');
+              const badge = document.getElementById('approvalPendingCount');
+              if (badge) {
+                badge.textContent = String(pending.length);
+                badge.className = 'badge ' + (pending.length > 0 ? 'warn' : '');
+              }
+              const tbody = document.querySelector('#approvalsTable tbody');
+              if (!tbody) return;
+              if (!pending.length) {
+                tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(t('noPendingApprovals'))}</td></tr>`;
+                return;
+              }
+              tbody.innerHTML = pending.map(item => {
+                const rawTarget = String(item.target || '');
+                const preview = rawTarget.length > 96 ? rawTarget.slice(0, 96) + '...' : rawTarget;
+                const expText = item.expiresAtUtc ? new Date(item.expiresAtUtc).toLocaleTimeString() : '-';
+                return `<tr>
+                  <td><code>${esc(item.id)}</code></td>
+                  <td><span class="badge warn">${esc(item.riskLabel)}</span></td>
+                  <td><code>${esc(item.tool)}</code></td>
+                  <td class="muted"><code>${esc(item.cwd || '*')}</code></td>
+                  <td title="${esc(rawTarget)}"><code>${esc(preview)}</code></td>
+                  <td class="muted">${esc(expText)}</td>
+                  <td>
+                    <div class="actions">
+                      <button class="btn primary small" onclick="decideApproval('${esc(item.id)}', true)">${esc(t('btnApprove'))}</button>
+                      <button class="btn danger small" onclick="decideApproval('${esc(item.id)}', false)">${esc(t('btnDeny'))}</button>
+                    </div>
+                  </td>
+                </tr>`;
+              }).join('');
+            }
+
+            async function loadApprovals() {
+              try {
+                const data = await api('/api/approvals');
+                curApprovals = data.items || [];
+                renderApprovals();
+              } catch (e) {
+                // Keep UI responsive even if approvals polling transiently fails
+              }
+            }
+
+            async function decideApproval(id, approve) {
+              try {
+                await api(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ approve: !!approve })
+                });
+                toast(approve ? t('approvalApproved') : t('approvalDenied'));
+                await loadApprovals();
+              } catch (e) {
+                toast(t('approvalFailed') + e.message);
+                await loadApprovals();
+              }
+            }
+
             async function refreshAll() {
               try {
                 const [settings, env] = await Promise.all([api('/api/settings'), api('/api/env')]);
@@ -859,7 +955,7 @@ internal static class SettingsUiPage
                 curEnv = env;
                 renderSettings();
                 renderEnv();
-                await Promise.all([loadStrategyCache(), loadOverview()]);
+                await Promise.all([loadStrategyCache(), loadOverview(), loadApprovals()]);
               } catch (e) {
                 toast('加载失败: ' + e.message);
               }
@@ -867,7 +963,7 @@ internal static class SettingsUiPage
 
             applyI18n();
             refreshAll();
-            setInterval(loadOverview, 5000);
+            setInterval(() => { loadOverview(); loadApprovals(); }, 5000);
           </script>
         </body>
         </html>

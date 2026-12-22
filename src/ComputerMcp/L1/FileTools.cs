@@ -170,7 +170,8 @@ public static class FileTools
         List<FileEditHunk> edits,
         string? verifyCmd,
         string? cwd,
-        ProcessJobManager jobManager)
+        ProcessJobManager jobManager,
+        bool verifyCmdApproved = false)
     {
         var check = SafetyGuard.CheckFileMutation(path, "edit");
         if (!check.Allowed)
@@ -191,10 +192,13 @@ public static class FileTools
             {
                 throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
             }
-            var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
-            if (!confirmCheck.Allowed)
+            if (!verifyCmdApproved)
             {
-                throw new UnauthorizedAccessException($"[{confirmCheck.Code}] verifyCmd 不允许直接执行高危确认命令：{confirmCheck.Reason} 请改用 run_cmd 单独执行并确认。");
+                var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
+                if (!confirmCheck.Allowed)
+                {
+                    throw new UnauthorizedAccessException($"[{confirmCheck.Code}] verifyCmd 不允许直接执行高危确认命令：{confirmCheck.Reason} 请改用 run_cmd 单独执行并确认。");
+                }
             }
         }
 

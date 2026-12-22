@@ -46,7 +46,8 @@ public static class WorkerTools
         string? resumeSessionId = null,
         string? binding = null,
         WorkerBindingStore? bindingStore = null,
-        WorkerBindingSettings? bindingSettings = null)
+        WorkerBindingSettings? bindingSettings = null,
+        bool verifyCmdApproved = false)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -280,7 +281,9 @@ public static class WorkerTools
             }
             else
             {
-                var confirmGuard = SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
+                var confirmGuard = verifyCmdApproved
+                    ? SafetyCheckResult.Ok()
+                    : SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
                 if (!confirmGuard.Allowed)
                 {
                     verifyBlocked = $"[{confirmGuard.Code}] verifyCmd 不允许直接执行高危确认命令：{confirmGuard.Reason}";

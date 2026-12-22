@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -48,6 +50,7 @@ public sealed class McpServer
     private readonly RuntimeSettings _settings;
     private readonly WorkerBindingStore _workerBindings;
     private readonly ApprovalQueue? _approvalQueue;
+    private readonly ConcurrentDictionary<string, string> _sessionClientNames = new(StringComparer.Ordinal);
     private int _activeCallCount;
 
     public McpServer(
@@ -88,7 +91,19 @@ public sealed class McpServer
     public StrategyCache StrategyCache => _guiServer.SnapshotEngine.StrategyCache;
     public WorkerBindingStore WorkerBindings => _workerBindings;
 
-    public void ClearSession(string sessionId) => _rulesInjector.ClearSession(sessionId);
+    public void ClearSession(string sessionId)
+    {
+        _rulesInjector.ClearSession(sessionId);
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            _sessionClientNames.TryRemove(sessionId, out _);
+        }
+    }
+
+    public string? GetClientName(string sessionId) =>
+        !string.IsNullOrWhiteSpace(sessionId) && _sessionClientNames.TryGetValue(sessionId, out string? name)
+            ? name
+            : null;
 
     public async Task<JsonObject?> HandleMessageAsync(JsonObject msg, string sessionId = "stdio-default", string origin = "local")
     {
@@ -101,6 +116,14 @@ public sealed class McpServer
         {
             case "initialize":
             {
+                if (paramsObj?["clientInfo"] is JsonObject clientInfoObj)
+                {
+                    string? clientName = GetString(clientInfoObj, "name")?.Trim();
+                    if (!string.IsNullOrWhiteSpace(sessionId) && !string.IsNullOrWhiteSpace(clientName))
+                    {
+                        _sessionClientNames[sessionId] = clientName;
+                    }
+                }
                 string reqVer = paramsObj?["protocolVersion"]?.GetValue<string>() ?? string.Empty;
                 string ver = SupportedProtocolVersions.Contains(reqVer) ? reqVer : "2025-03-26";
                 string envSummary = _envProbe.BuildCompactSummary(_settings);
@@ -144,12 +167,12 @@ public sealed class McpServer
         ["job_ctl"] = ["action", "jobId", "input", "appendNewline", "waitMs", "tailLines", "confirmToken"],
         ["read_file"] = ["path", "paths", "offset", "length", "lineNumbers"],
         ["write_file"] = ["path", "content", "append"],
-        ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "verifyCmd", "verify_cmd", "cwd"],
+        ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "verifyCmd", "verify_cmd", "cwd", "confirmToken"],
         ["list_dir"] = ["path", "depth", "includeIgnored", "maxEntries"],
         ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
-        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "confirmToken"],
         ["upstream_tools"] = ["route", "filter", "includeSchema"],
         ["upstream_call"] = ["route", "tool", "arguments"],
     };
@@ -209,12 +232,13 @@ public sealed class McpServer
                 sw.Stop();
                 JsonObject finalGuiResp = guiResp ?? Ok(idNode, MakeTextResult(new { ok = true }));
                 bool guiOk = finalGuiResp["error"] is null && finalGuiResp["result"]?["isError"]?.GetValue<bool>() != true;
+                string? guiErr = guiOk ? null : ExtractRpcErrorMessage(finalGuiResp);
                 var (outTextTok, outImgTok) = TokenEstimator.EstimateMcpResponseTokens(finalGuiResp);
                 int savedImgTok = guiOk && name == "get_screen_snapshot" && outImgTok == 0
                     ? TokenEstimator.EstimateSavedImageTokens()
                     : 0;
                 _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, guiOk, estInTokens, outTextTok, outImgTok, savedImgTok);
-                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, guiOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: outTextTok, estImgTokens: outImgTok);
+                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, guiOk, tier, error: guiErr, originOverride: origin, estInTokens: estInTokens, estOutTokens: outTextTok, estImgTokens: outImgTok);
                 return finalGuiResp;
             }
 
@@ -236,11 +260,12 @@ public sealed class McpServer
                 JsonObject upResp = await HandleUpstreamCallAsync(idNode, args);
                 sw.Stop();
                 bool upOk = upResp["error"] is null && upResp["result"]?["isError"]?.GetValue<bool>() != true;
+                string? upErr = upOk ? null : ExtractRpcErrorMessage(upResp);
                 var (upTextTok, upImgTok) = TokenEstimator.EstimateMcpResponseTokens(upResp);
                 string upRoute = args["route"]?.GetValue<string>() ?? "upstream";
                 string upTool = args["tool"]?.GetValue<string>() ?? name;
                 _tokenMetrics.RecordToolCall($"/{upRoute.TrimStart('/')}", upTool, sessionId, origin, sw.ElapsedMilliseconds, upOk, estInTokens, upTextTok, upImgTok);
-                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, upOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: upTextTok, estImgTokens: upImgTok);
+                _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, upOk, tier, error: upErr, originOverride: origin, estInTokens: estInTokens, estOutTokens: upTextTok, estImgTokens: upImgTok);
                 return upResp;
             }
 
@@ -257,22 +282,23 @@ public sealed class McpServer
                 "job_ctl" => await HandleJobCtlAsync(args, sessionId),
                 "read_file" => HandleReadFile(args),
                 "write_file" => HandleWriteFile(args),
-                "edit_file" => await HandleEditFileAsync(args),
+                "edit_file" => await HandleEditFileAsync(args, sessionId),
                 "list_dir" => HandleListDir(args),
                 "grep_code" => await HandleGrepCodeAsync(args),
                 "find_files" => await HandleFindFilesAsync(args),
                 "fs_ops" => await HandleFsOpsAsync(args, sessionId),
-                "dispatch_worker" => await HandleDispatchWorkerAsync(args),
+                "dispatch_worker" => await HandleDispatchWorkerAsync(args, sessionId),
                 "upstream_tools" => await HandleUpstreamToolsAsync(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
 
             sw.Stop();
             bool execOk = IsPayloadExecutionOk(payload);
+            string? l1Err = execOk ? null : ExtractPayloadErrorMessage(payload);
             JsonObject l1Resp = Ok(idNode, FormatL1Result(payload, injectedRules));
             var (l1TextTok, l1ImgTok) = TokenEstimator.EstimateMcpResponseTokens(l1Resp);
             _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: execOk, estInTokens, l1TextTok, l1ImgTok);
-            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: execOk, tier, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
+            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: execOk, tier, error: l1Err, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
             return l1Resp;
         }
         catch (Exception ex)
@@ -321,6 +347,105 @@ public sealed class McpServer
         }
 
         return true;
+    }
+
+    internal static string? ExtractRpcErrorMessage(JsonObject? resp)
+    {
+        if (resp is null) return "empty response";
+        string? errMsg = resp["error"]?["message"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(errMsg)) return errMsg.Trim();
+        if (resp["error"] is JsonNode errNode)
+        {
+            string raw = errNode.ToJsonString();
+            if (!string.IsNullOrWhiteSpace(raw)) return raw;
+        }
+        if (resp["result"]?["content"] is JsonArray contentArr)
+        {
+            foreach (JsonNode? item in contentArr)
+            {
+                if (item is JsonObject obj &&
+                    string.Equals(obj["type"]?.GetValue<string>(), "text", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? txt = obj["text"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(txt)) return txt.Trim();
+                }
+            }
+            foreach (JsonNode? item in contentArr)
+            {
+                string? txt = item?["text"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(txt)) return txt.Trim();
+            }
+        }
+        return "tool returned isError=true";
+    }
+
+    internal static string? ExtractPayloadErrorMessage(object? payload)
+    {
+        if (payload is null) return "execution failed";
+
+        if (payload is CommandRunResult cmdRes)
+        {
+            string? tail = GetLastNonEmptyLine(cmdRes.Stderr) ?? GetLastNonEmptyLine(cmdRes.Stdout);
+            string codePart = cmdRes.ExitCode.HasValue ? $"exitCode={cmdRes.ExitCode.Value}" : $"status={cmdRes.Status}";
+            return string.IsNullOrWhiteSpace(tail) ? codePart : $"{codePart}: {tail}";
+        }
+
+        Type type = payload.GetType();
+        string? directErr = GetStringProperty(type, payload, "error")
+            ?? GetStringProperty(type, payload, "message")
+            ?? GetStringProperty(type, payload, "reason")
+            ?? GetStringProperty(type, payload, "note");
+        if (!string.IsNullOrWhiteSpace(directErr))
+        {
+            return directErr.Trim();
+        }
+
+        string? stderrTail = GetLastNonEmptyLine(
+            GetStringProperty(type, payload, "stderrTail")
+            ?? GetStringProperty(type, payload, "workerStderr")
+            ?? GetStringProperty(type, payload, "stderr"));
+        string? stdoutTail = GetLastNonEmptyLine(
+            GetStringProperty(type, payload, "stdoutTail")
+            ?? GetStringProperty(type, payload, "workerStdout")
+            ?? GetStringProperty(type, payload, "stdout"));
+        string? bestLine = stderrTail ?? stdoutTail;
+
+        PropertyInfo? exitCodeProp = type.GetProperty("exitCode", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        object? exitCodeVal = exitCodeProp?.GetValue(payload);
+        string? statusVal = GetStringProperty(type, payload, "status");
+
+        if (exitCodeVal is int ec)
+        {
+            return string.IsNullOrWhiteSpace(bestLine) ? $"exitCode={ec}" : $"exitCode={ec}: {bestLine}";
+        }
+        if (!string.IsNullOrWhiteSpace(bestLine))
+        {
+            return string.IsNullOrWhiteSpace(statusVal) ? bestLine : $"status={statusVal}: {bestLine}";
+        }
+        if (!string.IsNullOrWhiteSpace(statusVal))
+        {
+            return $"status={statusVal}";
+        }
+
+        return "execution failed";
+    }
+
+    private static string? GetStringProperty(Type type, object instance, string propName)
+    {
+        PropertyInfo? prop = type.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        return prop?.GetValue(instance) as string;
+    }
+
+    private static string? GetLastNonEmptyLine(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        string[] lines = text.Split('\n');
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            string line = lines[i].TrimEnd('\r').Trim();
+            if (line.Length > 0) return line;
+        }
+        return null;
     }
 
     private async Task<object> HandleRunCmdAsync(JsonObject args, string sessionId)
@@ -430,13 +555,27 @@ public sealed class McpServer
         return FileTools.WriteFile(path, content, append);
     }
 
-    private async Task<object> HandleEditFileAsync(JsonObject args)
+    private async Task<object> HandleEditFileAsync(JsonObject args, string sessionId)
     {
         string path = RequireString(args, "path");
         var edits = FileTools.ParseEdits(args);
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         string? cwd = GetString(args, "cwd");
-        return await FileTools.EditFileAsync(path, edits, verifyCmd, cwd, _jobManager);
+        bool verifyCmdApproved = false;
+        if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
+        {
+            var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+            if (!cmdCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
+            }
+            string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
+                ? (Path.GetDirectoryName(Path.GetFullPath(path)) ?? Environment.CurrentDirectory)
+                : cwd;
+            await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+            verifyCmdApproved = true;
+        }
+        return await FileTools.EditFileAsync(path, edits, verifyCmd, cwd, _jobManager, verifyCmdApproved);
     }
 
     private static object HandleListDir(JsonObject args)
@@ -491,7 +630,7 @@ public sealed class McpServer
         return FileTools.FsOps(action, path, destination, recursive);
     }
 
-    private async Task<object> HandleDispatchWorkerAsync(JsonObject args)
+    private async Task<object> HandleDispatchWorkerAsync(JsonObject args, string sessionId)
     {
         string workdir = RequireString(args, "workdir");
         string taskSpec = GetString(args, "taskSpec") ?? GetString(args, "task_spec")
@@ -507,6 +646,18 @@ public sealed class McpServer
             }
         }
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
+        bool verifyCmdApproved = false;
+        if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
+        {
+            var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+            if (!cmdCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
+            }
+            string effectiveCwd = Path.GetFullPath(workdir);
+            await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+            verifyCmdApproved = true;
+        }
         string channel = GetString(args, "channel") ?? "auto";
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
@@ -525,7 +676,8 @@ public sealed class McpServer
             resumeSessionId,
             binding,
             _workerBindings,
-            _settings.WorkerBindings);
+            _settings.WorkerBindings,
+            verifyCmdApproved);
     }
 
     private static List<string> ExtractReadFileTargets(JsonObject args)
@@ -958,6 +1110,7 @@ public sealed class McpServer
                     },
                     verifyCmd = new { type = "string" },
                     cwd = new { type = "string" },
+                    confirmToken = new { type = "string" },
                 }
             }
         },
@@ -1057,6 +1210,7 @@ public sealed class McpServer
                     resumeSessionId = new { type = "string" },
                     binding = new { type = "string" },
                     timeoutMs = new { type = "integer" },
+                    confirmToken = new { type = "string" },
                 }
             }
         },

@@ -48,6 +48,26 @@ public sealed class JobNotifier : IDisposable
         @"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}",
         RegexOptions.Compiled);
 
+    private static readonly Regex AnsiEscapeRegex = new(
+        @"(?:\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[PX^_][^\x1B]*\x1B\\|[@-Z\\-_])|\x9B[0-?]*[ -/]*[@-~])",
+        RegexOptions.Compiled);
+
+    private static readonly Regex HighSignalErrorRegex = new(
+        @"(?:error|exception|\bfailed\b|\bfatal\b|\bunhandled\b|\berr_|\btraceback\b|\bpanic\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SeparatorOnlyRegex = new(
+        @"^[\s=\-_*#~.|/\\─━═█▓▒░▪▫●○·•\[\]()<>+:;]+$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex ProgressNoiseRegex = new(
+        @"^(?:[\s\[\](){}|=#>\-\.\*█▓▒░/\\]*\d{1,3}(?:\.\d+)?%(?:\s*[\[\](){}|=#>\-\.\*█▓▒░/\\]*|\s+[\d.]+\s*[KMGTP]?i?B(?:/s)?.*|\s*\([^)]*\))?|(?:downloading|fetching|receiving|resolving|unpacking|extracting|uploading|progress)\b.*\b\d{1,3}(?:\.\d+)?%.*)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex RestoreNoiseRegex = new(
+        @"^(?:Determining projects to restore\.{0,3}|All projects are up-to-date for restore\.?|Restored\s+.+|Nothing to do\.\s+None of the projects.*)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly JsonSerializerOptions TemplateJsonOpts = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -118,7 +138,9 @@ public sealed class JobNotifier : IDisposable
 
         string summaryBlock = string.Join('\n', tailLines);
         summaryBlock = AuditLogger.RedactSensitiveText(summaryBlock);
-        summaryBlock = ClampTailChars(summaryBlock, remaining);
+        summaryBlock = ok
+            ? ClampTailChars(summaryBlock, remaining)
+            : ClampChars(summaryBlock, remaining);
 
         header.AppendLine("输出摘要：");
         header.Append(summaryBlock);
@@ -583,33 +605,127 @@ public sealed class JobNotifier : IDisposable
 
     private static List<string> CollectLastNonEmptyLines(string stdoutTail, string stderrTail, bool ok, int maxLines)
     {
-        var lines = new List<string>(maxLines);
-        var primary = SplitNonEmptyLines(ok ? stdoutTail : stderrTail);
-        var secondary = SplitNonEmptyLines(ok ? stderrTail : stdoutTail);
+        var rawPrimary = SplitNonEmptyLines(ok ? stdoutTail : stderrTail);
+        var rawSecondary = SplitNonEmptyLines(ok ? stderrTail : stdoutTail);
 
-        var source = primary.Count > 0 ? primary : secondary;
-        int start = Math.Max(0, source.Count - maxLines);
-        for (int i = start; i < source.Count; i++)
+        var filteredPrimary = FilterNoiseLines(rawPrimary);
+        var filteredSecondary = FilterNoiseLines(rawSecondary);
+
+        if (ok)
         {
-            lines.Add(source[i]);
+            var source = filteredPrimary.Count > 0
+                ? filteredPrimary
+                : (rawPrimary.Count > 0
+                    ? rawPrimary
+                    : (filteredSecondary.Count > 0 ? filteredSecondary : rawSecondary));
+
+            int start = Math.Max(0, source.Count - maxLines);
+            return source.GetRange(start, source.Count - start);
         }
 
-        if (!ok && primary.Count > 0 && secondary.Count > 0 && lines.Count < 3)
+        List<string> primary = filteredPrimary.Count > 0
+            ? filteredPrimary
+            : (filteredSecondary.Count == 0 ? rawPrimary : []);
+        List<string> secondary = filteredSecondary.Count > 0
+            ? filteredSecondary
+            : (filteredPrimary.Count == 0 ? rawSecondary : []);
+
+        var lines = new List<string>(maxLines);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Prioritize high-signal error lines (stderr first, then stdout), deduplicated preserving order
+        foreach (string line in primary.Concat(secondary))
         {
-            int need = Math.Min(3 - lines.Count, secondary.Count);
-            lines.InsertRange(0, secondary.Skip(secondary.Count - need));
+            if (lines.Count >= maxLines) break;
+            if (HighSignalErrorRegex.IsMatch(line) && seen.Add(line))
+            {
+                lines.Add(line);
+            }
+        }
+
+        // Supplement with tail context lines up to maxLines
+        if (lines.Count < maxLines)
+        {
+            var contextPrimary = primary.Count > 0 ? primary : secondary;
+            AppendTailContext(lines, seen, contextPrimary, maxLines);
+
+            if (lines.Count < maxLines && primary.Count > 0 && secondary.Count > 0)
+            {
+                AppendTailContext(lines, seen, secondary, maxLines);
+            }
         }
 
         return lines;
     }
 
+    private static void AppendTailContext(List<string> target, HashSet<string> seen, List<string> pool, int maxLines)
+    {
+        var extra = new List<string>();
+        for (int i = pool.Count - 1; i >= 0 && target.Count + extra.Count < maxLines; i--)
+        {
+            string line = pool[i];
+            if (seen.Add(line))
+            {
+                extra.Add(line);
+            }
+        }
+        extra.Reverse();
+        target.AddRange(extra);
+    }
+
+    private static List<string> FilterNoiseLines(List<string> lines)
+    {
+        var filtered = new List<string>(lines.Count);
+        foreach (string line in lines)
+        {
+            if (!IsNoiseLine(line))
+            {
+                filtered.Add(line);
+            }
+        }
+        return filtered;
+    }
+
+    private static bool IsNoiseLine(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return true;
+        if (HighSignalErrorRegex.IsMatch(line)) return false;
+        return SeparatorOnlyRegex.IsMatch(line)
+            || ProgressNoiseRegex.IsMatch(line)
+            || RestoreNoiseRegex.IsMatch(line);
+    }
+
+    private static string StripAnsi(string text) =>
+        string.IsNullOrEmpty(text) ? string.Empty : AnsiEscapeRegex.Replace(text, string.Empty);
+
     private static List<string> SplitNonEmptyLines(string? text)
     {
         var list = new List<string>();
         if (string.IsNullOrWhiteSpace(text)) return list;
-        foreach (string raw in text.Split('\n'))
+
+        string normalized = text.Replace("\r\n", "\n");
+        foreach (string raw in normalized.Split('\n'))
         {
-            string clean = raw.TrimEnd('\r').Trim();
+            string clean;
+            if (raw.IndexOf('\r') >= 0)
+            {
+                clean = string.Empty;
+                string[] segments = raw.Split('\r');
+                for (int i = segments.Length - 1; i >= 0; i--)
+                {
+                    string candidate = StripAnsi(segments[i]).Trim();
+                    if (candidate.Length > 0)
+                    {
+                        clean = candidate;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                clean = StripAnsi(raw).Trim();
+            }
+
             if (clean.Length > 0) list.Add(clean);
         }
         return list;

@@ -194,7 +194,8 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             {
                 sw.Stop();
                 bool ok = upstreamResp["error"] is null && upstreamResp["result"]?["isError"]?.GetValue<bool>() != true;
-                _auditLogger.LogDone(toolName, toolArgs, sw.ElapsedMilliseconds, ok, tier: Id, originOverride: "remote");
+                string? err = ok ? null : ExtractRpcErrorMessage(upstreamResp);
+                _auditLogger.LogDone(toolName, toolArgs, sw.ElapsedMilliseconds, ok, tier: Id, error: err, originOverride: "remote");
             }
             return upstreamResp;
         }
@@ -308,6 +309,35 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             }
         }
         catch { }
+    }
+
+    private static string? ExtractRpcErrorMessage(JsonObject resp)
+    {
+        string? errMsg = resp["error"]?["message"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(errMsg)) return errMsg.Trim();
+        if (resp["error"] is JsonNode errNode)
+        {
+            string raw = errNode.ToJsonString();
+            if (!string.IsNullOrWhiteSpace(raw)) return raw;
+        }
+        if (resp["result"]?["content"] is JsonArray contentArr)
+        {
+            foreach (JsonNode? item in contentArr)
+            {
+                if (item is JsonObject obj &&
+                    string.Equals(obj["type"]?.GetValue<string>(), "text", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? txt = obj["text"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(txt)) return txt.Trim();
+                }
+            }
+            foreach (JsonNode? item in contentArr)
+            {
+                string? txt = item?["text"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(txt)) return txt.Trim();
+            }
+        }
+        return "upstream tool returned isError=true";
     }
 
     private static void ClampToolTextIfNeeded(JsonObject resp)

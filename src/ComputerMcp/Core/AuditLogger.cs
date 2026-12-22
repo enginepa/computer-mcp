@@ -144,7 +144,7 @@ public sealed class AuditLogger
                     }
                     else
                     {
-                        result[kv.Key] = TruncateString(RedactSensitiveText(s), MaxArgStringLen);
+                        result[kv.Key] = TruncateString(RedactSensitiveText(s), MaxArgStringLen, originalLen: s.Length);
                     }
                 }
                 else if (jv.TryGetValue<long>(out var l)) result[kv.Key] = l;
@@ -154,7 +154,9 @@ public sealed class AuditLogger
             }
             else if (kv.Value is JsonArray arr)
             {
-                result[kv.Key] = $"[array:{arr.Count}]";
+                result[kv.Key] = string.Equals(kv.Key, "edits", StringComparison.OrdinalIgnoreCase)
+                    ? SummarizeEditsArray(arr)
+                    : $"[array:{arr.Count}]";
             }
             else
             {
@@ -178,11 +180,75 @@ public sealed class AuditLogger
         return redacted;
     }
 
-    private static string? TruncateString(string? text, int maxLen)
+    private static string SummarizeEditsArray(JsonArray arr)
+    {
+        if (arr.Count == 0) return "[edits:0]";
+
+        int totalOldChars = 0;
+        int totalNewChars = 0;
+        string? firstOld = null;
+        string? firstNew = null;
+
+        foreach (JsonNode? item in arr)
+        {
+            if (item is not JsonObject obj) continue;
+            string oldStr = TryGetJsonString(obj, "oldText") ?? TryGetJsonString(obj, "old_text") ?? string.Empty;
+            string newStr = TryGetJsonString(obj, "newText") ?? TryGetJsonString(obj, "new_text") ?? string.Empty;
+            totalOldChars += oldStr.Length;
+            totalNewChars += newStr.Length;
+            if (firstOld is null && firstNew is null)
+            {
+                firstOld = CompactPreview(oldStr, 60);
+                firstNew = CompactPreview(newStr, 60);
+            }
+        }
+
+        string previewPart = firstOld is not null || firstNew is not null
+            ? $", first=\"{firstOld ?? string.Empty}\"->\"{firstNew ?? string.Empty}\""
+            : string.Empty;
+        string summary = $"[edits:{arr.Count}, oldChars={totalOldChars}, newChars={totalNewChars}{previewPart}]";
+        return TruncateString(summary, MaxArgStringLen) ?? summary;
+    }
+
+    private static string? TryGetJsonString(JsonObject obj, string key)
+    {
+        try
+        {
+            return obj[key] is JsonValue jv && jv.TryGetValue<string>(out string? s) ? s : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string CompactPreview(string raw, int maxLen)
+    {
+        if (string.IsNullOrEmpty(raw)) return string.Empty;
+        if (raw.Contains("base64,", StringComparison.OrdinalIgnoreCase) ||
+            raw.StartsWith("base64://", StringComparison.OrdinalIgnoreCase))
+        {
+            return "[REDACTED_BASE64]";
+        }
+
+        string clean = RedactSensitiveText(raw)
+            .Replace("\r\n", " ")
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Replace('\t', ' ')
+            .Trim();
+        if (clean.Length <= maxLen) return clean;
+        return maxLen <= 3 ? clean[..Math.Max(0, maxLen)] : string.Concat(clean.AsSpan(0, maxLen - 3), "...");
+    }
+
+    private static string? TruncateString(string? text, int maxLen, int? originalLen = null)
     {
         if (string.IsNullOrEmpty(text)) return text;
         if (text.Length <= maxLen) return text;
-        return string.Concat(text.AsSpan(0, maxLen - 14), "...[truncated]");
+        int reportedLen = originalLen ?? text.Length;
+        string suffix = $"...[truncated, len={reportedLen}]";
+        int keep = Math.Max(0, maxLen - suffix.Length);
+        return string.Concat(text.AsSpan(0, keep), suffix);
     }
 
     private void WriteRecord(object payload)
