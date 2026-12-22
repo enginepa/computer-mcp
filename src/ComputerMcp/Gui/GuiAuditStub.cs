@@ -14,7 +14,7 @@ internal sealed record AuditEntry(
     string? ErrorCode);
 
 /// <summary>
-/// No-op stub for migrated GuiServer; unified PulseDesk-compatible auditing is performed by ComputerMcp.Core.AuditLogger.
+/// No-op stub for migrated GuiServer; unified auditing is performed by ComputerMcp.Core.AuditLogger.
 /// </summary>
 internal sealed class AuditLogger
 {

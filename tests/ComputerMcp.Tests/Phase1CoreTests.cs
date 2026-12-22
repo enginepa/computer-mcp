@@ -194,7 +194,7 @@ public sealed class Phase1CoreTests : IDisposable
     }
 
     [Fact]
-    public void AuditLoggerWritesPulseDeskCompatibleRedactedJsonl()
+    public void AuditLoggerWritesRedactedJsonl()
     {
         string logPath = Path.Combine(_tempDir, "audit.jsonl");
         var logger = new Core.AuditLogger(logPath, serverId: "computer-mcp", origin: "remote");

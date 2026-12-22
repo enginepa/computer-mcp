@@ -54,7 +54,7 @@ public sealed class TokenBucket
 }
 
 /// <summary>
-/// Lock-free runtime MCP token telemetry collector with CC-Switch-compatible local JSONL ledger persistence.
+/// Lock-free runtime MCP token telemetry collector with local JSONL ledger persistence.
 /// </summary>
 public sealed class TokenMetricsCollector
 {
