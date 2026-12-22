@@ -8,7 +8,7 @@
 
 大多数桌面 Agent 方案把本地电脑拆成一堆彼此孤立的无状态封装：一个服务管 Shell，一个管文件，一个管截图，一个管浏览器，外面再套一层反向代理做鉴权。每一层都看不到彼此的状态、安全边界和 Token 开销。
 
-ComputerMcp 把本地工作站视为一个单进程托管的 Agent 运行时。执行、桌面感知、规则注入、安全门禁、审计观测与远程路由共享同一个控制面，从架构上协同而不是互相打架。
+ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时。执行、桌面感知、规则注入、安全门禁、审计观测与远程路由共享同一个控制面，彼此协同而不互相打架。
 
 ### 核心设计
 
@@ -16,7 +16,7 @@ ComputerMcp 把本地工作站视为一个单进程托管的 Agent 运行时。�
 - **统一控制面**：通过本地中英双语 `/ui` 控制台热重载运行时配置，即时生效默认 Shell、安全策略、受保护目录、Worker 会话上限与完成通知，无需重启。开启 `Paused` 急停时，同时阻断 `L1` 与 GUI 的新写入并立即终止在途后台进程树。
 - **一致的安全与审计边界**：`SafetyGuard` 统一覆盖文件写入、`run_cmd` 与 `verifyCmd` 钩子，提供命令黑名单、符号链接与 NTFS 联接点真实路径校验以及绑定会话和工作目录的高危确认。所有调用均进入带凭据脱敏和 `10MB x 5` 轮转的 JSONL `AuditLogger` 与实时 Token 监控。
 - **服务端接管上下文纪律**：`EnvironmentProbe` 在 `initialize` 阶段直接声明真实系统、Shell 与 CLI 基线；`WorkspaceRulesInjector` 按最近目录优先并去重注入规则，同时为全局规则预留独立预算，避免不可信项目文件挤占全局防线；`WorkerBindingStore` 管理 `agy` 持久化会话绑定并按缓存收益自动轮换。
-- **面向人类共用的真实桌面**：GUI 交互默认走无焦点优先路径——优先使用 UIA ControlPattern、后台 `PostMessage` 提交以及按窗口离屏采集的 `PrintWindow` 防遮挡抓图，尽量不抢前台焦点与鼠标。物理输入时由穿透式 `EdgeGlowOverlay` 边缘灯提示状态，也可通过 `COMPUTER_MCP_USER_GUARD_MS` 按需开启 `UserInputWatchdog` 实现人工键鼠即时让权。
+- **面向人类共用的真实桌面**：GUI 交互默认走无焦点优先路径，优先使用 UIA ControlPattern、后台 `PostMessage` 提交和按窗口离屏采集的 `PrintWindow` 防遮挡抓图，尽量不抢前台焦点与鼠标。物理输入时由穿透式 `EdgeGlowOverlay` 边缘灯提示状态，也可通过 `COMPUTER_MCP_USER_GUARD_MS` 按需开启 `UserInputWatchdog`，在人工操作键鼠时立即让权。
 
 ### 安全边界与规划
 
@@ -28,7 +28,7 @@ ComputerMcp 把本地工作站视为一个单进程托管的 Agent 运行时。�
 | 层级 | 工具数 | 能力概览 |
 | :--- | :---: | :--- |
 | **L1 · CLI、文件与派单** | 10 + 2 | 同步优先 `run_cmd`，默认 UTF-8 Git Bash、超时自动转后台并由 `job_ctl` 交互管理；支持多编码与 >4 MB / 64 位 >2 GB 流式读取及 NTFS 共享重试的 `read_file`；支持多块替换、失配 15 行上下文提示与落盘前 `verifyCmd` 校验的原子 `edit_file`；`write_file`、`list_dir`、`fs_ops`；原生 `rg`/`fd` 封装 `grep_code` 批量 `patterns[]` 与 `find_files` `includeIgnored`；多通道 `dispatch_worker` 及网关桥接 `upstream_tools`、`upstream_call`。 |
-| **L2–L4 · Windows GUI** | 19 | 融合 `UIAutomation + WinRT OCR`、包围盒去重、`rootWebAreaOnly` 与 `diffFromLast` 增量模式的 `get_screen_snapshot`；支持 1–25 步批量预校验执行与 `wait_for_ui` 的 `run_steps`；默认无焦点优先的 `click_element` 与 `type_into_element`；多尺度灰度模板匹配 `find_icon`；支持按窗口防遮挡 `PrintWindow` 与局部 1:1 物理像素裁剪的 `take_screenshot` 并附带 `captureSource` 与体积元数据；`list_windows`、`focus_window`、`get_ui_elements`、`annotate_screen` 及 Win32 `SendInput` 兜底。 |
+| **L2–L4 · Windows GUI** | 15 | 融合 `UIAutomation + WinRT OCR`、包围盒去重、`rootWebAreaOnly` 与 `diffFromLast` 增量模式的 `get_screen_snapshot`；支持 1–25 步批量预校验执行与 `wait_for_ui` 的 `run_steps`；默认无焦点优先的 `click_element` 与 `type_into_element`；多尺度灰度模板匹配 `find_icon`；支持按窗口防遮挡 `PrintWindow` 与局部 1:1 物理像素裁剪的 `take_screenshot` 并附带 `captureSource` 与体积元数据；`list_windows`、`focus_window`、`annotate_screen` 及 Win32 `SendInput` 兜底。 |
 | **非 CDP 浏览器桥接** | 扩展 | 位于 `extensions/browser-bridge/server/index.mjs` 的 Manifest V3 扩展与本地 stdio MCP 服务，零 CDP 与 `chrome.debugger` 依赖，支持本地 Token 鉴权、AI 标签组隔离、可选只读模式、重复列表聚类、反蜜罐过滤与 DOM 差分。 |
 | **单端口统一网关** | `--gateway` | 内置 OAuth 2.1、PKCE `S256`、RFC 7591 DCR、RFC 9728 受保护资源元数据、CSRF 防护、`Host` DNS 重绑定守卫、暴力破解锁定与 SHA-256 持久化令牌。同端口暴露进程内 `/computer` 与隔离的外部 `stdio`/`http` 上游路由、Token 统计 `GET /metrics/tokens`、多渠道完成通知 `POST /api/notify`、Windows 原生托盘图标与本地中英双语控制面板 `GET /ui`。 |
 

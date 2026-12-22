@@ -2,6 +2,21 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.4.0] - 2026-12-22
+
+### Added
+- **Focusless-First Windows GUI Execution**: `click_element` and `type_into_element` now default to `preferBackground: true`, using UIA ControlPatterns and background `PostMessage` Enter submission before falling back to physical input. `take_screenshot` adds occluded per-window `PrintWindow` capture with a 16x16 blank-frame guard, automatic `CopyFromScreen` fallback, and `captureSource` metadata.
+- **L1 Editing & Search Ergonomics**: `edit_file` returns nearest matching context lines when a hunk fails to match; `grep_code` supports batch multi-pattern search via `patterns[]`.
+- **Stress, Endurance & Background MVP Test Suites**: Added unit tests for focusless GUI paths (`BackgroundParallelMvpTests`) and opt-in stress and endurance benchmarks (`Phase9ExtremeStressTests`, `Phase10Extreme100xBenchTests`, `Phase11AdversarialEnduranceTests`).
+
+### Changed
+- **Opt-In `UserInputWatchdog`**: Disabled automatic abort on human mouse movement by default so background GUI automation can share the desktop; set `COMPUTER_MCP_USER_GUARD_MS` to enable immediate yielding.
+- **Streaming `read_file` & Rule Head Cache**: `read_file` streams files over 4 MB and 64-bit >2 GB offsets with NTFS sharing-violation retries; `WorkspaceRulesInjector` caches rule file heads to reduce repeated disk reads.
+- **Internal Cleanup & Documentation Parity**: Consolidated duplicate Win32 P/Invokes into `Win32Native`, cached hot-path `JsonSerializerOptions`, removed unused internal helpers, and aligned `README.md` with `README.zh-CN.md`.
+
+### Fixed
+- **Rules Budget & High-DPI Icon Matching**: Fixed a global rules budget bypass in `WorkspaceRulesInjector` and 1080p scaling edge cases in `IconMatcher`.
+
 ## [1.3.1] - 2026-12-22
 
 ### Security & Hardening
