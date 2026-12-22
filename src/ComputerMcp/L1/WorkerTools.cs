@@ -22,6 +22,7 @@ public sealed record AgyRunMetadata(
 public static class WorkerTools
 {
     public const string DefaultAgyModel = "gemini-helium-high";
+    public const int DefaultTimeoutMs = 12_000;
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly Regex RateLimitRegex = new(
@@ -34,7 +35,7 @@ public static class WorkerTools
         @"^[A-Za-z0-9._:/-]{1,128}$",
         RegexOptions.Compiled);
 
-    public static async Task<object> DispatchWorkerAsync(
+    public static Task<object> DispatchWorkerAsync(
         string workdir,
         string taskSpec,
         List<string> allowedPaths,
@@ -47,7 +48,41 @@ public static class WorkerTools
         string? binding = null,
         WorkerBindingStore? bindingStore = null,
         WorkerBindingSettings? bindingSettings = null,
-        bool verifyCmdApproved = false)
+        bool verifyCmdApproved = false,
+        bool background = false) =>
+        DispatchWorkerCoreAsync(
+            workdir,
+            taskSpec,
+            allowedPaths,
+            verifyCmd,
+            channel,
+            timeoutMs,
+            jobManager,
+            model,
+            resumeSessionId,
+            binding,
+            bindingStore,
+            bindingSettings,
+            verifyCmdApproved,
+            background,
+            invocationBuilder: null);
+
+    internal static async Task<object> DispatchWorkerCoreAsync(
+        string workdir,
+        string taskSpec,
+        List<string> allowedPaths,
+        string? verifyCmd,
+        string channel,
+        int timeoutMs,
+        ProcessJobManager jobManager,
+        string? model,
+        string? resumeSessionId,
+        string? binding,
+        WorkerBindingStore? bindingStore,
+        WorkerBindingSettings? bindingSettings,
+        bool verifyCmdApproved,
+        bool background,
+        Func<string, string, string?, string?, (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason)>? invocationBuilder)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -134,7 +169,9 @@ public static class WorkerTools
                 effectiveResumeId = bindingDecision.ResumeSessionId;
             }
 
-            var (cmd, env, available, skipReason) = BuildWorkerInvocation(ch, specFile, model, effectiveResumeId);
+            var (cmd, env, available, skipReason) = invocationBuilder is not null
+                ? invocationBuilder(ch, specFile, model, effectiveResumeId)
+                : BuildWorkerInvocation(ch, specFile, model, effectiveResumeId);
             if (!available)
             {
                 attempts.Add(new { channel = ch, skipped = true, reason = skipReason });
@@ -142,7 +179,8 @@ public static class WorkerTools
             }
 
             string? preRunGitStatus = null;
-            if (normalizedBinding is not null &&
+            if (!background &&
+                normalizedBinding is not null &&
                 activeStore is not null &&
                 string.Equals(ch, "agy", StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(effectiveResumeId) &&
@@ -157,11 +195,11 @@ public static class WorkerTools
                 shell: "cmd",
                 cwd: fullWorkDir,
                 timeoutMs: timeoutMs,
-                background: false,
+                background: background,
                 extraEnv: env,
                 label: $"worker:{ch}");
 
-            // If still running after timeoutMs, immediately return background handle so caller can track via job_ctl
+            // If started in background or still running after timeoutMs, immediately return background handle so caller can track via job_ctl
             if (run.Status == "running" && run.JobId is not null)
             {
                 return new
@@ -178,7 +216,9 @@ public static class WorkerTools
                     },
                     stdoutTail = run.Stdout,
                     stderrTail = run.Stderr,
-                    note = "Worker 已转入后台执行，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。",
+                    note = background
+                        ? "Worker 已在后台启动，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。"
+                        : "Worker 已转入后台执行，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。",
                 };
             }
 

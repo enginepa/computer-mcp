@@ -172,7 +172,7 @@ public sealed class McpServer
         ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
-        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "confirmToken"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "background", "confirmToken"],
         ["upstream_tools"] = ["route", "filter", "includeSchema"],
         ["upstream_call"] = ["route", "tool", "arguments"],
     };
@@ -662,7 +662,8 @@ public sealed class McpServer
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
         string? binding = GetString(args, "binding");
-        int timeoutMs = GetInt(args, "timeoutMs", ProcessJobManager.DefaultTimeoutMs);
+        int timeoutMs = GetInt(args, "timeoutMs", WorkerTools.DefaultTimeoutMs);
+        bool background = GetBool(args, "background", false);
 
         return await WorkerTools.DispatchWorkerAsync(
             workdir,
@@ -677,7 +678,8 @@ public sealed class McpServer
             binding,
             _workerBindings,
             _settings.WorkerBindings,
-            verifyCmdApproved);
+            verifyCmdApproved,
+            background);
     }
 
     private static List<string> ExtractReadFileTargets(JsonObject args)
@@ -1210,6 +1212,7 @@ public sealed class McpServer
                     resumeSessionId = new { type = "string" },
                     binding = new { type = "string" },
                     timeoutMs = new { type = "integer" },
+                    background = new { type = "boolean" },
                     confirmToken = new { type = "string" },
                 }
             }

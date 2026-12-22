@@ -12,5 +12,5 @@
 
 ## Engineering Baselines
 - Structured JSONL audit logging must emit paired `start` and terminal (`done`/`error`) events with redaction, truncation, and log rotation (10MB x 5).
-- Long-running commands (`run_cmd`, `dispatch_worker`) default to synchronous short-wait (`25000ms`) and automatically transition to background `jobId` on timeout rather than failing or blocking indefinitely.
+- Long-running commands default to synchronous short-wait (`run_cmd`: `15000ms`, `dispatch_worker`: `12000ms`, with optional `background: true`) and automatically transition to background `jobId` on timeout rather than failing or blocking indefinitely.
 - Never commit `.local/`, `.env`, secrets, or runtime logs.

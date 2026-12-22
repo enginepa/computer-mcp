@@ -89,7 +89,7 @@ public sealed class ManagedJob
 
 public sealed class ProcessJobManager
 {
-    public const int DefaultTimeoutMs = 25_000;
+    public const int DefaultTimeoutMs = 15_000;
     public const int DefaultMaxOutputChars = 16_000;
 
     private readonly ConcurrentDictionary<string, ManagedJob> _jobs = new(StringComparer.Ordinal);

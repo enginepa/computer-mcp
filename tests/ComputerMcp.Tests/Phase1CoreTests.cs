@@ -118,8 +118,17 @@ public sealed class Phase1CoreTests : IDisposable
     }
 
     [Fact]
+    public void DefaultTimeoutsStayBelowGatewayDeadline()
+    {
+        Assert.Equal(15_000, ProcessJobManager.DefaultTimeoutMs);
+        Assert.Equal(12_000, WorkerTools.DefaultTimeoutMs);
+    }
+
+    [Fact]
     public async Task RunCmdSupportsUtf8BashAndTimeoutToBackgroundJob()
     {
+        Assert.Equal(15_000, ProcessJobManager.DefaultTimeoutMs);
+
         var jobMgr = new ProcessJobManager();
 
         var fast = await jobMgr.RunAsync("echo '你好 ComputerMcp'", shell: "bash", cwd: _tempDir, timeoutMs: 10_000);

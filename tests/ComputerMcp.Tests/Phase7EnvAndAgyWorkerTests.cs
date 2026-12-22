@@ -137,6 +137,8 @@ public sealed class Phase7EnvAndAgyWorkerTests
         Assert.Contains("agy", channels);
         Assert.NotNull(workerDef["inputSchema"]!["properties"]!["model"]);
         Assert.NotNull(workerDef["inputSchema"]!["properties"]!["resumeSessionId"]);
+        Assert.NotNull(workerDef["inputSchema"]!["properties"]!["background"]);
+        Assert.Equal("boolean", workerDef["inputSchema"]!["properties"]!["background"]!["type"]!.GetValue<string>());
 
         var report = TokenEstimator.AnalyzeToolSchemas(tools1);
         Assert.True(report.TotalEstimatedTokens < 5200,
@@ -266,6 +268,121 @@ public sealed class Phase7EnvAndAgyWorkerTests
     }
 
     [Fact]
+    public async Task DispatchWorker_BackgroundTrueReturnsRunningImmediatelyAndReleasesBindingLease()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-bg-{Guid.NewGuid():N}");
+        string binDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(binDir);
+        string fakeClaude = Path.Combine(binDir, "claude.cmd");
+        File.WriteAllText(fakeClaude, "@echo off\r\necho worker-bg-started\r\nping -n 8 127.0.0.1 >nul\r\n");
+
+        string? prevPath = Environment.GetEnvironmentVariable("PATH");
+        string? prevTemp = Environment.GetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR");
+        var jobManager = new ProcessJobManager();
+        var bindingStore = new WorkerBindingStore(Path.Combine(tempRoot, "bindings.json"));
+        var server = new McpServer(jobManager: jobManager, workerBindings: bindingStore);
+        var createdJobs = new List<string>();
+        var createdSpecs = new List<string>();
+
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", $"{binDir}{Path.PathSeparator}{prevPath}");
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR", tempRoot);
+
+            Assert.Equal(12_000, WorkerTools.DefaultTimeoutMs);
+            Assert.Equal(15_000, ProcessJobManager.DefaultTimeoutMs);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var resp1 = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 10,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "dispatch_worker",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["workdir"] = tempRoot,
+                        ["taskSpec"] = "background smoke task",
+                        ["allowedPaths"] = new JsonArray("README.md"),
+                        ["channel"] = "claude",
+                        ["binding"] = "bg-lease-check",
+                        ["background"] = true,
+                    },
+                },
+            });
+            sw.Stop();
+
+            Assert.NotNull(resp1);
+            Assert.Null(resp1!["result"]?["isError"]);
+            string payloadText = resp1["result"]!["content"]!
+                .AsArray()
+                .Select(c => c!["text"]!.GetValue<string>())
+                .First(t => t.Contains("\"jobId\"", StringComparison.Ordinal));
+            var payload = JsonNode.Parse(payloadText)!.AsObject();
+
+            Assert.Equal("running", payload["status"]!.GetValue<string>());
+            Assert.Equal("claude", payload["channelUsed"]!.GetValue<string>());
+            string jobId1 = payload["jobId"]!.GetValue<string>();
+            string specFile1 = payload["specFile"]!.GetValue<string>();
+            createdJobs.Add(jobId1);
+            createdSpecs.Add(specFile1);
+
+            Assert.False(string.IsNullOrWhiteSpace(jobId1));
+            Assert.True(File.Exists(specFile1));
+            Assert.Equal("bg-lease-check", payload["binding"]!["alias"]!.GetValue<string>());
+            Assert.NotNull(payload["stdoutTail"]);
+            Assert.NotNull(payload["stderrTail"]);
+            Assert.False(string.IsNullOrWhiteSpace(payload["note"]!.GetValue<string>()));
+            Assert.True(sw.ElapsedMilliseconds < 5_000, $"Expected immediate return, took {sw.ElapsedMilliseconds}ms");
+
+            // Lease must be released after returning running handle so the alias is not permanently locked
+            var resp2 = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 11,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "dispatch_worker",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["workdir"] = tempRoot,
+                        ["taskSpec"] = "second background call reusing alias",
+                        ["allowedPaths"] = new JsonArray("README.md"),
+                        ["channel"] = "claude",
+                        ["binding"] = "bg-lease-check",
+                        ["background"] = true,
+                    },
+                },
+            });
+            Assert.Null(resp2!["result"]?["isError"]);
+            var payload2 = JsonNode.Parse(resp2["result"]!["content"]!
+                .AsArray()
+                .Select(c => c!["text"]!.GetValue<string>())
+                .First(t => t.Contains("\"jobId\"", StringComparison.Ordinal)))!.AsObject();
+            Assert.Equal("running", payload2["status"]!.GetValue<string>());
+            createdJobs.Add(payload2["jobId"]!.GetValue<string>());
+            createdSpecs.Add(payload2["specFile"]!.GetValue<string>());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", prevPath);
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR", prevTemp);
+            foreach (string id in createdJobs)
+            {
+                try { jobManager.KillJob(id); } catch { }
+            }
+            foreach (string spec in createdSpecs)
+            {
+                try { if (File.Exists(spec)) File.Delete(spec); } catch { }
+            }
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task DispatchWorker_RejectsUnknownChannelAndMentionsAgy()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-{Guid.NewGuid():N}");
@@ -285,6 +402,65 @@ public sealed class Phase7EnvAndAgyWorkerTests
         }
         finally
         {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DispatchWorker_DefaultTimeoutIs12s_AndBackgroundReturnsRunningWithReleasedBinding()
+    {
+        Assert.Equal(12_000, WorkerTools.DefaultTimeoutMs);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-bg-{Guid.NewGuid():N}");
+        string storePath = Path.Combine(tempDir, "bindings.json");
+        Directory.CreateDirectory(tempDir);
+        var jobMgr = new ProcessJobManager();
+        var store = new WorkerBindingStore(storePath);
+        string? jobId = null;
+
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            object result = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "background test task",
+                allowedPaths: ["README.md"],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: WorkerTools.DefaultTimeoutMs,
+                jobManager: jobMgr,
+                model: "gemini-helium-high",
+                resumeSessionId: null,
+                binding: "bg-alias",
+                bindingStore: store,
+                bindingSettings: null,
+                verifyCmdApproved: false,
+                background: true,
+                invocationBuilder: (_, _, _, _) => ("ping -n 6 127.0.0.1", new Dictionary<string, string>(), true, null));
+            sw.Stop();
+
+            var node = System.Text.Json.JsonSerializer.SerializeToNode(result)!.AsObject();
+            Assert.Equal("running", node["status"]!.GetValue<string>());
+            Assert.Equal("agy", node["channelUsed"]!.GetValue<string>());
+            jobId = node["jobId"]!.GetValue<string>();
+            Assert.False(string.IsNullOrWhiteSpace(jobId));
+            Assert.False(string.IsNullOrWhiteSpace(node["specFile"]!.GetValue<string>()));
+            Assert.Equal("bg-alias", node["binding"]!["alias"]!.GetValue<string>());
+            Assert.NotNull(node["stdoutTail"]);
+            Assert.NotNull(node["stderrTail"]);
+            Assert.Contains("job_ctl", node["note"]!.GetValue<string>());
+            Assert.True(sw.ElapsedMilliseconds < 5000, $"Expected fast background return, took {sw.ElapsedMilliseconds}ms");
+
+            // Ensure binding lease was released on background return so alias is not permanently locked
+            Assert.True(store.TryAcquire("bg-alias", out IDisposable? nextLease));
+            nextLease?.Dispose();
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(jobId))
+            {
+                try { jobMgr.KillJob(jobId); } catch { }
+            }
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
