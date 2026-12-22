@@ -2,49 +2,35 @@
 
 [English](README.md) | **简体中文**
 
-基于 `.NET 11`（`net11.0-windows10.0.19041.0`）构建的原生 Windows 统一 **Model Context Protocol (MCP)** 运行时：将高频 CLI/代码原语（`L1`）、文本优先的 Windows 桌面自动化（`L2-L4`）、非 CDP 浏览器扩展桥接与单端口多路由 MCP 网关（`--gateway`）收敛为单个可执行程序。
+基于 `.NET 11` 构建的原生 Windows 统一 Model Context Protocol 运行时。它将代码与命令行原语、文本优先的 Windows 桌面自动化、非 CDP 浏览器扩展桥接与单端口多路由 OAuth 2.1 网关收敛进单个可执行程序。
 
 ## 为什么是 ComputerMcp？
 
-大多数 Agent 桌面方案把本地电脑拆成一堆彼此孤立的无状态封装：一个 Server 管 Shell，一个管文件，一个管截图，一个管浏览器，外面再套一层反向代理或鉴权转发。每一层都看不到彼此的状态、安全边界和 Token 开销。
+大多数桌面 Agent 方案把本地电脑拆成一堆彼此孤立的无状态封装：一个服务管 Shell，一个管文件，一个管截图，一个管浏览器，外面再套一层反向代理做鉴权。每一层都看不到彼此的状态、安全边界和 Token 开销。
 
-**ComputerMcp 的出发点不同：它把本地电脑视为一个由单进程托管的 Agent 运行时。** 执行、桌面感知、上下文注入、安全门禁、审计观测与远程路由共享同一个进程和状态模型，从架构层面协同而不是互相打架。
+ComputerMcp 把本地工作站视为一个单进程托管的 Agent 运行时。执行、桌面感知、规则注入、安全门禁、审计观测与远程路由共享同一个控制面，从架构上协同而不是互相打架。
 
-### 核心差异点
+### 核心设计
 
-- **成本递增的交互层级（CLI 优先、语义次之、像素兜底）**
-  不靠反复全屏截图硬扛 Windows 桌面（延迟高、坐标脆弱、视觉 Token 消耗大），而是建立清晰的逐级升级路径：Agent 优先使用确定性的 CLI 与文件原语（`L1`）；遇到桌面交互时升级为融合 `UIAutomation + WinRT OCR` 的短 ID 语义文本快照与差分模式（`L2`）；仅当语义树缺失时才退回局部物理像素截图（`L3`）或灰度模板匹配。
-- **贯穿 CLI、GUI、后台任务、Worker 与网关的单一控制面**
-  所有能力运行在同一宿主内，状态天然打通：
-  - **统一热重载配置**：单一 `RuntimeSettings`（通过本地 `/ui` 控制台实时管理）同时控制默认 Shell、安全开关、受保护目录、Worker 会话绑定上限与出站通知渠道，无需重启。
-  - **完整的生命周期与真急停**：长耗时命令与外派编码 Worker（`run_cmd`、`dispatch_worker`）采用短同步等待 + 超时自动转后台（`job_ctl`），完成后由内置 `JobNotifier` 自动多渠道通知；开启 `Paused` 急停时，不仅阻断 `L1` 与 GUI 的新写入请求，还会立即终止在途后台进程树（`ProcessJobManager.KillAllActive`）。
-  - **一致的安全与审计边界**：`SafetyGuard`（命令黑名单、支持符号链接/NTFS 联接点解析的路径保护、绑定 `sessionId` 与 `cwd` 的高危确认）统一覆盖文件写入、`edit_file(verifyCmd)`、`run_cmd` 与 `dispatch_worker(verifyCmd)`。每次调用统一进入带凭据脱敏的 JSONL `AuditLogger` 与实时 `TokenMetricsCollector`。
-  - **网关作为统一能力枢纽**：外部 `stdio` 与 `http` MCP 服务（含非 CDP `browser-bridge`）挂载在同一 OAuth 2.1 网关下，可直接经由 `/computer` 的 `upstream_tools` / `upstream_call` 桥接调用，免去多套鉴权代理与客户端配置膨胀。
-- **服务端接管上下文与 Token 纪律**
-  传统工具链里，模型需要反复消耗轮次去探查本机环境、重读项目规范或吞吐未裁剪输出。ComputerMcp 把这部分工作收归运行时：`EnvironmentProbe` 在 `initialize` 阶段自动声明真实 OS/Shell/CLI 基线；`WorkspaceRulesInjector` 按“最近目录优先 + 会话去重”注入工作区规则，并为全局 `GEMINI.md` 预留独立预算，防止不可信项目规则挤占全局防线；`edit_file` 按文件路径加锁串行化写入并在落盘前校验 `verifyCmd`；`dispatch_worker` 通过 `WorkerBindingStore` 管理 `agy` 持久化会话绑定，按缓存收益自动轮换过期对话。
-- **面向人类共用的真实桌面**
-  自动化工具运行在开发者日常使用的电脑上，必须“让权”而不是抢控制权。`UserInputWatchdog` 检测到人工键鼠输入时立即中止自动化（`ERR_USER_CONTROL`）；穿透式 `EdgeGlowOverlay` 用边缘呼吸灯提示自动化正在运行，不拦截任何鼠标点击。
+- **逐级升级的交互模型**：优先在 `L1` 用确定性的 CLI 和文件工具完成任务；需要桌面交互时升级到 `L2` 的 `UIAutomation + WinRT OCR` 融合文本快照，以短元素 ID 和差分模式定位；仅在语义树缺失时才退回 `L3–L4` 的局部物理像素截图或灰度模板匹配。
+- **统一控制面**：通过本地中英双语 `/ui` 控制台热重载运行时配置，即时生效默认 Shell、安全策略、受保护目录、Worker 会话上限与完成通知，无需重启。开启 `Paused` 急停时，同时阻断 `L1` 与 GUI 的新写入并立即终止在途后台进程树。
+- **一致的安全与审计边界**：`SafetyGuard` 统一覆盖文件写入、`run_cmd` 与 `verifyCmd` 钩子，提供命令黑名单、符号链接与 NTFS 联接点真实路径校验以及绑定会话和工作目录的高危确认。所有调用均进入带凭据脱敏和 `10MB x 5` 轮转的 JSONL `AuditLogger` 与实时 Token 监控。
+- **服务端接管上下文纪律**：`EnvironmentProbe` 在 `initialize` 阶段直接声明真实系统、Shell 与 CLI 基线；`WorkspaceRulesInjector` 按最近目录优先并去重注入规则，同时为全局规则预留独立预算，避免不可信项目文件挤占全局防线；`WorkerBindingStore` 管理 `agy` 持久化会话绑定并按缓存收益自动轮换。
+- **面向人类共用的真实桌面**：GUI 交互默认走无焦点优先路径——优先使用 UIA ControlPattern、后台 `PostMessage` 提交以及按窗口离屏采集的 `PrintWindow` 防遮挡抓图，尽量不抢前台焦点与鼠标。物理输入时由穿透式 `EdgeGlowOverlay` 边缘灯提示状态，也可通过 `COMPUTER_MCP_USER_GUARD_MS` 按需开启 `UserInputWatchdog` 实现人工键鼠即时让权。
 
-### 已实现能力与明确边界
+### 安全边界与规划
 
-- **当前已实现（`v1.3.1`）**：统一 `L1–L4` Windows 运行时、单端口 OAuth 2.1 多路由网关、`SafetyGuard`（含重解析点路径校验与 `verifyCmd` 落盘前门禁）、按文件加锁编辑、`ProcessJobManager` 急停终止、`agy` 缓存感知会话绑定、`WorkspaceRulesInjector` 全局预算保护、多渠道 `JobNotifier`（`toast` / `mcp` / `webhook` / `http`）、脱敏 `AuditLogger`、实时 Token 监控、内置中英双语 `/ui` 控制台及非 CDP `browser-bridge`。
-- **明确边界与后续规划**：ComputerMcp 提供的是**应用层防误操作与常规越权防护栏**，而非 OS/容器级强隔离沙箱。当前高危命令确认采用绑定会话与工作目录的带内 `confirmToken`；**带外 `/ui` 交互式人工审批**、**控制面与数据面鉴权拆分**以及面向本地 CLI 的**多 Profile 路由**（如纯桌面 `/gui` 子集）规划在后续小版本中推进。
+- **当前定位**：ComputerMcp 提供的是**应用层防误操作与常规越权防护栏**，而非操作系统或容器级强隔离沙箱。当前高危确认采用绑定会话与目录的带内 `confirmToken`。
+- **后续规划**：带外 `/ui` 交互式人工审批、控制面与数据面鉴权拆分，以及面向本地编码 CLI 的多 Profile 路由，例如纯桌面 `/gui` 子集。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 核心能力
 
-- **L1 — CLI、文件、搜索与 Worker 派单（10 个工具）**：
-  - 同步优先 `run_cmd`（默认 Git Bash，支持 `cmd` / `direct` / `pwsh`），强制 UTF-8、超时自动转后台 `jobId` 并由 `job_ctl` 交互控制（`list` / `status` / `read_output` / `send_input` / `kill`）。
-  - 多编码行号读取 `read_file`（`UTF-8` / `UTF-16LE` / `GBK`、负偏移读尾部、图像内联块）、原子多块替换 `edit_file`（支持可选 `verifyCmd`）、`write_file`、`list_dir`、`fs_ops`、原生 `rg`/`fd` 封装（`grep_code`、`find_files`）与多通道 CLI Worker 派单 `dispatch_worker`。
-- **L2–L4 — 文本优先的 Windows GUI 自动化（14 个工具）**：
-  - `get_screen_snapshot`：`UIAutomation` + `WinRT OCR` 融合，短元素 ID、`maxOcrElements` 上限、UIA 包围盒去重、`rootWebAreaOnly` 浏览器锚定与 `diffFromLast` 增量模式。
-  - `run_steps` 与 `wait_for_ui`：单次批量执行 1–25 步 GUI 操作，执行前全量预校验、遇错即停、可选附带尾部差分快照。
-  - `click_element`、`type_into_element`、`find_icon`（多尺度灰度模板匹配，支持深浅色反转）、局部优先 1:1 物理像素 `take_screenshot` 与 Win32 `SendInput` 兜底（`unicode` / `scancode` / `clipboard`）。
-  - `UserInputWatchdog` 人工让权守卫与 `EdgeGlowOverlay` 边缘视觉反馈。
-- **非 CDP 浏览器桥接（`extensions/browser-bridge`）**：
-  - Manifest V3 扩展 + 本地 stdio MCP Server（`server/index.mjs`），零 `chrome.debugger` / CDP 依赖，支持本地 Token 鉴权、AI 标签组隔离、可选只读模式、重复列表聚类、反蜜罐过滤与 DOM 差分。
-- **单端口统一鉴权多路由 MCP 网关（`--gateway`）**：
-  - 内置 OAuth 2.1 + PKCE（`S256`）+ RFC 7591 DCR + RFC 9728 受保护资源元数据、CSRF 防护、`Host` DNS 重绑定守卫、暴力破解锁定与 SHA-256 持久化令牌存储。
-  - 同端口暴露进程内 `/computer` 与隔离的外部 `stdio` / `http` 上游路由，内置 `upstream_tools` / `upstream_call` 统一桥接、Token 监控（`GET /metrics/tokens`）、多通道任务完成通知（`POST /api/notify`）、Windows 原生托盘图标（`NotifyIcon`）与本地控制面板（`GET /ui`）。
+| 层级 | 工具数 | 能力概览 |
+| :--- | :---: | :--- |
+| **L1 · CLI、文件与派单** | 10 + 2 | 同步优先 `run_cmd`，默认 UTF-8 Git Bash、超时自动转后台并由 `job_ctl` 交互管理；支持多编码与 >4 MB / 64 位 >2 GB 流式读取及 NTFS 共享重试的 `read_file`；支持多块替换、失配 15 行上下文提示与落盘前 `verifyCmd` 校验的原子 `edit_file`；`write_file`、`list_dir`、`fs_ops`；原生 `rg`/`fd` 封装 `grep_code` 批量 `patterns[]` 与 `find_files` `includeIgnored`；多通道 `dispatch_worker` 及网关桥接 `upstream_tools`、`upstream_call`。 |
+| **L2–L4 · Windows GUI** | 19 | 融合 `UIAutomation + WinRT OCR`、包围盒去重、`rootWebAreaOnly` 与 `diffFromLast` 增量模式的 `get_screen_snapshot`；支持 1–25 步批量预校验执行与 `wait_for_ui` 的 `run_steps`；默认无焦点优先的 `click_element` 与 `type_into_element`；多尺度灰度模板匹配 `find_icon`；支持按窗口防遮挡 `PrintWindow` 与局部 1:1 物理像素裁剪的 `take_screenshot` 并附带 `captureSource` 与体积元数据；`list_windows`、`focus_window`、`get_ui_elements`、`annotate_screen` 及 Win32 `SendInput` 兜底。 |
+| **非 CDP 浏览器桥接** | 扩展 | 位于 `extensions/browser-bridge/server/index.mjs` 的 Manifest V3 扩展与本地 stdio MCP 服务，零 CDP 与 `chrome.debugger` 依赖，支持本地 Token 鉴权、AI 标签组隔离、可选只读模式、重复列表聚类、反蜜罐过滤与 DOM 差分。 |
+| **单端口统一网关** | `--gateway` | 内置 OAuth 2.1、PKCE `S256`、RFC 7591 DCR、RFC 9728 受保护资源元数据、CSRF 防护、`Host` DNS 重绑定守卫、暴力破解锁定与 SHA-256 持久化令牌。同端口暴露进程内 `/computer` 与隔离的外部 `stdio`/`http` 上游路由、Token 统计 `GET /metrics/tokens`、多渠道完成通知 `POST /api/notify`、Windows 原生托盘图标与本地中英双语控制面板 `GET /ui`。 |
 
 ## 快速开始
 
@@ -63,7 +49,7 @@ ComputerMcp.exe --stdio
 ComputerMcp.exe --gateway --config gateway.json
 ```
 
-网关配置模板请参考 [`gateway.example.json`](gateway.example.json)（支持 `stdio` 与 `http` 上游，含 `extensions/browser-bridge/server/index.mjs` 示例）。
+网关配置模板请参考 [`gateway.example.json`](gateway.example.json)，内含 `extensions/browser-bridge/server/index.mjs` 等 `stdio` 与 `http` 上游示例。
 
 ## 许可证
 
