@@ -32,6 +32,7 @@ public sealed class McpGatewayHost
     private readonly StrategyCache _strategyCache;
     private readonly ProcessJobManager _jobManager;
     private readonly JobNotifier _jobNotifier;
+    private readonly ApprovalQueue _approvalQueue;
     private readonly McpServer _computerServer;
     private readonly Dictionary<string, IMcpUpstream> _upstreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
@@ -83,6 +84,15 @@ public sealed class McpGatewayHost
             httpHandler: notifyHttpHandler);
         _jobManager.OnJobCompleted += info => _jobNotifier.NotifyJobCompletedFireAndForget(info);
 
+        _approvalQueue = new ApprovalQueue();
+        _approvalQueue.OnCreated += req =>
+        {
+            string link = $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}";
+            string preview = req.Target.Length > 240 ? req.Target[..240] + "..." : req.Target;
+            string msg = $"{req.RiskLabel}\n工具: {req.Tool}\n内容: {preview}\n\n点此审批（5分钟有效）:\n{link}";
+            _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", msg, eventName: "approval_required"));
+        };
+
         var guiServer = new GuiServer(new SnapshotEngine(_strategyCache));
         _computerServer = new McpServer(
             jobManager: _jobManager,
@@ -91,7 +101,8 @@ public sealed class McpGatewayHost
             upstreams: _upstreams,
             tokenMetrics: _tokenMetrics,
             envProbe: _envProbe,
-            settings: _settings);
+            settings: _settings,
+            approvalQueue: _approvalQueue);
     }
 
     public RuntimeSettings Settings => _settings;
@@ -99,6 +110,7 @@ public sealed class McpGatewayHost
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
     public StrategyCache StrategyCache => _strategyCache;
     public JobNotifier Notifier => _jobNotifier;
+    public ApprovalQueue Approvals => _approvalQueue;
     internal ProcessJobManager JobManager => _jobManager;
     public int ActiveCallCount => _computerServer.ActiveCallCount;
 
@@ -818,8 +830,106 @@ public sealed class McpGatewayHost
                     routes = routeStates,
                 },
                 tokens = _tokenMetrics.GetSnapshot(),
+                pendingApprovals = _approvalQueue.ListAll().Count(r => r.Status == ApprovalStatus.Pending),
             });
         });
+
+        app.MapGet("/api/approvals", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/approvals")) return Results.Empty;
+            return Results.Json(new
+            {
+                items = _approvalQueue.ListAll().Select(r => r.ToPublicView()).ToArray(),
+            });
+        });
+
+        app.MapPost("/api/approvals/{id}/decide", async (HttpContext ctx, string id) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/approvals", checkOrigin: true)) return;
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+            JsonObject? body;
+            try
+            {
+                body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            }
+            catch
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Invalid JSON body" });
+                return;
+            }
+            bool approve = body?["approve"]?.GetValue<bool>() == true;
+            bool ok = _approvalQueue.TryDecide(id, approve, decidedBy: "ui-api");
+            if (!ok)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status409Conflict;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Approval not found, expired, or already decided" });
+                return;
+            }
+            await ctx.Response.WriteAsJsonAsync(new { ok = true, id, status = approve ? "approved" : "denied" });
+        });
+
+        // Mobile-friendly out-of-band approval page (strictly gated by per-record HMAC signature)
+        app.MapGet("/ui/approve/{id}", (HttpContext ctx, string id) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["X-Frame-Options"] = "DENY";
+            string? sig = ctx.Request.Query["sig"].FirstOrDefault();
+            ApprovalRecord? rec = _approvalQueue.GetById(id);
+            if (rec is null || !_approvalQueue.VerifySignature(id, sig))
+            {
+                return Results.Content(RenderApprovalHtml("无效或已过期的审批链接", "签名校验未通过或审批单不存在。", null, null, null), "text/html; charset=utf-8", statusCode: StatusCodes.Status403Forbidden);
+            }
+            return Results.Content(RenderApprovalHtml(rec.RiskLabel, $"工具：{rec.Tool}\n目录：{rec.Cwd}\n状态：{rec.Status}\n内容：{rec.Target}", rec.Id, sig, rec.Status), "text/html; charset=utf-8");
+        });
+
+        app.MapPost("/ui/approve/{id}", async (HttpContext ctx, string id) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["X-Frame-Options"] = "DENY";
+            IFormCollection form = await ctx.Request.ReadFormAsync();
+            string? sig = form["sig"].FirstOrDefault();
+            string? decision = form["decision"].FirstOrDefault();
+            if (!_approvalQueue.VerifySignature(id, sig))
+            {
+                return Results.Content(RenderApprovalHtml("签名校验失败", "拒绝执行未经签名的审批操作。", null, null, null), "text/html; charset=utf-8", statusCode: StatusCodes.Status403Forbidden);
+            }
+            bool approve = string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase);
+            bool ok = _approvalQueue.TryDecide(id, approve, decidedBy: "mobile-link", signature: sig, requireSignature: true);
+            string title = ok ? (approve ? "已允许执行（单次有效）" : "已拒绝该操作") : "审批单已失效或已处理";
+            string body = ok
+                ? (approve ? $"审批单 {id} 已批准，AI 重试原请求后将单次放行。" : $"审批单 {id} 已拒绝，AI 无法执行该操作。")
+                : $"审批单 {id} 当前状态不可再次修改。";
+            return Results.Content(RenderApprovalHtml(title, body, null, null, ok ? (approve ? ApprovalStatus.Approved : ApprovalStatus.Denied) : null), "text/html; charset=utf-8");
+        });
+    }
+
+    private static string RenderApprovalHtml(string heading, string detail, string? id, string? sig, ApprovalStatus? status)
+    {
+        static string Esc(string s) => System.Net.WebUtility.HtmlEncode(s);
+        string buttons = (id is not null && sig is not null && status == ApprovalStatus.Pending)
+            ? $"""
+              <form method="post" action="/ui/approve/{Esc(id)}" style="display:flex;gap:12px;margin-top:20px;">
+                <input type="hidden" name="sig" value="{Esc(sig)}" />
+                <button type="submit" name="decision" value="approve" style="flex:1;padding:14px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-size:16px;font-weight:600;">允许执行</button>
+                <button type="submit" name="decision" value="deny" style="flex:1;padding:14px;border:0;border-radius:10px;background:#dc2626;color:#fff;font-size:16px;font-weight:600;">拒绝</button>
+              </form>
+              """
+            : string.Empty;
+        return $$"""
+            <!doctype html>
+            <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>ComputerMcp 审批</title>
+            <style>body{margin:0;padding:20px;background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;}
+            .card{max-width:520px;margin:24px auto;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;}
+            h1{font-size:19px;margin:0 0 12px;}pre{white-space:pre-wrap;word-break:break-all;background:#0f172a;padding:12px;border-radius:8px;font-size:13px;line-height:1.5;}</style>
+            </head><body><div class="card"><h1>{{Esc(heading)}}</h1><pre>{{Esc(detail)}}</pre>{{buttons}}</div></body></html>
+            """;
     }
 
     internal static bool IsLoopbackHostName(string? host)

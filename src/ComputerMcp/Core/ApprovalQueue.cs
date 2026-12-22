@@ -1,0 +1,347 @@
+// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace ComputerMcp.Core;
+
+public enum ApprovalStatus
+{
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Consumed,
+}
+
+public sealed class ApprovalRecord
+{
+    public required string Id { get; init; }
+    public required string Tool { get; init; }
+    public required string Target { get; init; }
+    public required string RiskLabel { get; init; }
+    public required string SessionId { get; init; }
+    public required string Cwd { get; init; }
+    public required string Fingerprint { get; init; }
+    public required string Signature { get; init; }
+    public required DateTimeOffset CreatedAtUtc { get; init; }
+    public required DateTimeOffset ExpiresAtUtc { get; init; }
+
+    public ApprovalStatus Status { get; set; } = ApprovalStatus.Pending;
+    public DateTimeOffset? DecidedAtUtc { get; set; }
+    public string? DecidedBy { get; set; }
+
+    public object ToPublicView() => new
+    {
+        id = Id,
+        tool = Tool,
+        target = Target,
+        riskLabel = RiskLabel,
+        sessionId = SessionId,
+        cwd = Cwd,
+        status = Status.ToString().ToLowerInvariant(),
+        createdAtUtc = CreatedAtUtc.ToString("O"),
+        expiresAtUtc = ExpiresAtUtc.ToString("O"),
+        decidedAtUtc = DecidedAtUtc?.ToString("O"),
+        decidedBy = DecidedBy,
+    };
+}
+
+public sealed record ApprovalCheckResult(
+    bool Allowed,
+    string? Code = null,
+    string? Reason = null,
+    string? ApprovalId = null,
+    string? Status = null);
+
+/// <summary>
+/// Out-of-band human approval queue for high-risk actions.
+/// The model receives only an opaque approvalId and can never self-approve;
+/// only an explicit human decision via /ui or a signed /ui/approve link transitions Pending -> Approved/Denied.
+/// </summary>
+public sealed class ApprovalQueue
+{
+    public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(8);
+    private const int MaxRetainedRecords = 100;
+
+    private readonly byte[] _hmacKey;
+    private readonly TimeSpan _ttl;
+    private readonly TimeSpan _waitTimeout;
+    private readonly ConcurrentDictionary<string, ApprovalRecord> _records = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<ApprovalStatus>> _waiters = new(StringComparer.Ordinal);
+    private readonly object _gate = new();
+
+    public event Action<ApprovalRecord>? OnCreated;
+
+    public ApprovalQueue(TimeSpan? ttl = null, TimeSpan? waitTimeout = null)
+    {
+        _hmacKey = RandomNumberGenerator.GetBytes(32);
+        _ttl = ttl ?? DefaultTtl;
+        _waitTimeout = waitTimeout ?? DefaultWaitTimeout;
+    }
+
+    public static string BuildFingerprint(string sessionId, string? cwd, string tool, string target)
+    {
+        string normSession = string.IsNullOrWhiteSpace(sessionId) ? "*" : sessionId.Trim();
+        string normCwd = "*";
+        if (!string.IsNullOrWhiteSpace(cwd))
+        {
+            try
+            {
+                normCwd = Path.GetFullPath(cwd).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToLowerInvariant();
+            }
+            catch
+            {
+                normCwd = cwd.Trim().ToLowerInvariant();
+            }
+        }
+        return $"{normSession}|{normCwd}|{tool.Trim().ToLowerInvariant()}|{target.Trim()}";
+    }
+
+    public async Task<ApprovalCheckResult> CheckOrEnqueueAsync(
+        string tool,
+        string target,
+        string riskLabel,
+        string? approvalId,
+        string sessionId,
+        string? cwd,
+        CancellationToken ct = default)
+    {
+        PruneExpired();
+        string fingerprint = BuildFingerprint(sessionId, cwd, tool, target);
+
+        // 1. Existing approvalId provided: verify binding and consume once if Approved
+        if (!string.IsNullOrWhiteSpace(approvalId))
+        {
+            string id = approvalId.Trim();
+            if (!_records.TryGetValue(id, out ApprovalRecord? existing))
+            {
+                return new ApprovalCheckResult(false, "ERR_APPROVAL_NOT_FOUND", $"审批单 {id} 不存在或已过期。", id, "not_found");
+            }
+
+            lock (_gate)
+            {
+                if (!string.Equals(existing.Fingerprint, fingerprint, StringComparison.Ordinal))
+                {
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_MISMATCH", $"审批单 {id} 与当前会话/目录/目标操作不匹配。", id, "mismatch");
+                }
+                if (existing.Status == ApprovalStatus.Pending && existing.ExpiresAtUtc < DateTimeOffset.UtcNow)
+                {
+                    existing.Status = ApprovalStatus.Expired;
+                }
+                if (existing.Status == ApprovalStatus.Approved)
+                {
+                    existing.Status = ApprovalStatus.Consumed;
+                    return new ApprovalCheckResult(true, ApprovalId: id, Status: "consumed");
+                }
+                if (existing.Status == ApprovalStatus.Denied)
+                {
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_DENIED", $"人工已拒绝审批单 {id}（{riskLabel}）。", id, "denied");
+                }
+                if (existing.Status == ApprovalStatus.Expired)
+                {
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {id} 已超时失效，请重新发起。", id, "expired");
+                }
+                if (existing.Status == ApprovalStatus.Consumed)
+                {
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_CONSUMED", $"审批单 {id} 已使用，不能重复放行。", id, "consumed");
+                }
+            }
+
+            return await WaitForDecisionAsync(existing, ct);
+        }
+
+        // 2. No approvalId: deduplicate active pending record for same fingerprint, or create new
+        ApprovalRecord record;
+        bool created = false;
+        lock (_gate)
+        {
+            record = _records.Values.FirstOrDefault(r =>
+                r.Status == ApprovalStatus.Pending
+                && r.ExpiresAtUtc >= DateTimeOffset.UtcNow
+                && string.Equals(r.Fingerprint, fingerprint, StringComparison.Ordinal))!;
+
+            if (record is null)
+            {
+                string id = "apr_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                string sig = ComputeSignature(id);
+                record = new ApprovalRecord
+                {
+                    Id = id,
+                    Tool = tool,
+                    Target = target.Length > 2000 ? target[..2000] : target,
+                    RiskLabel = riskLabel,
+                    SessionId = string.IsNullOrWhiteSpace(sessionId) ? "*" : sessionId.Trim(),
+                    Cwd = string.IsNullOrWhiteSpace(cwd) ? "*" : cwd.Trim(),
+                    Fingerprint = fingerprint,
+                    Signature = sig,
+                    CreatedAtUtc = now,
+                    ExpiresAtUtc = now.Add(_ttl),
+                };
+                _records[id] = record;
+                _waiters[id] = new TaskCompletionSource<ApprovalStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+                TrimOldRecordsLocked();
+                created = true;
+            }
+        }
+
+        if (created)
+        {
+            try { OnCreated?.Invoke(record); } catch { /* notification errors never break approval gate */ }
+        }
+
+        return await WaitForDecisionAsync(record, ct);
+    }
+
+    private async Task<ApprovalCheckResult> WaitForDecisionAsync(ApprovalRecord record, CancellationToken ct)
+    {
+        if (_waitTimeout > TimeSpan.Zero && _waiters.TryGetValue(record.Id, out var tcs))
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(_waitTimeout);
+            try
+            {
+                await tcs.Task.WaitAsync(linkedCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Short wait elapsed; return awaiting_approval so short-timeout clients do not drop.
+            }
+        }
+
+        lock (_gate)
+        {
+            if (record.Status == ApprovalStatus.Pending && record.ExpiresAtUtc < DateTimeOffset.UtcNow)
+            {
+                record.Status = ApprovalStatus.Expired;
+            }
+
+            if (record.Status == ApprovalStatus.Approved)
+            {
+                record.Status = ApprovalStatus.Consumed;
+                return new ApprovalCheckResult(true, ApprovalId: record.Id, Status: "consumed");
+            }
+            if (record.Status == ApprovalStatus.Denied)
+            {
+                return new ApprovalCheckResult(false, "ERR_APPROVAL_DENIED", $"人工已拒绝审批单 {record.Id}（{record.RiskLabel}）。", record.Id, "denied");
+            }
+            if (record.Status == ApprovalStatus.Expired)
+            {
+                return new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {record.Id} 已超时失效，请重新发起。", record.Id, "expired");
+            }
+
+            return new ApprovalCheckResult(
+                false,
+                "ERR_APPROVAL_REQUIRED",
+                $"[需要人工带外审批] {record.RiskLabel}。已生成审批单 {record.Id} 并推送通知，请用户在 /ui 或审批链接中点击允许/拒绝；获批后携带 confirmToken=\"{record.Id}\" 重试原请求（5 分钟内单次有效，AI 无法自行放行）。",
+                record.Id,
+                "awaiting_approval");
+        }
+    }
+
+    public bool TryDecide(string id, bool approve, string decidedBy, string? signature = null, bool requireSignature = false)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !_records.TryGetValue(id.Trim(), out ApprovalRecord? record))
+        {
+            return false;
+        }
+
+        if (requireSignature && !VerifySignature(record.Id, signature))
+        {
+            return false;
+        }
+
+        bool transitioned = false;
+        ApprovalStatus targetStatus = approve ? ApprovalStatus.Approved : ApprovalStatus.Denied;
+        lock (_gate)
+        {
+            if (record.Status == ApprovalStatus.Pending && record.ExpiresAtUtc < DateTimeOffset.UtcNow)
+            {
+                record.Status = ApprovalStatus.Expired;
+                return false;
+            }
+            if (record.Status != ApprovalStatus.Pending)
+            {
+                return false;
+            }
+
+            record.Status = targetStatus;
+            record.DecidedAtUtc = DateTimeOffset.UtcNow;
+            record.DecidedBy = string.IsNullOrWhiteSpace(decidedBy) ? "ui" : decidedBy.Trim();
+            transitioned = true;
+        }
+
+        if (transitioned && _waiters.TryGetValue(record.Id, out var tcs))
+        {
+            tcs.TrySetResult(targetStatus);
+        }
+        return transitioned;
+    }
+
+    public ApprovalRecord? GetById(string id)
+    {
+        PruneExpired();
+        return !string.IsNullOrWhiteSpace(id) && _records.TryGetValue(id.Trim(), out var r) ? r : null;
+    }
+
+    public bool VerifySignature(string id, string? signature)
+    {
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(signature)) return false;
+        string expected = ComputeSignature(id.Trim());
+        byte[] a = Encoding.UTF8.GetBytes(expected);
+        byte[] b = Encoding.UTF8.GetBytes(signature.Trim().ToLowerInvariant());
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    public ApprovalRecord[] ListAll()
+    {
+        PruneExpired();
+        return _records.Values
+            .OrderByDescending(r => r.CreatedAtUtc)
+            .ToArray();
+    }
+
+    private string ComputeSignature(string id)
+    {
+        byte[] mac = HMACSHA256.HashData(_hmacKey, Encoding.UTF8.GetBytes(id));
+        return Convert.ToHexString(mac, 0, 16).ToLowerInvariant();
+    }
+
+    private void PruneExpired()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_gate)
+        {
+            foreach (var r in _records.Values)
+            {
+                if (r.Status == ApprovalStatus.Pending && r.ExpiresAtUtc < now)
+                {
+                    r.Status = ApprovalStatus.Expired;
+                    if (_waiters.TryGetValue(r.Id, out var tcs))
+                    {
+                        tcs.TrySetResult(ApprovalStatus.Expired);
+                    }
+                }
+            }
+        }
+    }
+
+    private void TrimOldRecordsLocked()
+    {
+        if (_records.Count <= MaxRetainedRecords) return;
+        var drop = _records.Values
+            .Where(r => r.Status != ApprovalStatus.Pending)
+            .OrderBy(r => r.CreatedAtUtc)
+            .Take(_records.Count - MaxRetainedRecords)
+            .Select(r => r.Id)
+            .ToList();
+        foreach (string id in drop)
+        {
+            _records.TryRemove(id, out _);
+            _waiters.TryRemove(id, out _);
+        }
+    }
+}

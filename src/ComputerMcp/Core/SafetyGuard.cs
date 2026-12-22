@@ -54,6 +54,26 @@ public static class SafetyGuard
     private static readonly ConcurrentDictionary<string, PendingConfirmation> PendingConfirmations = new(StringComparer.Ordinal);
     private static readonly TimeSpan ConfirmTtl = TimeSpan.FromSeconds(60);
 
+    public static string? MatchHighRiskLabel(string tool, string targetOrCommand)
+    {
+        if (string.Equals(tool, "run_cmd", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(tool, "job_ctl:send_input", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var (pattern, label) in ConfirmableCommandPatterns)
+            {
+                if (pattern.IsMatch(targetOrCommand))
+                {
+                    return label;
+                }
+            }
+        }
+        else if (string.Equals(tool, "fs_ops:delete_recursive", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"即将递归删除目录: {targetOrCommand}";
+        }
+        return null;
+    }
+
     public static SafetyCheckResult CheckHighRiskConfirmation(
         string tool,
         string targetOrCommand,
@@ -68,22 +88,7 @@ public static class SafetyGuard
 
         PruneExpiredConfirmations();
 
-        string? matchedRisk = null;
-        if (string.Equals(tool, "run_cmd", StringComparison.OrdinalIgnoreCase))
-        {
-            foreach (var (pattern, label) in ConfirmableCommandPatterns)
-            {
-                if (pattern.IsMatch(targetOrCommand))
-                {
-                    matchedRisk = label;
-                    break;
-                }
-            }
-        }
-        else if (string.Equals(tool, "fs_ops:delete_recursive", StringComparison.OrdinalIgnoreCase))
-        {
-            matchedRisk = $"即将递归删除目录: {targetOrCommand}";
-        }
+        string? matchedRisk = MatchHighRiskLabel(tool, targetOrCommand);
 
         if (matchedRisk is null)
         {

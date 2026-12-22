@@ -47,6 +47,7 @@ public sealed class McpServer
     private readonly EnvironmentProbe _envProbe;
     private readonly RuntimeSettings _settings;
     private readonly WorkerBindingStore _workerBindings;
+    private readonly ApprovalQueue? _approvalQueue;
     private int _activeCallCount;
 
     public McpServer(
@@ -58,7 +59,8 @@ public sealed class McpServer
         TokenMetricsCollector? tokenMetrics = null,
         EnvironmentProbe? envProbe = null,
         RuntimeSettings? settings = null,
-        WorkerBindingStore? workerBindings = null)
+        WorkerBindingStore? workerBindings = null,
+        ApprovalQueue? approvalQueue = null)
     {
         _jobManager = jobManager ?? new ProcessJobManager();
         _rulesInjector = rulesInjector ?? new WorkspaceRulesInjector();
@@ -70,6 +72,7 @@ public sealed class McpServer
         _envProbe = envProbe ?? EnvironmentProbe.Current;
         _settings = settings ?? RuntimeSettings.Current;
         _workerBindings = workerBindings ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath());
+        _approvalQueue = approvalQueue;
         _settings.Changed += data =>
         {
             if (data.Paused)
@@ -138,7 +141,7 @@ public sealed class McpServer
     private static readonly Dictionary<string, string[]> L1AllowedParams = new(StringComparer.Ordinal)
     {
         ["run_cmd"] = ["command", "shell", "cwd", "timeoutMs", "background", "confirmToken"],
-        ["job_ctl"] = ["action", "jobId", "input", "appendNewline", "waitMs", "tailLines"],
+        ["job_ctl"] = ["action", "jobId", "input", "appendNewline", "waitMs", "tailLines", "confirmToken"],
         ["read_file"] = ["path", "paths", "offset", "length", "lineNumbers"],
         ["write_file"] = ["path", "content", "append"],
         ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "verifyCmd", "verify_cmd", "cwd"],
@@ -251,14 +254,14 @@ public sealed class McpServer
             object payload = name switch
             {
                 "run_cmd" => await HandleRunCmdAsync(args, sessionId),
-                "job_ctl" => await HandleJobCtlAsync(args),
+                "job_ctl" => await HandleJobCtlAsync(args, sessionId),
                 "read_file" => HandleReadFile(args),
                 "write_file" => HandleWriteFile(args),
                 "edit_file" => await HandleEditFileAsync(args),
                 "list_dir" => HandleListDir(args),
                 "grep_code" => await HandleGrepCodeAsync(args),
                 "find_files" => await HandleFindFilesAsync(args),
-                "fs_ops" => HandleFsOps(args),
+                "fs_ops" => await HandleFsOpsAsync(args, sessionId),
                 "dispatch_worker" => await HandleDispatchWorkerAsync(args),
                 "upstream_tools" => await HandleUpstreamToolsAsync(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
@@ -331,11 +334,7 @@ public sealed class McpServer
 
         string? cwd = GetString(args, "cwd");
         string effectiveCwd = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd;
-        var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("run_cmd", command, GetString(args, "confirmToken"), sessionId, effectiveCwd);
-        if (!confirmCheck.Allowed)
-        {
-            throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
-        }
+        await EnsureHighRiskApprovedAsync("run_cmd", command, GetString(args, "confirmToken"), sessionId, effectiveCwd);
 
         string? explicitShell = GetString(args, "shell");
         string shell = string.IsNullOrWhiteSpace(explicitShell) ? _settings.DefaultShell : explicitShell;
@@ -345,19 +344,50 @@ public sealed class McpServer
         return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background);
     }
 
-    private async Task<object> HandleJobCtlAsync(JsonObject args)
+    private async Task EnsureHighRiskApprovedAsync(string tool, string targetOrCommand, string? confirmToken, string sessionId, string? cwd)
+    {
+        if (!_settings.HighRiskConfirmEnabled) return;
+
+        string? riskLabel = SafetyGuard.MatchHighRiskLabel(tool, targetOrCommand);
+        if (riskLabel is null) return;
+
+        if (_approvalQueue is not null)
+        {
+            ApprovalCheckResult apr = await _approvalQueue.CheckOrEnqueueAsync(tool, targetOrCommand, riskLabel, confirmToken, sessionId, cwd);
+            if (!apr.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{apr.Code}] {apr.Reason}");
+            }
+            return;
+        }
+
+        var confirmCheck = SafetyGuard.CheckHighRiskConfirmation(tool, targetOrCommand, confirmToken, sessionId, cwd);
+        if (!confirmCheck.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
+        }
+    }
+
+    private async Task<object> HandleJobCtlAsync(JsonObject args, string sessionId)
     {
         string action = (GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        if (action == "send_input")
+        {
+            string jobId = RequireString(args, "jobId");
+            string input = args["input"]?.GetValue<string>() ?? throw new ArgumentException("send_input 缺少 input 参数");
+            var cmdCheck = SafetyGuard.CheckCommand(input);
+            if (!cmdCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
+            }
+            await EnsureHighRiskApprovedAsync("job_ctl:send_input", input, GetString(args, "confirmToken"), sessionId, null);
+            return await _jobManager.SendInputAsync(jobId, input, GetBool(args, "appendNewline", true), GetInt(args, "waitMs", 500), GetInt(args, "tailLines", 80));
+        }
+
         return action switch
         {
             "list" => _jobManager.ListJobs(),
             "status" or "read_output" => _jobManager.GetJobStatus(RequireString(args, "jobId"), GetInt(args, "tailLines", 80)),
-            "send_input" => await _jobManager.SendInputAsync(
-                RequireString(args, "jobId"),
-                args["input"]?.GetValue<string>() ?? throw new ArgumentException("send_input 缺少 input 参数"),
-                GetBool(args, "appendNewline", true),
-                GetInt(args, "waitMs", 500),
-                GetInt(args, "tailLines", 80)),
             "kill" => _jobManager.KillJob(RequireString(args, "jobId")),
             _ => throw new ArgumentException($"不支持的 job_ctl action: {action}（允许: list | status | read_output | send_input | kill）"),
         };
@@ -448,7 +478,7 @@ public sealed class McpServer
         return await SearchTools.FindFilesAsync(path, pattern, extension, maxResults, includeIgnored);
     }
 
-    private static object HandleFsOps(JsonObject args)
+    private async Task<object> HandleFsOpsAsync(JsonObject args, string sessionId)
     {
         string action = RequireString(args, "action");
         string path = RequireString(args, "path");
@@ -456,11 +486,7 @@ public sealed class McpServer
         bool recursive = GetBool(args, "recursive", false);
         if (string.Equals(action, "delete", StringComparison.OrdinalIgnoreCase) && recursive)
         {
-            var confirmCheck = SafetyGuard.CheckHighRiskConfirmation("fs_ops:delete_recursive", path, GetString(args, "confirmToken"));
-            if (!confirmCheck.Allowed)
-            {
-                throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
-            }
+            await EnsureHighRiskApprovedAsync("fs_ops:delete_recursive", path, GetString(args, "confirmToken"), sessionId, null);
         }
         return FileTools.FsOps(action, path, destination, recursive);
     }
