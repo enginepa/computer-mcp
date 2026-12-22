@@ -91,6 +91,153 @@ public sealed class WorkerBindingSettings
     };
 }
 
+public sealed record DiscoveredModelInfo(string Id, string DisplayName);
+
+public sealed class WorkerPolicySettings
+{
+    public List<string> DisabledChannels { get; set; } = [];
+    public Dictionary<string, List<string>> DisabledModels { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<string> GlobalDisabledModelPatterns { get; set; } = [];
+    public Dictionary<string, List<DiscoveredModelInfo>> DiscoveredModelsCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public DateTimeOffset? LastModelRefreshUtc { get; set; }
+
+    public WorkerPolicySettings Clone()
+    {
+        var disabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (DisabledModels is not null)
+        {
+            foreach (var kv in DisabledModels)
+            {
+                disabledModels[kv.Key] = kv.Value is null ? [] : new List<string>(kv.Value);
+            }
+        }
+
+        var cache = new Dictionary<string, List<DiscoveredModelInfo>>(StringComparer.OrdinalIgnoreCase);
+        if (DiscoveredModelsCache is not null)
+        {
+            foreach (var kv in DiscoveredModelsCache)
+            {
+                cache[kv.Key] = kv.Value is null
+                    ? []
+                    : kv.Value.Select(m => new DiscoveredModelInfo(m.Id, m.DisplayName)).ToList();
+            }
+        }
+
+        return new WorkerPolicySettings
+        {
+            DisabledChannels = DisabledChannels is null ? [] : new List<string>(DisabledChannels),
+            DisabledModels = disabledModels,
+            GlobalDisabledModelPatterns = GlobalDisabledModelPatterns is null ? [] : new List<string>(GlobalDisabledModelPatterns),
+            DiscoveredModelsCache = cache,
+            LastModelRefreshUtc = LastModelRefreshUtc,
+        };
+    }
+
+    public bool IsChannelDisabled(string channel)
+    {
+        if (string.IsNullOrWhiteSpace(channel) || DisabledChannels is null || DisabledChannels.Count == 0)
+            return false;
+
+        string target = channel.Trim();
+        return DisabledChannels.Any(c => string.Equals(c?.Trim(), target, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool IsModelDisabled(string channel, string? model, out string? matchedRule)
+    {
+        matchedRule = null;
+        if (string.IsNullOrWhiteSpace(model))
+            return false;
+
+        string candidate = model.Trim();
+
+        if (GlobalDisabledModelPatterns is not null)
+        {
+            foreach (string rawPattern in GlobalDisabledModelPatterns)
+            {
+                string pattern = rawPattern?.Trim() ?? string.Empty;
+                if (pattern.Length > 0 && MatchesWildcard(candidate, pattern))
+                {
+                    matchedRule = pattern;
+                    return true;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(channel) && DisabledModels is not null)
+        {
+            List<string>? rules = null;
+            if (!DisabledModels.TryGetValue(channel.Trim(), out rules))
+            {
+                foreach (var kv in DisabledModels)
+                {
+                    if (string.Equals(kv.Key?.Trim(), channel.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        rules = kv.Value;
+                        break;
+                    }
+                }
+            }
+
+            if (rules is not null)
+            {
+                foreach (string rawRule in rules)
+                {
+                    string rule = rawRule?.Trim() ?? string.Empty;
+                    if (rule.Length > 0 && MatchesWildcard(candidate, rule))
+                    {
+                        matchedRule = rule;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public static bool MatchesWildcard(string value, string pattern)
+    {
+        if (string.IsNullOrEmpty(pattern)) return false;
+        if (!pattern.Contains('*'))
+            return string.Equals(value, pattern, StringComparison.OrdinalIgnoreCase);
+
+        int vi = 0;
+        int pi = 0;
+        int starIdx = -1;
+        int matchIdx = 0;
+
+        while (vi < value.Length)
+        {
+            if (pi < pattern.Length && char.ToLowerInvariant(pattern[pi]) == char.ToLowerInvariant(value[vi]))
+            {
+                pi++;
+                vi++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starIdx = pi++;
+                matchIdx = vi;
+            }
+            else if (starIdx != -1)
+            {
+                pi = starIdx + 1;
+                vi = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pi < pattern.Length && pattern[pi] == '*')
+        {
+            pi++;
+        }
+
+        return pi == pattern.Length;
+    }
+}
+
 public sealed class RuntimeSettingsData
 {
     public string DefaultShell { get; set; } = "bash";
@@ -104,6 +251,7 @@ public sealed class RuntimeSettingsData
     public bool Paused { get; set; } = false;
     public NotificationSettings Notifications { get; set; } = new();
     public WorkerBindingSettings WorkerBindings { get; set; } = new();
+    public WorkerPolicySettings WorkerPolicy { get; set; } = new();
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 
     public RuntimeSettingsData Clone() => new()
@@ -119,6 +267,7 @@ public sealed class RuntimeSettingsData
         Paused = Paused,
         Notifications = (Notifications ?? new NotificationSettings()).Clone(),
         WorkerBindings = (WorkerBindings ?? new WorkerBindingSettings()).Clone(),
+        WorkerPolicy = (WorkerPolicy ?? new WorkerPolicySettings()).Clone(),
         UpdatedAtUtc = UpdatedAtUtc,
     };
 }
@@ -136,6 +285,7 @@ public sealed class RuntimeSettingsPatch
     public bool? Paused { get; set; }
     public NotificationSettings? Notifications { get; set; }
     public WorkerBindingSettings? WorkerBindings { get; set; }
+    public WorkerPolicySettings? WorkerPolicy { get; set; }
 }
 
 /// <summary>
@@ -247,6 +397,11 @@ public sealed class RuntimeSettings
         get { lock (_gate) return _data.WorkerBindings.Clone(); }
     }
 
+    public WorkerPolicySettings WorkerPolicy
+    {
+        get { lock (_gate) return _data.WorkerPolicy.Clone(); }
+    }
+
     public RuntimeSettingsData ApplyPatch(RuntimeSettingsPatch patch, bool validateStrict = true)
     {
         RuntimeSettingsData snapshot;
@@ -296,6 +451,10 @@ public sealed class RuntimeSettings
             if (patch.WorkerBindings is not null)
             {
                 next.WorkerBindings = NormalizeWorkerBindings(patch.WorkerBindings);
+            }
+            if (patch.WorkerPolicy is not null)
+            {
+                next.WorkerPolicy = NormalizeWorkerPolicy(patch.WorkerPolicy);
             }
 
             if (patch.ProtectedDirectories is not null)
@@ -376,7 +535,85 @@ public sealed class RuntimeSettings
             Paused = data.Paused,
             Notifications = NormalizeNotifications(data.Notifications, validateStrict: false),
             WorkerBindings = NormalizeWorkerBindings(data.WorkerBindings),
+            WorkerPolicy = NormalizeWorkerPolicy(data.WorkerPolicy),
             UpdatedAtUtc = data.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : data.UpdatedAtUtc,
+        };
+    }
+
+    private static WorkerPolicySettings NormalizeWorkerPolicy(WorkerPolicySettings? src)
+    {
+        if (src is null) return new WorkerPolicySettings();
+
+        var disabledChannels = (src.DisabledChannels ?? [])
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Select(c => c.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var disabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (src.DisabledModels is not null)
+        {
+            foreach (var kv in src.DisabledModels)
+            {
+                string ch = (kv.Key ?? string.Empty).Trim().ToLowerInvariant();
+                if (ch.Length == 0 || kv.Value is null) continue;
+                var list = kv.Value
+                    .Where(m => !string.IsNullOrWhiteSpace(m))
+                    .Select(m => m.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (list.Count > 0)
+                {
+                    if (disabledModels.TryGetValue(ch, out var existing))
+                    {
+                        foreach (string item in list)
+                        {
+                            if (!existing.Contains(item, StringComparer.OrdinalIgnoreCase))
+                                existing.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        disabledModels[ch] = list;
+                    }
+                }
+            }
+        }
+
+        var globalPatterns = (src.GlobalDisabledModelPatterns ?? [])
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var cache = new Dictionary<string, List<DiscoveredModelInfo>>(StringComparer.OrdinalIgnoreCase);
+        if (src.DiscoveredModelsCache is not null)
+        {
+            foreach (var kv in src.DiscoveredModelsCache)
+            {
+                string ch = (kv.Key ?? string.Empty).Trim().ToLowerInvariant();
+                if (ch.Length == 0 || kv.Value is null) continue;
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var models = new List<DiscoveredModelInfo>();
+                foreach (var m in kv.Value)
+                {
+                    if (m is null || string.IsNullOrWhiteSpace(m.Id)) continue;
+                    string id = m.Id.Trim();
+                    if (!seen.Add(id)) continue;
+                    string display = string.IsNullOrWhiteSpace(m.DisplayName) ? id : m.DisplayName.Trim();
+                    models.Add(new DiscoveredModelInfo(id, display));
+                }
+                cache[ch] = models;
+            }
+        }
+
+        return new WorkerPolicySettings
+        {
+            DisabledChannels = disabledChannels,
+            DisabledModels = disabledModels,
+            GlobalDisabledModelPatterns = globalPatterns,
+            DiscoveredModelsCache = cache,
+            LastModelRefreshUtc = src.LastModelRefreshUtc,
         };
     }
 

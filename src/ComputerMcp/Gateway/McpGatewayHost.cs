@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Gui;
+using ComputerMcp.L1;
 using ComputerMcp.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -780,6 +781,79 @@ public sealed class McpGatewayHost
             return Results.Json(_envProbe.Refresh());
         });
 
+        app.MapGet("/api/workers/overview", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/overview")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Json(WorkerModelDiscovery.DiscoverChannels(_settings.WorkerPolicy, GetUpstreamRouteNames()));
+        });
+
+        app.MapPost("/api/workers/models/refresh", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/models/refresh", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            string? channel = ctx.Request.Query["channel"].FirstOrDefault()?.Trim();
+            if (string.IsNullOrWhiteSpace(channel) && HasJsonContentType(ctx))
+            {
+                try
+                {
+                    using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8, leaveOpen: false);
+                    string rawBody = await sr.ReadToEndAsync(ctx.RequestAborted);
+                    if (!string.IsNullOrWhiteSpace(rawBody))
+                    {
+                        var body = JsonSerializer.Deserialize<RefreshModelsRequest>(rawBody, CaseInsensitiveJsonOpts);
+                        if (!string.IsNullOrWhiteSpace(body?.Channel))
+                        {
+                            channel = body.Channel.Trim();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                    return;
+                }
+            }
+
+            ModelRefreshResult refreshResult;
+            try
+            {
+                refreshResult = await WorkerModelDiscovery.RefreshModelsAsync(channel, ctx.RequestAborted);
+            }
+            catch (ArgumentException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
+                return;
+            }
+
+            WorkerPolicySettings mergedPolicy = _settings.WorkerPolicy;
+            mergedPolicy.DiscoveredModelsCache ??= new Dictionary<string, List<DiscoveredModelInfo>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in refreshResult.ModelsByChannel)
+            {
+                mergedPolicy.DiscoveredModelsCache[kv.Key] = kv.Value;
+            }
+            mergedPolicy.LastModelRefreshUtc = refreshResult.RefreshedAtUtc;
+
+            RuntimeSettingsData updated = _settings.ApplyPatch(
+                new RuntimeSettingsPatch { WorkerPolicy = mergedPolicy },
+                validateStrict: false);
+
+            WorkerOverview overview = WorkerModelDiscovery.DiscoverChannels(updated.WorkerPolicy, GetUpstreamRouteNames());
+            await ctx.Response.WriteAsJsonAsync(new
+            {
+                ok = refreshResult.Ok,
+                channels = overview.Channels,
+                upstreamRoutes = overview.UpstreamRoutes,
+                policy = overview.Policy,
+                lastModelRefreshUtc = overview.LastModelRefreshUtc,
+                refreshedChannels = refreshResult.ModelsByChannel.Keys.ToArray(),
+                refreshErrors = refreshResult.Errors,
+            });
+        });
+
         app.MapGet("/api/strategy-cache", (HttpContext ctx) =>
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy-cache")) return Results.Empty;
@@ -1126,6 +1200,18 @@ public sealed class McpGatewayHost
             </body>
             </html>
             """;
+    }
+
+    private List<string> GetUpstreamRouteNames() =>
+        _upstreams.Keys
+            .Select(k => k.TrimStart('/'))
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    private sealed class RefreshModelsRequest
+    {
+        public string? Channel { get; set; }
     }
 
     private sealed class NotifyRequest

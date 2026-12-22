@@ -49,7 +49,8 @@ public static class WorkerTools
         WorkerBindingStore? bindingStore = null,
         WorkerBindingSettings? bindingSettings = null,
         bool verifyCmdApproved = false,
-        bool background = false) =>
+        bool background = false,
+        WorkerPolicySettings? workerPolicy = null) =>
         DispatchWorkerCoreAsync(
             workdir,
             taskSpec,
@@ -65,7 +66,8 @@ public static class WorkerTools
             bindingSettings,
             verifyCmdApproved,
             background,
-            invocationBuilder: null);
+            invocationBuilder: null,
+            workerPolicy: workerPolicy);
 
     internal static async Task<object> DispatchWorkerCoreAsync(
         string workdir,
@@ -82,7 +84,8 @@ public static class WorkerTools
         WorkerBindingSettings? bindingSettings,
         bool verifyCmdApproved,
         bool background,
-        Func<string, string, string?, string?, (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason)>? invocationBuilder)
+        Func<string, string, string?, string?, (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason)>? invocationBuilder,
+        WorkerPolicySettings? workerPolicy = null)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -99,6 +102,41 @@ public static class WorkerTools
         string? normalizedBinding = string.IsNullOrWhiteSpace(binding)
             ? null
             : WorkerBindingStore.NormalizeAndValidateAlias(binding);
+
+        string normalizedChannel = (channel ?? "auto").Trim().ToLowerInvariant();
+        string[] channelOrder = normalizedChannel switch
+        {
+            "auto" when normalizedBinding is not null => ["agy", "dsh-1214", "dsh", "opencode", "claude"],
+            "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
+            "agy" => ["agy"],
+            "dsh" => ["dsh"],
+            "dsh-1214" => ["dsh-1214"],
+            "opencode" => ["opencode"],
+            "claude" => ["claude"],
+            _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | dsh-1214 | opencode | claude）"),
+        };
+
+        if (workerPolicy is not null)
+        {
+            if (normalizedChannel != "auto")
+            {
+                if (workerPolicy.IsChannelDisabled(normalizedChannel))
+                {
+                    throw new UnauthorizedAccessException($"[ERR_WORKER_CHANNEL_DISABLED] Worker 通道 '{normalizedChannel}' 已被策略禁用，请在 /ui 控制台启用后再调用。");
+                }
+
+                string? explicitEffectiveModel = ResolveEffectiveModel(normalizedChannel, model);
+                if (workerPolicy.IsModelDisabled(normalizedChannel, explicitEffectiveModel, out string? preMatchedRule))
+                {
+                    throw new UnauthorizedAccessException($"[ERR_WORKER_MODEL_DISABLED] Worker 通道 '{normalizedChannel}' 的模型 '{explicitEffectiveModel}' 已被规则 '{preMatchedRule}' 禁用，已拦截调用。");
+                }
+            }
+            else if (channelOrder.All(workerPolicy.IsChannelDisabled))
+            {
+                throw new UnauthorizedAccessException("[ERR_WORKER_CHANNEL_DISABLED] 所有候选 Worker 通道均已被策略禁用，请在 /ui 控制台至少启用一个通道。");
+            }
+        }
+
         WorkerBindingStore? activeStore = normalizedBinding is not null
             ? (bindingStore ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath()))
             : null;
@@ -132,19 +170,6 @@ public static class WorkerTools
         }
         File.WriteAllText(specFile, fullSpec.ToString(), Utf8NoBom);
 
-        string normalizedChannel = (channel ?? "auto").Trim().ToLowerInvariant();
-        string[] channelOrder = normalizedChannel switch
-        {
-            "auto" when normalizedBinding is not null => ["agy", "dsh-1214", "dsh", "opencode", "claude"],
-            "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
-            "agy" => ["agy"],
-            "dsh" => ["dsh"],
-            "dsh-1214" => ["dsh-1214"],
-            "opencode" => ["opencode"],
-            "claude" => ["claude"],
-            _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | dsh-1214 | opencode | claude）"),
-        };
-
         var attempts = new List<object>();
         CommandRunResult? finalRun = null;
         string? channelUsed = null;
@@ -153,6 +178,18 @@ public static class WorkerTools
 
         foreach (string ch in channelOrder)
         {
+            if (workerPolicy is not null && workerPolicy.IsChannelDisabled(ch))
+            {
+                attempts.Add(new { channel = ch, skipped = true, reason = "disabled_by_policy" });
+                continue;
+            }
+
+            string? effectiveModel = ResolveEffectiveModel(ch, model);
+            if (workerPolicy is not null && workerPolicy.IsModelDisabled(ch, effectiveModel, out string? matchedRule))
+            {
+                throw new UnauthorizedAccessException($"[ERR_WORKER_MODEL_DISABLED] Worker 通道 '{ch}' 的模型 '{effectiveModel}' 已被规则 '{matchedRule}' 禁用，已拦截调用。");
+            }
+
             string? effectiveResumeId = resumeSessionId;
             if (normalizedBinding is not null &&
                 activeStore is not null &&
@@ -439,6 +476,17 @@ public static class WorkerTools
         string? envModel = Environment.GetEnvironmentVariable("COMPUTER_MCP_AGY_MODEL");
         if (!string.IsNullOrWhiteSpace(envModel)) return envModel.Trim();
         return DefaultAgyModel;
+    }
+
+    internal static string? ResolveEffectiveModel(string channel, string? explicitModel = null)
+    {
+        if (string.Equals(channel, "agy", StringComparison.OrdinalIgnoreCase))
+            return ResolveAgyModel(explicitModel);
+        if (string.Equals(channel, "opencode", StringComparison.OrdinalIgnoreCase))
+            return !string.IsNullOrWhiteSpace(explicitModel)
+                ? explicitModel.Trim()
+                : (Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL") ?? "opencode/deepseek-v4.1-flash-free");
+        return string.IsNullOrWhiteSpace(explicitModel) ? null : explicitModel.Trim();
     }
 
     public static (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason) BuildAgyInvocation(

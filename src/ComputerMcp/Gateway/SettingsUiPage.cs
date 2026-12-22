@@ -187,6 +187,47 @@ internal static class SettingsUiPage
             .toast.show { opacity: 1; }
             .muted { color: var(--muted); }
             .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+            .route-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+            .worker-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+            @media (max-width: 960px) { .worker-grid { grid-template-columns: 1fr; } }
+            .worker-card {
+              background: var(--panel-2);
+              border: 1px solid var(--border);
+              border-radius: 8px;
+              padding: 12px;
+              display: grid;
+              gap: 8px;
+            }
+            .worker-card.disabled { border-color: rgba(248,81,73,.4); opacity: .88; }
+            .worker-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+            .worker-card-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; }
+            .worker-card-title input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+            .model-list {
+              display: grid;
+              grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+              gap: 6px;
+              max-height: 220px;
+              overflow: auto;
+              padding-top: 4px;
+            }
+            .model-item {
+              display: flex;
+              align-items: flex-start;
+              gap: 6px;
+              background: var(--panel);
+              border: 1px solid var(--border);
+              border-radius: 6px;
+              padding: 5px 8px;
+              cursor: pointer;
+              min-width: 0;
+            }
+            .model-item.blocked { border-color: rgba(248,81,73,.45); background: rgba(248,81,73,.06); }
+            .model-item input[type="checkbox"] { accent-color: var(--accent); margin: 2px 0 0; flex-shrink: 0; }
+            .model-meta { display: grid; gap: 2px; min-width: 0; }
+            .model-id { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+            .model-name { color: var(--muted); font-size: 11px; word-break: break-word; }
+            .policy-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+            .policy-bar input[type="text"] { flex: 1; min-width: 220px; }
           </style>
         </head>
         <body>
@@ -259,6 +300,36 @@ internal static class SettingsUiPage
                   <table id="toolsTable"><thead><tr><th data-i18n="thTool">工具</th><th data-i18n="thStatus">状态</th><th data-i18n="thImpact">缺失影响 / 安装</th></tr></thead><tbody></tbody></table>
                 </div>
               </div>
+            </section>
+
+            <!-- Section 1b: Connected CLI / Apps & Model Policy -->
+            <section class="card" id="workersCard">
+              <div class="card-head">
+                <div>
+                  <h2 data-i18n="secWorkersTitle">接入的 CLI / App 与模型管控</h2>
+                  <div class="sub" data-i18n="secWorkersSub">实时探测 CLI 模型并配置通道/模型硬拦截策略（POST /api/settings 即时生效）</div>
+                </div>
+                <div class="actions">
+                  <button class="btn" id="btnRefreshAllModels" onclick="refreshWorkerModels()" data-i18n="btnRefreshAllModels">刷新全部模型</button>
+                  <button class="btn primary" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存模型策略</button>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="subbox">
+                  <h3 data-i18n="subUpstreamApps">已挂载上游 App / MCP 路由</h3>
+                  <div id="workerUpstreamRoutes" class="route-tags"><span class="muted">-</span></div>
+                  <div id="workerLastRefresh" class="sub" style="margin-top:8px"></div>
+                </div>
+                <div class="subbox">
+                  <h3 data-i18n="subGlobalPatterns">全局禁用模型通配符（逗号分隔）</h3>
+                  <div class="policy-bar">
+                    <input id="optGlobalDisabledPatterns" type="text" placeholder="*claude*, *carbon*" oninput="onGlobalPatternsInput()" />
+                    <button class="btn primary small" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存模型策略</button>
+                  </div>
+                  <div class="sub" style="margin-top:6px" data-i18n="globalPatternsHint">支持精确匹配与 * 通配符（大小写不敏感）；命中后服务端直接拦截，不拉起子进程。</div>
+                </div>
+              </div>
+              <div id="workerChannelsGrid" class="worker-grid"></div>
             </section>
 
             <!-- Section 2: Safety, Visuals & StrategyCache -->
@@ -387,6 +458,15 @@ internal static class SettingsUiPage
                 thApprovalId: 'ID', thRisk: '风险标签', thDir: '目录', thTarget: '目标预览', thExpires: '过期时间', thActions: '操作',
                 btnApprove: '允许', btnDeny: '拒绝', noPendingApprovals: '当前无待审批请求',
                 approvalApproved: '已允许该审批单', approvalDenied: '已拒绝该审批单', approvalFailed: '审批操作失败: ',
+                secWorkersTitle: '接入的 CLI / App 与模型管控',
+                secWorkersSub: '实时探测 CLI 模型并配置通道/模型硬拦截策略（POST /api/settings 即时生效）',
+                btnRefreshAllModels: '刷新全部模型', btnFetchModels: '获取模型', btnSaveWorkerPolicy: '保存模型策略',
+                subUpstreamApps: '已挂载上游 App / MCP 路由', subGlobalPatterns: '全局禁用模型通配符（逗号分隔）',
+                globalPatternsHint: '支持精确匹配与 * 通配符（大小写不敏感）；命中后服务端直接拦截，不拉起子进程。',
+                lblChannelEnabled: '启用通道', lblGlobalBlocked: '全局拦截', lblNoModelsCached: '暂无缓存模型，点击「获取模型」实时拉取。',
+                lblNoUpstreamRoutes: '无已挂载上游路由', lblLastModelRefresh: '上次模型刷新: ',
+                lblDefaultModel: '默认模型: ', lblCliReady: '就绪', lblCliMissing: '缺失',
+                workerPolicySaved: '模型管控策略已保存并生效', modelsRefreshed: '模型列表已刷新', modelsRefreshPartial: '模型刷新完成（部分失败）: ',
               },
               en: {
                 title: 'ComputerMcp Console', stateRunning: 'Running', statePaused: 'Paused',
@@ -417,6 +497,15 @@ internal static class SettingsUiPage
                 thApprovalId: 'ID', thRisk: 'Risk', thDir: 'Directory', thTarget: 'Target Preview', thExpires: 'Expires', thActions: 'Actions',
                 btnApprove: 'Approve', btnDeny: 'Deny', noPendingApprovals: 'No pending approvals',
                 approvalApproved: 'Approval granted', approvalDenied: 'Approval denied', approvalFailed: 'Approval action failed: ',
+                secWorkersTitle: 'Connected CLI / Apps & Model Policy',
+                secWorkersSub: 'Discover live CLI models and enforce hard channel/model blocks (applied immediately via POST /api/settings)',
+                btnRefreshAllModels: 'Refresh All Models', btnFetchModels: 'Fetch Models', btnSaveWorkerPolicy: 'Save Model Policy',
+                subUpstreamApps: 'Mounted Upstream App / MCP Routes', subGlobalPatterns: 'Global Disabled Model Patterns (comma-separated)',
+                globalPatternsHint: 'Supports exact match and * wildcards (case-insensitive); blocked server-side before launching any subprocess.',
+                lblChannelEnabled: 'Enabled', lblGlobalBlocked: 'Global', lblNoModelsCached: 'No cached models yet. Click Fetch Models to query live.',
+                lblNoUpstreamRoutes: 'No mounted upstream routes', lblLastModelRefresh: 'Last model refresh: ',
+                lblDefaultModel: 'Default model: ', lblCliReady: 'Ready', lblCliMissing: 'Missing',
+                workerPolicySaved: 'Worker model policy saved and active', modelsRefreshed: 'Model lists refreshed', modelsRefreshPartial: 'Refresh finished with errors: ',
               }
             };
 
@@ -449,11 +538,20 @@ internal static class SettingsUiPage
               localStorage.setItem('cmcp_lang', curLang);
               applyI18n();
               renderApprovals();
+              renderWorkers();
             }
 
             let curSettings = null;
             let curEnv = null;
             let curApprovals = [];
+            let curWorkerOverview = null;
+            let draftWorkerPolicy = {
+              disabledChannels: [],
+              disabledModels: {},
+              globalDisabledModelPatterns: [],
+              discoveredModelsCache: {},
+              lastModelRefreshUtc: null
+            };
             let draftChannels = [];
 
             function toast(msg) {
@@ -948,6 +1046,219 @@ internal static class SettingsUiPage
               }
             }
 
+            function syncDraftWorkerPolicy(policy) {
+              const p = policy || {};
+              const dm = {};
+              for (const [k, v] of Object.entries(p.disabledModels || {})) {
+                dm[String(k).toLowerCase()] = Array.isArray(v) ? v.slice() : [];
+              }
+              const cache = {};
+              for (const [k, v] of Object.entries(p.discoveredModelsCache || {})) {
+                cache[String(k).toLowerCase()] = Array.isArray(v) ? v.slice() : [];
+              }
+              draftWorkerPolicy = {
+                disabledChannels: Array.isArray(p.disabledChannels) ? p.disabledChannels.map(x => String(x).toLowerCase()) : [],
+                disabledModels: dm,
+                globalDisabledModelPatterns: Array.isArray(p.globalDisabledModelPatterns) ? p.globalDisabledModelPatterns.slice() : [],
+                discoveredModelsCache: cache,
+                lastModelRefreshUtc: p.lastModelRefreshUtc || null
+              };
+              const inp = document.getElementById('optGlobalDisabledPatterns');
+              if (inp) inp.value = draftWorkerPolicy.globalDisabledModelPatterns.join(', ');
+            }
+
+            function parsePatternInput(raw) {
+              const seen = new Set();
+              const out = [];
+              for (const part of String(raw || '').split(',')) {
+                const trimmed = part.trim();
+                if (!trimmed) continue;
+                const key = trimmed.toLowerCase();
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push(trimmed);
+              }
+              return out;
+            }
+
+            function matchesWildcard(value, pattern) {
+              if (!value || !pattern) return false;
+              const v = String(value).toLowerCase();
+              const p = String(pattern).toLowerCase();
+              if (!p.includes('*')) return v === p;
+              const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+              return new RegExp(`^${escaped}$`, 'i').test(v);
+            }
+
+            function isChannelDisabledDraft(channel) {
+              const ch = String(channel || '').toLowerCase();
+              return draftWorkerPolicy.disabledChannels.includes(ch);
+            }
+
+            function isModelDisabledInChannelDraft(channel, modelId) {
+              const ch = String(channel || '').toLowerCase();
+              const list = draftWorkerPolicy.disabledModels[ch] || [];
+              return list.some(r => matchesWildcard(modelId, r));
+            }
+
+            function matchedGlobalPatternDraft(modelId) {
+              for (const pat of draftWorkerPolicy.globalDisabledModelPatterns || []) {
+                if (matchesWildcard(modelId, pat)) return pat;
+              }
+              return null;
+            }
+
+            function onGlobalPatternsInput() {
+              const inp = document.getElementById('optGlobalDisabledPatterns');
+              draftWorkerPolicy.globalDisabledModelPatterns = parsePatternInput(inp ? inp.value : '');
+              renderWorkers();
+            }
+
+            function toggleWorkerChannel(channel, enabled) {
+              const ch = String(channel || '').toLowerCase();
+              const set = new Set(draftWorkerPolicy.disabledChannels);
+              if (enabled) set.delete(ch);
+              else set.add(ch);
+              draftWorkerPolicy.disabledChannels = Array.from(set);
+              renderWorkers();
+            }
+
+            function toggleWorkerModel(channel, modelId, allowed) {
+              const ch = String(channel || '').toLowerCase();
+              const cur = Array.isArray(draftWorkerPolicy.disabledModels[ch]) ? draftWorkerPolicy.disabledModels[ch].slice() : [];
+              const target = String(modelId || '').toLowerCase();
+              const filtered = cur.filter(x => String(x).toLowerCase() !== target);
+              if (!allowed) filtered.push(String(modelId));
+              if (filtered.length > 0) draftWorkerPolicy.disabledModels[ch] = filtered;
+              else delete draftWorkerPolicy.disabledModels[ch];
+              renderWorkers();
+            }
+
+            function renderWorkers() {
+              const routesEl = document.getElementById('workerUpstreamRoutes');
+              const lastEl = document.getElementById('workerLastRefresh');
+              const gridEl = document.getElementById('workerChannelsGrid');
+              if (!routesEl || !gridEl) return;
+
+              if (!curWorkerOverview) {
+                routesEl.innerHTML = `<span class="muted">-</span>`;
+                gridEl.innerHTML = '';
+                return;
+              }
+
+              const routes = curWorkerOverview.upstreamRoutes || [];
+              routesEl.innerHTML = routes.length
+                ? routes.map(r => `<span class="badge ok"><code>/${esc(r)}</code></span>`).join('')
+                : `<span class="muted">${esc(t('lblNoUpstreamRoutes'))}</span>`;
+
+              if (lastEl) {
+                const ts = draftWorkerPolicy.lastModelRefreshUtc || curWorkerOverview.lastModelRefreshUtc;
+                lastEl.textContent = ts ? (t('lblLastModelRefresh') + new Date(ts).toLocaleString()) : '';
+              }
+
+              const channels = curWorkerOverview.channels || [];
+              gridEl.innerHTML = channels.map(c => {
+                const ch = String(c.channel || '').toLowerCase();
+                const enabled = !isChannelDisabledDraft(ch);
+                const availBadge = `<span class="badge ${c.available ? 'ok' : 'warn'}">${esc(c.available ? t('lblCliReady') : t('lblCliMissing'))}</span>`;
+                const models = (draftWorkerPolicy.discoveredModelsCache[ch] && draftWorkerPolicy.discoveredModelsCache[ch].length)
+                  ? draftWorkerPolicy.discoveredModelsCache[ch]
+                  : (c.models || []);
+
+                const modelsHtml = models.length
+                  ? `<div class="model-list">${models.map(m => {
+                      const mid = m.id || '';
+                      const mname = m.displayName || mid;
+                      const chDisabled = isModelDisabledInChannelDraft(ch, mid);
+                      const globalRule = matchedGlobalPatternDraft(mid);
+                      const blocked = chDisabled || !!globalRule;
+                      const checked = !chDisabled;
+                      return `<label class="model-item ${blocked ? 'blocked' : ''}" title="${esc(mid)}">
+                        <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleWorkerModel('${esc(ch)}','${esc(mid)}',this.checked)" />
+                        <span class="model-meta">
+                          <span class="model-id">${esc(mid)}${globalRule ? ` <span class="badge bad">${esc(t('lblGlobalBlocked'))}: ${esc(globalRule)}</span>` : ''}</span>
+                          ${mname !== mid ? `<span class="model-name">${esc(mname)}</span>` : ''}
+                        </span>
+                      </label>`;
+                    }).join('')}</div>`
+                  : `<div class="sub muted">${esc(t('lblNoModelsCached'))}</div>`;
+
+                return `<div class="worker-card ${enabled ? '' : 'disabled'}">
+                  <div class="worker-card-head">
+                    <div class="worker-card-title">
+                      <input type="checkbox" ${enabled ? 'checked' : ''} title="${esc(t('lblChannelEnabled'))}" onchange="toggleWorkerChannel('${esc(ch)}',this.checked)" />
+                      <span>${esc(c.displayName || ch)}</span>
+                      <code>${esc(ch)}</code>
+                      ${availBadge}
+                    </div>
+                    <button class="btn small" onclick="refreshWorkerModels('${esc(ch)}')">${esc(t('btnFetchModels'))}</button>
+                  </div>
+                  <div class="sub">
+                    ${c.defaultModel ? `${esc(t('lblDefaultModel'))}<code>${esc(c.defaultModel)}</code>` : ''}
+                    ${c.skipReason ? ` · <span style="color:var(--warn)">${esc(c.skipReason)}</span>` : ''}
+                  </div>
+                  ${modelsHtml}
+                </div>`;
+              }).join('');
+            }
+
+            async function loadWorkerOverview() {
+              try {
+                curWorkerOverview = await api('/api/workers/overview');
+                syncDraftWorkerPolicy(curWorkerOverview.policy);
+                renderWorkers();
+              } catch (e) {
+                toast('加载 Worker 视图失败: ' + e.message);
+              }
+            }
+
+            async function refreshWorkerModels(channel) {
+              const btnAll = document.getElementById('btnRefreshAllModels');
+              if (btnAll && !channel) btnAll.disabled = true;
+              try {
+                const url = channel ? `/api/workers/models/refresh?channel=${encodeURIComponent(channel)}` : '/api/workers/models/refresh';
+                const data = await api(url, { method: 'POST', body: JSON.stringify(channel ? { channel } : {}) });
+                curWorkerOverview = data;
+                if (data.policy) {
+                  draftWorkerPolicy.discoveredModelsCache = {};
+                  for (const [k, v] of Object.entries(data.policy.discoveredModelsCache || {})) {
+                    draftWorkerPolicy.discoveredModelsCache[String(k).toLowerCase()] = Array.isArray(v) ? v.slice() : [];
+                  }
+                  draftWorkerPolicy.lastModelRefreshUtc = data.lastModelRefreshUtc || data.policy.lastModelRefreshUtc || null;
+                }
+                renderWorkers();
+                const errs = Object.entries(data.refreshErrors || {});
+                if (errs.length) {
+                  toast(t('modelsRefreshPartial') + errs.map(([k, v]) => `${k}: ${v}`).join('; '));
+                } else {
+                  toast(t('modelsRefreshed'));
+                }
+              } catch (e) {
+                toast('刷新模型失败: ' + e.message);
+              } finally {
+                if (btnAll && !channel) btnAll.disabled = false;
+              }
+            }
+
+            async function saveWorkerPolicy() {
+              const inp = document.getElementById('optGlobalDisabledPatterns');
+              if (inp) {
+                draftWorkerPolicy.globalDisabledModelPatterns = parsePatternInput(inp.value);
+              }
+              try {
+                curSettings = await api('/api/settings', {
+                  method: 'POST',
+                  body: JSON.stringify({ workerPolicy: draftWorkerPolicy })
+                });
+                syncDraftWorkerPolicy(curSettings.workerPolicy);
+                if (curWorkerOverview) curWorkerOverview.policy = curSettings.workerPolicy;
+                renderWorkers();
+                toast(t('workerPolicySaved'));
+              } catch (e) {
+                toast('保存模型策略失败: ' + e.message);
+              }
+            }
+
             async function refreshAll() {
               try {
                 const [settings, env] = await Promise.all([api('/api/settings'), api('/api/env')]);
@@ -955,7 +1266,7 @@ internal static class SettingsUiPage
                 curEnv = env;
                 renderSettings();
                 renderEnv();
-                await Promise.all([loadStrategyCache(), loadOverview(), loadApprovals()]);
+                await Promise.all([loadWorkerOverview(), loadStrategyCache(), loadOverview(), loadApprovals()]);
               } catch (e) {
                 toast('加载失败: ' + e.message);
               }

@@ -679,7 +679,8 @@ public sealed class McpServer
             _workerBindings,
             _settings.WorkerBindings,
             verifyCmdApproved,
-            background);
+            background,
+            workerPolicy: _settings.WorkerPolicy);
     }
 
     private static List<string> ExtractReadFileTargets(JsonObject args)

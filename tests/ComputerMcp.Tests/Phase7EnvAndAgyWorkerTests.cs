@@ -464,4 +464,273 @@ public sealed class Phase7EnvAndAgyWorkerTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void ParseAgyModelsOutput_ParsesTabSeparatedRowsAndSkipsNoise()
+    {
+        string stdout = string.Join("\r\n", [
+            "Fetching available models...",
+            "",
+            "gemini-helium-high\tGemini Helium (High)",
+            "gemini-carbon-medium\tGemini Carbon (Medium)",
+            "claude-sonnet-4-6\tClaude Sonnet 4.6",
+            "GEMINI-HELIUM-HIGH\tDuplicate Case Should Skip",
+            "not a tab separated line",
+            "Loading metadata...",
+            "bad id with space\tInvalid Row",
+        ]);
+
+        List<DiscoveredModelInfo> parsed = WorkerModelDiscovery.ParseAgyModelsOutput(stdout);
+        Assert.Equal(3, parsed.Count);
+        Assert.Equal(new DiscoveredModelInfo("gemini-helium-high", "Gemini Helium (High)"), parsed[0]);
+        Assert.Equal(new DiscoveredModelInfo("gemini-carbon-medium", "Gemini Carbon (Medium)"), parsed[1]);
+        Assert.Equal(new DiscoveredModelInfo("claude-sonnet-4-6", "Claude Sonnet 4.6"), parsed[2]);
+    }
+
+    [Fact]
+    public void ParseDshYamlModels_ExtractsModelEntriesAndDefaultModel()
+    {
+        const string yaml = """
+            - id: credentials
+            - id: llm-pi-ai
+                providers:
+                  demo:
+                    models:
+                      - id: deepseek-ai/DeepSeek-V4.1-Flash-1017
+                        name: DeepSeek-V4.1-Flash-1017
+                      - id: deepseek-ai/DeepSeek-V4.1-Flash-1214
+                        name: DeepSeek-V4.1-Flash-1214
+            - id: agent-default-model
+                provider: demo
+                model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+            """;
+
+        List<DiscoveredModelInfo> parsed = WorkerModelDiscovery.ParseDshYamlModels(yaml);
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal("deepseek-ai/DeepSeek-V4.1-Flash-1017", parsed[0].Id);
+        Assert.Equal("deepseek-ai/DeepSeek-V4.1-Flash-1214", parsed[1].Id);
+    }
+
+    [Fact]
+    public void WorkerPolicySettings_SupportsChannelExactWildcardAndPersistence()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-policy-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string settingsPath = Path.Combine(tempDir, "runtime-settings.json");
+
+        try
+        {
+            var settings = new RuntimeSettings(settingsPath, persistOnChange: true);
+            DateTimeOffset refreshedAt = new(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+
+            settings.ApplyPatch(new RuntimeSettingsPatch
+            {
+                WorkerPolicy = new WorkerPolicySettings
+                {
+                    DisabledChannels = [" Claude ", "claude"],
+                    DisabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["AGY"] = ["gemini-helium-low", "  "],
+                    },
+                    GlobalDisabledModelPatterns = [" *claude* ", "*CARBON*", "*claude*"],
+                    DiscoveredModelsCache = new Dictionary<string, List<DiscoveredModelInfo>>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["agy"] = [new("gemini-helium-high", "Gemini Helium (High)")],
+                    },
+                    LastModelRefreshUtc = refreshedAt,
+                },
+            });
+
+            var reloaded = new RuntimeSettings(settingsPath, persistOnChange: true);
+            WorkerPolicySettings policy = reloaded.WorkerPolicy;
+
+            Assert.True(policy.IsChannelDisabled("claude"));
+            Assert.True(policy.IsChannelDisabled("CLAUDE"));
+            Assert.False(policy.IsChannelDisabled("agy"));
+
+            Assert.True(policy.IsModelDisabled("agy", "gemini-helium-low", out string? exactRule));
+            Assert.Equal("gemini-helium-low", exactRule);
+
+            Assert.True(policy.IsModelDisabled("agy", "claude-sonnet-4-6", out string? claudeRule));
+            Assert.Equal("*claude*", claudeRule);
+
+            Assert.True(policy.IsModelDisabled("opencode", "vendor/Gemini-Carbon-Pro", out string? carbonRule));
+            Assert.Equal("*CARBON*", carbonRule);
+
+            Assert.False(policy.IsModelDisabled("agy", "gemini-helium-high", out string? noRule));
+            Assert.Null(noRule);
+
+            Assert.Equal(refreshedAt, policy.LastModelRefreshUtc);
+            Assert.Single(policy.DiscoveredModelsCache["agy"]);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DispatchWorker_HardBlocksDisabledChannelAndModel_AndAutoSkipsDisabledChannels()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-block-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var jobMgr = new ProcessJobManager();
+
+        try
+        {
+            // 1. Explicit disabled channel throws ERR_WORKER_CHANNEL_DISABLED before launching process
+            int invokeCount = 0;
+            var chPolicy = new WorkerPolicySettings { DisabledChannels = ["claude"] };
+            var chEx = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "update README.md",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "claude",
+                    timeoutMs: 5000,
+                    jobManager: jobMgr,
+                    model: null,
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: false,
+                    invocationBuilder: (_, _, _, _) =>
+                    {
+                        invokeCount++;
+                        return ("echo should-not-run", new Dictionary<string, string>(), true, null);
+                    },
+                    workerPolicy: chPolicy));
+            Assert.Contains("ERR_WORKER_CHANNEL_DISABLED", chEx.Message);
+            Assert.Equal(0, invokeCount);
+
+            // 2. Disabled model (wildcard & exact) throws ERR_WORKER_MODEL_DISABLED before launching process
+            var modelPolicy = new WorkerPolicySettings
+            {
+                GlobalDisabledModelPatterns = ["*claude*", "*carbon*"],
+                DisabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["agy"] = ["gemini-helium-low"],
+                },
+            };
+            var mEx1 = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "update README.md",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "agy",
+                    timeoutMs: 5000,
+                    jobManager: jobMgr,
+                    model: "claude-sonnet-4-6",
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: false,
+                    invocationBuilder: (_, _, _, _) =>
+                    {
+                        invokeCount++;
+                        return ("echo should-not-run", new Dictionary<string, string>(), true, null);
+                    },
+                    workerPolicy: modelPolicy));
+            Assert.Contains("ERR_WORKER_MODEL_DISABLED", mEx1.Message);
+            Assert.Equal(0, invokeCount);
+
+            var mEx2 = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "update README.md",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "agy",
+                    timeoutMs: 5000,
+                    jobManager: jobMgr,
+                    model: "gemini-helium-low",
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: false,
+                    invocationBuilder: (_, _, _, _) =>
+                    {
+                        invokeCount++;
+                        return ("echo should-not-run", new Dictionary<string, string>(), true, null);
+                    },
+                    workerPolicy: modelPolicy));
+            Assert.Contains("ERR_WORKER_MODEL_DISABLED", mEx2.Message);
+            Assert.Equal(0, invokeCount);
+
+            // 3. Auto mode skips disabled channels and records disabled_by_policy
+            var autoPolicy = new WorkerPolicySettings
+            {
+                DisabledChannels = ["dsh-1214", "dsh"],
+            };
+            object autoRes = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "update README.md",
+                allowedPaths: ["README.md"],
+                verifyCmd: null,
+                channel: "auto",
+                timeoutMs: 10_000,
+                jobManager: jobMgr,
+                model: null,
+                resumeSessionId: null,
+                binding: null,
+                bindingStore: null,
+                bindingSettings: null,
+                verifyCmdApproved: false,
+                background: false,
+                invocationBuilder: (ch, _, _, _) =>
+                {
+                    if (ch == "opencode")
+                        return ("echo auto-fallback-ok", new Dictionary<string, string>(), true, null);
+                    return (string.Empty, new Dictionary<string, string>(), false, "not installed");
+                },
+                workerPolicy: autoPolicy);
+            var autoNode = System.Text.Json.JsonSerializer.SerializeToNode(autoRes)!.AsObject();
+            Assert.Equal("completed", autoNode["status"]!.GetValue<string>());
+            Assert.Equal("opencode", autoNode["channelUsed"]!.GetValue<string>());
+            var attempts = autoNode["attempts"]!.AsArray();
+            Assert.Equal("dsh-1214", attempts[0]!["channel"]!.GetValue<string>());
+            Assert.True(attempts[0]!["skipped"]!.GetValue<bool>());
+            Assert.Equal("disabled_by_policy", attempts[0]!["reason"]!.GetValue<string>());
+            Assert.Equal("dsh", attempts[1]!["channel"]!.GetValue<string>());
+            Assert.True(attempts[1]!["skipped"]!.GetValue<bool>());
+            Assert.Equal("disabled_by_policy", attempts[1]!["reason"]!.GetValue<string>());
+
+            // 4. Auto mode throws ERR_WORKER_CHANNEL_DISABLED when all candidates are disabled
+            var allDisabled = new WorkerPolicySettings
+            {
+                DisabledChannels = ["agy", "dsh-1214", "dsh", "opencode", "claude"],
+            };
+            var allEx = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "update README.md",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "auto",
+                    timeoutMs: 5000,
+                    jobManager: jobMgr,
+                    model: null,
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: false,
+                    invocationBuilder: (_, _, _, _) => ("echo never", new Dictionary<string, string>(), true, null),
+                    workerPolicy: allDisabled));
+            Assert.Contains("ERR_WORKER_CHANNEL_DISABLED", allEx.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }
