@@ -228,6 +228,11 @@ internal static class SettingsUiPage
             .model-name { color: var(--muted); font-size: 11px; word-break: break-word; }
             .policy-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
             .policy-bar input[type="text"] { flex: 1; min-width: 220px; }
+            .tier-grid { display: grid; gap: 8px; }
+            .tier-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 8px; align-items: center; }
+            @media (max-width: 720px) { .tier-row { grid-template-columns: 1fr; } }
+            .tier-label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+            .tier-row input[type="text"] { width: 100%; }
           </style>
         </head>
         <body>
@@ -313,6 +318,11 @@ internal static class SettingsUiPage
                   <button class="btn" id="btnRefreshAllModels" onclick="refreshWorkerModels()" data-i18n="btnRefreshAllModels">刷新全部模型</button>
                   <button class="btn primary" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存模型策略</button>
                 </div>
+              </div>
+              <div class="subbox" style="margin-bottom:12px">
+                <h3 data-i18n="subTiers">派单档位路由（Tiers）</h3>
+                <div id="workerTiersGrid" class="tier-grid"></div>
+                <div class="sub" style="margin-top:6px" data-i18n="tiersHint">逗号分隔 channel:model（或仅 channel），按序路由并在禁用或 429 限流时自动顺延。</div>
               </div>
               <div class="grid-2">
                 <div class="subbox">
@@ -466,6 +476,9 @@ internal static class SettingsUiPage
                 lblChannelEnabled: '启用通道', lblGlobalBlocked: '全局拦截', lblNoModelsCached: '暂无缓存模型，点击「获取模型」实时拉取。',
                 lblNoUpstreamRoutes: '无已挂载上游路由', lblLastModelRefresh: '上次模型刷新: ',
                 lblDefaultModel: '默认模型: ', lblCliReady: '就绪', lblCliMissing: '缺失',
+                subTiers: '派单档位路由（Tiers）',
+                tiersHint: '逗号分隔 channel:model（或仅 channel），按序路由并在禁用或 429 限流时自动顺延。',
+                tierDescCoding: '主力编码', tierDescDeep: '深度推理', tierDescFree: '免费批处理',
                 workerPolicySaved: '模型管控策略已保存并生效', modelsRefreshed: '模型列表已刷新', modelsRefreshPartial: '模型刷新完成（部分失败）: ',
               },
               en: {
@@ -505,6 +518,9 @@ internal static class SettingsUiPage
                 lblChannelEnabled: 'Enabled', lblGlobalBlocked: 'Global', lblNoModelsCached: 'No cached models yet. Click Fetch Models to query live.',
                 lblNoUpstreamRoutes: 'No mounted upstream routes', lblLastModelRefresh: 'Last model refresh: ',
                 lblDefaultModel: 'Default model: ', lblCliReady: 'Ready', lblCliMissing: 'Missing',
+                subTiers: 'Dispatch Tiers (Routing)',
+                tiersHint: 'Comma-separated channel:model (or channel); routes in order and falls back on disabled policy or 429.',
+                tierDescCoding: 'Coding', tierDescDeep: 'Deep Reasoning', tierDescFree: 'Free Batch',
                 workerPolicySaved: 'Worker model policy saved and active', modelsRefreshed: 'Model lists refreshed', modelsRefreshPartial: 'Refresh finished with errors: ',
               }
             };
@@ -538,6 +554,7 @@ internal static class SettingsUiPage
               localStorage.setItem('cmcp_lang', curLang);
               applyI18n();
               renderApprovals();
+              renderWorkerTiers();
               renderWorkers();
             }
 
@@ -550,8 +567,100 @@ internal static class SettingsUiPage
               disabledModels: {},
               globalDisabledModelPatterns: [],
               discoveredModelsCache: {},
-              lastModelRefreshUtc: null
+              lastModelRefreshUtc: null,
+              tiers: []
             };
+
+            function defaultWorkerTiers() {
+              return [
+                {
+                  name: 'coding',
+                  description: '主力编码',
+                  targets: [
+                    { channel: 'agy', model: 'gemini-helium-high' },
+                    { channel: 'agy', model: 'gemini-4-neon-high' },
+                    { channel: 'dsh-1214', model: null },
+                    { channel: 'opencode', model: null }
+                  ]
+                },
+                {
+                  name: 'deep',
+                  description: '深度推理',
+                  targets: [
+                    { channel: 'agy', model: 'gemini-4-hydrogen-high' },
+                    { channel: 'agy', model: 'gemini-helium-xhigh' },
+                    { channel: 'agy', model: 'gemini-4-neon-xhigh' }
+                  ]
+                },
+                {
+                  name: 'free',
+                  description: '免费批处理',
+                  targets: [
+                    { channel: 'dsh', model: null },
+                    { channel: 'dsh-1214', model: null },
+                    { channel: 'opencode', model: null }
+                  ]
+                }
+              ];
+            }
+
+            function formatTierTargets(targets) {
+              return (Array.isArray(targets) ? targets : [])
+                .filter(x => x && String(x.channel || '').trim())
+                .map(x => {
+                  const ch = String(x.channel).trim().toLowerCase();
+                  const m = x.model ? String(x.model).trim() : '';
+                  return m ? `${ch}:${m}` : ch;
+                })
+                .join(', ');
+            }
+
+            function parseTierTargets(raw) {
+              const out = [];
+              for (const part of String(raw || '').split(',')) {
+                const token = part.trim();
+                if (!token) continue;
+                const colon = token.indexOf(':');
+                if (colon > 0) {
+                  const ch = token.slice(0, colon).trim().toLowerCase();
+                  const m = token.slice(colon + 1).trim();
+                  if (ch) out.push({ channel: ch, model: m || null });
+                } else {
+                  out.push({ channel: token.toLowerCase(), model: null });
+                }
+              }
+              return out;
+            }
+
+            function localizedTierDesc(tier) {
+              const n = String(tier?.name || '').toLowerCase();
+              if (n === 'coding') return t('tierDescCoding');
+              if (n === 'deep') return t('tierDescDeep');
+              if (n === 'free') return t('tierDescFree');
+              return tier?.description || '';
+            }
+
+            function onTierTargetsInput(tierName, rawValue) {
+              const target = (draftWorkerPolicy.tiers || []).find(x => String(x.name || '').toLowerCase() === String(tierName || '').toLowerCase());
+              if (target) target.targets = parseTierTargets(rawValue);
+            }
+
+            function renderWorkerTiers() {
+              const wrap = document.getElementById('workerTiersGrid');
+              if (!wrap) return;
+              const tiers = (Array.isArray(draftWorkerPolicy.tiers) && draftWorkerPolicy.tiers.length)
+                ? draftWorkerPolicy.tiers
+                : defaultWorkerTiers();
+              wrap.innerHTML = tiers.map(tr => {
+                const name = String(tr.name || '').toLowerCase();
+                const desc = localizedTierDesc(tr);
+                const val = formatTierTargets(tr.targets);
+                return `<div class="tier-row">
+                  <div class="tier-label"><code>${esc(name)}</code>${desc ? `<span class="sub">${esc(desc)}</span>` : ''}</div>
+                  <input type="text" data-tier-name="${esc(name)}" value="${esc(val)}" placeholder="agy:gemini-helium-high, dsh-1214" oninput="onTierTargetsInput('${esc(name)}', this.value)" />
+                </div>`;
+              }).join('');
+            }
             let draftChannels = [];
 
             function toast(msg) {
@@ -1056,15 +1165,27 @@ internal static class SettingsUiPage
               for (const [k, v] of Object.entries(p.discoveredModelsCache || {})) {
                 cache[String(k).toLowerCase()] = Array.isArray(v) ? v.slice() : [];
               }
+              const rawTiers = (Array.isArray(p.tiers) && p.tiers.length) ? p.tiers : defaultWorkerTiers();
               draftWorkerPolicy = {
                 disabledChannels: Array.isArray(p.disabledChannels) ? p.disabledChannels.map(x => String(x).toLowerCase()) : [],
                 disabledModels: dm,
                 globalDisabledModelPatterns: Array.isArray(p.globalDisabledModelPatterns) ? p.globalDisabledModelPatterns.slice() : [],
                 discoveredModelsCache: cache,
-                lastModelRefreshUtc: p.lastModelRefreshUtc || null
+                lastModelRefreshUtc: p.lastModelRefreshUtc || null,
+                tiers: rawTiers.map(tr => ({
+                  name: String(tr.name || '').trim().toLowerCase(),
+                  description: String(tr.description || '').trim(),
+                  targets: Array.isArray(tr.targets)
+                    ? tr.targets.filter(x => x && String(x.channel || '').trim()).map(x => ({
+                        channel: String(x.channel).trim().toLowerCase(),
+                        model: x.model ? String(x.model).trim() : null
+                      }))
+                    : []
+                }))
               };
               const inp = document.getElementById('optGlobalDisabledPatterns');
               if (inp) inp.value = draftWorkerPolicy.globalDisabledModelPatterns.join(', ');
+              renderWorkerTiers();
             }
 
             function parsePatternInput(raw) {

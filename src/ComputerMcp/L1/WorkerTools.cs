@@ -50,7 +50,8 @@ public static class WorkerTools
         WorkerBindingSettings? bindingSettings = null,
         bool verifyCmdApproved = false,
         bool background = false,
-        WorkerPolicySettings? workerPolicy = null) =>
+        WorkerPolicySettings? workerPolicy = null,
+        string? tier = null) =>
         DispatchWorkerCoreAsync(
             workdir,
             taskSpec,
@@ -67,7 +68,8 @@ public static class WorkerTools
             verifyCmdApproved,
             background,
             invocationBuilder: null,
-            workerPolicy: workerPolicy);
+            workerPolicy: workerPolicy,
+            tier: tier);
 
     internal static async Task<object> DispatchWorkerCoreAsync(
         string workdir,
@@ -85,7 +87,8 @@ public static class WorkerTools
         bool verifyCmdApproved,
         bool background,
         Func<string, string, string?, string?, (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason)>? invocationBuilder,
-        WorkerPolicySettings? workerPolicy = null)
+        WorkerPolicySettings? workerPolicy = null,
+        string? tier = null)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -103,38 +106,68 @@ public static class WorkerTools
             ? null
             : WorkerBindingStore.NormalizeAndValidateAlias(binding);
 
-        string normalizedChannel = (channel ?? "auto").Trim().ToLowerInvariant();
-        string[] channelOrder = normalizedChannel switch
-        {
-            "auto" when normalizedBinding is not null => ["agy", "dsh-1214", "dsh", "opencode", "claude"],
-            "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
-            "agy" => ["agy"],
-            "dsh" => ["dsh"],
-            "dsh-1214" => ["dsh-1214"],
-            "opencode" => ["opencode"],
-            "claude" => ["claude"],
-            _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | dsh-1214 | opencode | claude）"),
-        };
+        WorkerPolicySettings? effectivePolicy = workerPolicy;
+        WorkerTierRoute? resolvedTier = null;
+        List<(string Channel, string? Model)> candidates;
+        string? explicitModelOverride = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
 
-        if (workerPolicy is not null)
+        if (!string.IsNullOrWhiteSpace(tier))
         {
-            if (normalizedChannel != "auto")
+            effectivePolicy = workerPolicy ?? new WorkerPolicySettings();
+            resolvedTier = effectivePolicy.FindTier(tier);
+            if (resolvedTier is null)
             {
-                if (workerPolicy.IsChannelDisabled(normalizedChannel))
-                {
-                    throw new UnauthorizedAccessException($"[ERR_WORKER_CHANNEL_DISABLED] Worker 通道 '{normalizedChannel}' 已被策略禁用，请在 /ui 控制台启用后再调用。");
-                }
+                var availableTiers = (effectivePolicy.Tiers is null || effectivePolicy.Tiers.Count == 0)
+                    ? WorkerPolicySettings.CreateDefaultTiers()
+                    : effectivePolicy.Tiers;
+                string tierList = string.Join(" | ", availableTiers.Select(t => t.Name));
+                throw new ArgumentException($"不支持的 worker tier: '{tier}'（可用档位: {tierList}）");
+            }
 
-                string? explicitEffectiveModel = ResolveEffectiveModel(normalizedChannel, model);
-                if (workerPolicy.IsModelDisabled(normalizedChannel, explicitEffectiveModel, out string? preMatchedRule))
+            candidates = resolvedTier.Targets
+                .Where(t => t is not null && !string.IsNullOrWhiteSpace(t.Channel))
+                .Select(t => (
+                    Channel: t.Channel.Trim().ToLowerInvariant(),
+                    Model: explicitModelOverride ?? (string.IsNullOrWhiteSpace(t.Model) ? null : t.Model.Trim())))
+                .ToList();
+        }
+        else
+        {
+            string normalizedChannel = (channel ?? "auto").Trim().ToLowerInvariant();
+            string[] channelOrder = normalizedChannel switch
+            {
+                "auto" when normalizedBinding is not null => ["agy", "dsh-1214", "dsh", "opencode", "claude"],
+                "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
+                "agy" => ["agy"],
+                "dsh" => ["dsh"],
+                "dsh-1214" => ["dsh-1214"],
+                "opencode" => ["opencode"],
+                "claude" => ["claude"],
+                _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | dsh-1214 | opencode | claude）"),
+            };
+
+            if (effectivePolicy is not null)
+            {
+                if (normalizedChannel != "auto")
                 {
-                    throw new UnauthorizedAccessException($"[ERR_WORKER_MODEL_DISABLED] Worker 通道 '{normalizedChannel}' 的模型 '{explicitEffectiveModel}' 已被规则 '{preMatchedRule}' 禁用，已拦截调用。");
+                    if (effectivePolicy.IsChannelDisabled(normalizedChannel))
+                    {
+                        throw new UnauthorizedAccessException($"[ERR_WORKER_CHANNEL_DISABLED] Worker 通道 '{normalizedChannel}' 已被策略禁用，请在 /ui 控制台启用后再调用。");
+                    }
+
+                    string? explicitEffectiveModel = ResolveEffectiveModel(normalizedChannel, model);
+                    if (effectivePolicy.IsModelDisabled(normalizedChannel, explicitEffectiveModel, out string? preMatchedRule))
+                    {
+                        throw new UnauthorizedAccessException($"[ERR_WORKER_MODEL_DISABLED] Worker 通道 '{normalizedChannel}' 的模型 '{explicitEffectiveModel}' 已被规则 '{preMatchedRule}' 禁用，已拦截调用。");
+                    }
+                }
+                else if (channelOrder.All(effectivePolicy.IsChannelDisabled))
+                {
+                    throw new UnauthorizedAccessException("[ERR_WORKER_CHANNEL_DISABLED] 所有候选 Worker 通道均已被策略禁用，请在 /ui 控制台至少启用一个通道。");
                 }
             }
-            else if (channelOrder.All(workerPolicy.IsChannelDisabled))
-            {
-                throw new UnauthorizedAccessException("[ERR_WORKER_CHANNEL_DISABLED] 所有候选 Worker 通道均已被策略禁用，请在 /ui 控制台至少启用一个通道。");
-            }
+
+            candidates = channelOrder.Select(ch => (Channel: ch, Model: model)).ToList();
         }
 
         WorkerBindingStore? activeStore = normalizedBinding is not null
@@ -173,20 +206,30 @@ public static class WorkerTools
         var attempts = new List<object>();
         CommandRunResult? finalRun = null;
         string? channelUsed = null;
+        string? modelUsed = null;
+        bool hadPolicySkip = false;
+        bool hadUnavailable = false;
         WorkerBindingDecision? bindingDecision = null;
         bool retriedFreshAfterResumeFailure = false;
 
-        foreach (string ch in channelOrder)
+        foreach (var (ch, candidateModel) in candidates)
         {
-            if (workerPolicy is not null && workerPolicy.IsChannelDisabled(ch))
+            if (effectivePolicy is not null && effectivePolicy.IsChannelDisabled(ch))
             {
-                attempts.Add(new { channel = ch, skipped = true, reason = "disabled_by_policy" });
+                hadPolicySkip = true;
+                attempts.Add(new { channel = ch, model = candidateModel, skipped = true, reason = "disabled_by_policy" });
                 continue;
             }
 
-            string? effectiveModel = ResolveEffectiveModel(ch, model);
-            if (workerPolicy is not null && workerPolicy.IsModelDisabled(ch, effectiveModel, out string? matchedRule))
+            string? effectiveModel = ResolveEffectiveModel(ch, candidateModel);
+            if (effectivePolicy is not null && effectivePolicy.IsModelDisabled(ch, effectiveModel, out string? matchedRule))
             {
+                if (resolvedTier is not null)
+                {
+                    hadPolicySkip = true;
+                    attempts.Add(new { channel = ch, model = effectiveModel, skipped = true, reason = "model_disabled_by_policy", rule = matchedRule });
+                    continue;
+                }
                 throw new UnauthorizedAccessException($"[ERR_WORKER_MODEL_DISABLED] Worker 通道 '{ch}' 的模型 '{effectiveModel}' 已被规则 '{matchedRule}' 禁用，已拦截调用。");
             }
 
@@ -196,7 +239,7 @@ public static class WorkerTools
                 string.IsNullOrWhiteSpace(effectiveResumeId) &&
                 string.Equals(ch, "agy", StringComparison.OrdinalIgnoreCase))
             {
-                string resolvedAgyModel = ResolveAgyModel(model);
+                string resolvedAgyModel = ResolveAgyModel(candidateModel);
                 bindingDecision = activeStore.EvaluateReuse(
                     normalizedBinding,
                     "agy",
@@ -207,11 +250,12 @@ public static class WorkerTools
             }
 
             var (cmd, env, available, skipReason) = invocationBuilder is not null
-                ? invocationBuilder(ch, specFile, model, effectiveResumeId)
-                : BuildWorkerInvocation(ch, specFile, model, effectiveResumeId);
+                ? invocationBuilder(ch, specFile, candidateModel, effectiveResumeId)
+                : BuildWorkerInvocation(ch, specFile, candidateModel, effectiveResumeId);
             if (!available)
             {
-                attempts.Add(new { channel = ch, skipped = true, reason = skipReason });
+                hadUnavailable = true;
+                attempts.Add(new { channel = ch, model = effectiveModel, skipped = true, reason = skipReason });
                 continue;
             }
 
@@ -242,6 +286,7 @@ public static class WorkerTools
                 return new
                 {
                     status = "running",
+                    tierUsed = resolvedTier?.Name,
                     channelUsed = ch,
                     jobId = run.JobId,
                     specFile,
@@ -263,6 +308,7 @@ public static class WorkerTools
             attempts.Add(new
             {
                 channel = ch,
+                model = effectiveModel,
                 exitCode = run.ExitCode,
                 durationMs = run.DurationMs,
                 rateLimited = hitRateLimit,
@@ -290,7 +336,7 @@ public static class WorkerTools
                 {
                     activeStore.Invalidate(normalizedBinding);
                     retriedFreshAfterResumeFailure = true;
-                    var (freshCmd, freshEnv, freshAvail, _) = BuildWorkerInvocation(ch, specFile, model, resumeSessionId: null);
+                    var (freshCmd, freshEnv, freshAvail, _) = BuildWorkerInvocation(ch, specFile, candidateModel, resumeSessionId: null);
                     if (freshAvail)
                     {
                         var retryRun = await jobManager.RunAsync(
@@ -305,6 +351,7 @@ public static class WorkerTools
                         attempts.Add(new
                         {
                             channel = ch,
+                            model = effectiveModel,
                             exitCode = retryRun.ExitCode,
                             durationMs = retryRun.DurationMs,
                             rateLimited = retryRateLimit,
@@ -321,16 +368,27 @@ public static class WorkerTools
             {
                 finalRun = run;
                 channelUsed = ch;
+                modelUsed = candidateModel;
                 break;
             }
 
-            // Continue fallback chain on rate-limit or failure when in auto mode
+            // Continue fallback chain on rate-limit or failure when in auto/tier mode
             finalRun = run;
             channelUsed = ch;
+            modelUsed = candidateModel;
         }
 
         if (finalRun is null)
         {
+            if (resolvedTier is not null)
+            {
+                if (hadPolicySkip && !hadUnavailable)
+                {
+                    throw new UnauthorizedAccessException($"[ERR_WORKER_TIER_EXHAUSTED] Worker 档位 '{resolvedTier.Name}' 的所有候选均被策略禁用，请在 /ui 控制台启用通道或调整档位/禁用规则。");
+                }
+                throw new InvalidOperationException($"[ERR_WORKER_TIER_EXHAUSTED] Worker 档位 '{resolvedTier.Name}' 的所有候选均不可用或被禁用，请在 /ui 控制台检查 CLI 与档位配置。");
+            }
+
             return new
             {
                 status = "failed",
@@ -395,7 +453,7 @@ public static class WorkerTools
                     WorkerBindingEntry saved = activeStore.RecordSuccess(
                         normalizedBinding,
                         "agy",
-                        ResolveAgyModel(model),
+                        ResolveAgyModel(modelUsed),
                         fullWorkDir,
                         agyMeta.ConversationId!,
                         agyMeta.Usage?.InputTokens,
@@ -437,6 +495,7 @@ public static class WorkerTools
         return new
         {
             status = finalRun.ExitCode == 0 ? "completed" : "failed",
+            tierUsed = resolvedTier?.Name,
             channelUsed,
             exitCode = finalRun.ExitCode,
             durationMs = finalRun.DurationMs,
@@ -627,7 +686,13 @@ public static class WorkerTools
             {
                 if (ProcessJobManager.FindOnPath("opencode.exe") is null && ProcessJobManager.FindOnPath("opencode.cmd") is null)
                     return (string.Empty, new(), false, "opencode CLI 未在 PATH 中找到");
-                string openCodeModel = Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL") ?? "opencode/deepseek-v4.1-flash-free";
+                string openCodeModel = !string.IsNullOrWhiteSpace(model)
+                    ? model.Trim()
+                    : (Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL") ?? "opencode/deepseek-v4.1-flash-free");
+                if (!SafeModelRegex.IsMatch(openCodeModel))
+                {
+                    throw new ArgumentException($"非法 opencode model 名称: '{openCodeModel}'");
+                }
                 string cmd = $"opencode --standalone run -m {openCodeModel} --format json \"{prompt}\" < nul";
                 var env = new Dictionary<string, string>
                 {

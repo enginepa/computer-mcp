@@ -172,7 +172,7 @@ public sealed class McpServer
         ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
-        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "background", "confirmToken"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "tier", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "background", "confirmToken"],
         ["upstream_tools"] = ["route", "filter", "includeSchema"],
         ["upstream_call"] = ["route", "tool", "arguments"],
     };
@@ -658,6 +658,7 @@ public sealed class McpServer
             await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
             verifyCmdApproved = true;
         }
+        string? tier = GetString(args, "tier");
         string channel = GetString(args, "channel") ?? "auto";
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
@@ -680,7 +681,8 @@ public sealed class McpServer
             _settings.WorkerBindings,
             verifyCmdApproved,
             background,
-            workerPolicy: _settings.WorkerPolicy);
+            workerPolicy: _settings.WorkerPolicy,
+            tier: tier);
     }
 
     private static List<string> ExtractReadFileTargets(JsonObject args)
@@ -1208,6 +1210,7 @@ public sealed class McpServer
                     taskSpec = new { type = "string" },
                     allowedPaths = new { type = "array", items = new { type = "string" } },
                     verifyCmd = new { type = "string" },
+                    tier = new { type = "string", description = "Prefer coding|deep|free" },
                     channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh-1214", "dsh", "opencode", "claude" } },
                     model = new { type = "string" },
                     resumeSessionId = new { type = "string" },

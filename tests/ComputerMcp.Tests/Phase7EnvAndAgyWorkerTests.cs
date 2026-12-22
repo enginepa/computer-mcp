@@ -733,4 +733,248 @@ public sealed class Phase7EnvAndAgyWorkerTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task DispatchWorker_TierCodingSkipsDisabledAndRateLimit_ReturnsTierUsed()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-tier-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var jobMgr = new ProcessJobManager();
+
+        try
+        {
+            var policy = new WorkerPolicySettings
+            {
+                // Disable agy:gemini-helium-high (first in coding) and dsh-1214 (third in coding)
+                DisabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["agy"] = ["gemini-helium-high"],
+                },
+                DisabledChannels = ["dsh-1214"],
+            };
+
+            // 1. First candidate disabled by model policy -> second hits 429 -> third disabled by channel -> fourth (opencode) succeeds
+            var called = new List<string>();
+            object res = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "tier routing test",
+                allowedPaths: ["README.md"],
+                verifyCmd: null,
+                channel: "auto",
+                timeoutMs: 10_000,
+                jobManager: jobMgr,
+                model: null,
+                resumeSessionId: null,
+                binding: null,
+                bindingStore: null,
+                bindingSettings: null,
+                verifyCmdApproved: false,
+                background: false,
+                invocationBuilder: (ch, _, m, _) =>
+                {
+                    called.Add($"{ch}:{m ?? ""}");
+                    if (ch == "agy" && m == "gemini-4-neon-high")
+                        return ("echo HTTP 429 Too Many Requests", new Dictionary<string, string>(), true, null);
+                    if (ch == "opencode")
+                        return ("echo tier-opencode-ok", new Dictionary<string, string>(), true, null);
+                    return (string.Empty, new Dictionary<string, string>(), false, "not installed");
+                },
+                workerPolicy: policy,
+                tier: "coding");
+
+            var node = System.Text.Json.JsonSerializer.SerializeToNode(res)!.AsObject();
+            Assert.Equal("completed", node["status"]!.GetValue<string>());
+            Assert.Equal("coding", node["tierUsed"]!.GetValue<string>());
+            Assert.Equal("opencode", node["channelUsed"]!.GetValue<string>());
+            Assert.Equal(["agy:gemini-4-neon-high", "opencode:"], called);
+
+            var attempts = node["attempts"]!.AsArray();
+            Assert.Equal(4, attempts.Count);
+            Assert.Equal("agy", attempts[0]!["channel"]!.GetValue<string>());
+            Assert.True(attempts[0]!["skipped"]!.GetValue<bool>());
+            Assert.Equal("model_disabled_by_policy", attempts[0]!["reason"]!.GetValue<string>());
+
+            Assert.Equal("agy", attempts[1]!["channel"]!.GetValue<string>());
+            Assert.True(attempts[1]!["rateLimited"]!.GetValue<bool>());
+
+            Assert.Equal("dsh-1214", attempts[2]!["channel"]!.GetValue<string>());
+            Assert.True(attempts[2]!["skipped"]!.GetValue<bool>());
+            Assert.Equal("disabled_by_policy", attempts[2]!["reason"]!.GetValue<string>());
+
+            Assert.Equal("opencode", attempts[3]!["channel"]!.GetValue<string>());
+            Assert.Equal(0, attempts[3]!["exitCode"]!.GetValue<int>());
+
+            // 2. Background execution with tier also includes tierUsed
+            string? bgJobId = null;
+            try
+            {
+                object bgRes = await WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "tier bg test",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "auto",
+                    timeoutMs: 10_000,
+                    jobManager: jobMgr,
+                    model: null,
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: true,
+                    invocationBuilder: (ch, _, _, _) =>
+                        ch == "opencode"
+                            ? ("ping -n 6 127.0.0.1", new Dictionary<string, string>(), true, null)
+                            : (string.Empty, new Dictionary<string, string>(), false, "not installed"),
+                    workerPolicy: policy,
+                    tier: "coding");
+                var bgNode = System.Text.Json.JsonSerializer.SerializeToNode(bgRes)!.AsObject();
+                Assert.Equal("running", bgNode["status"]!.GetValue<string>());
+                Assert.Equal("coding", bgNode["tierUsed"]!.GetValue<string>());
+                Assert.Equal("opencode", bgNode["channelUsed"]!.GetValue<string>());
+                bgJobId = bgNode["jobId"]!.GetValue<string>();
+            }
+            finally
+            {
+                if (!string.IsNullOrWhiteSpace(bgJobId))
+                {
+                    try { jobMgr.KillJob(bgJobId); } catch { }
+                }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DispatchWorker_TierAllDisabledThrowsExhausted_AndUnknownTierThrowsArgumentException()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-tier-err-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var jobMgr = new ProcessJobManager();
+
+        try
+        {
+            // All candidates in 'free' tier (dsh, dsh-1214, opencode) disabled
+            var exhaustedPolicy = new WorkerPolicySettings
+            {
+                DisabledChannels = ["dsh", "dsh-1214", "opencode"],
+            };
+            var exExhausted = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "should exhaust",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "auto",
+                    timeoutMs: 5000,
+                    jobManager: jobMgr,
+                    model: null,
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: false,
+                    invocationBuilder: (_, _, _, _) => ("echo never", new Dictionary<string, string>(), true, null),
+                    workerPolicy: exhaustedPolicy,
+                    tier: "free"));
+            Assert.Contains("ERR_WORKER_TIER_EXHAUSTED", exExhausted.Message);
+
+            // Unknown tier throws ArgumentException listing available tiers
+            var exUnknown = await Assert.ThrowsAsync<ArgumentException>(() =>
+                WorkerTools.DispatchWorkerCoreAsync(
+                    workdir: tempDir,
+                    taskSpec: "unknown tier",
+                    allowedPaths: ["README.md"],
+                    verifyCmd: null,
+                    channel: "auto",
+                    timeoutMs: 5000,
+                    jobManager: jobMgr,
+                    model: null,
+                    resumeSessionId: null,
+                    binding: null,
+                    bindingStore: null,
+                    bindingSettings: null,
+                    verifyCmdApproved: false,
+                    background: false,
+                    invocationBuilder: (_, _, _, _) => ("echo never", new Dictionary<string, string>(), true, null),
+                    workerPolicy: new WorkerPolicySettings(),
+                    tier: "nonexistent"));
+            Assert.Contains("coding", exUnknown.Message);
+            Assert.Contains("deep", exUnknown.Message);
+            Assert.Contains("free", exUnknown.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void RuntimeSettings_PersistsCustomTiersAndBackfillsDefaultsForLegacyConfig()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-tiers-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string settingsPath = Path.Combine(tempDir, "runtime-settings.json");
+
+        try
+        {
+            // 1. Legacy config without tiers auto-populates coding/deep/free defaults
+            File.WriteAllText(settingsPath, """{"defaultShell":"bash","workerPolicy":{"disabledChannels":[]}}""");
+            var legacy = new RuntimeSettings(settingsPath, persistOnChange: true);
+            Assert.NotNull(legacy.WorkerPolicy.FindTier("coding"));
+            Assert.NotNull(legacy.WorkerPolicy.FindTier("deep"));
+            Assert.NotNull(legacy.WorkerPolicy.FindTier("free"));
+            Assert.Equal(4, legacy.WorkerPolicy.FindTier("coding")!.Targets.Count);
+
+            // 2. Empty tiers array also auto-populates defaults
+            File.WriteAllText(settingsPath, """{"defaultShell":"bash","workerPolicy":{"tiers":[]}}""");
+            var emptyTiers = new RuntimeSettings(settingsPath, persistOnChange: true);
+            Assert.Equal(3, emptyTiers.WorkerPolicy.Tiers.Count);
+
+            // 3. Custom tiers persist across reload with whitespace trimming and empty channel removal
+            emptyTiers.ApplyPatch(new RuntimeSettingsPatch
+            {
+                WorkerPolicy = new WorkerPolicySettings
+                {
+                    Tiers =
+                    [
+                        new WorkerTierRoute(" Coding ", "自定义编码",
+                        [
+                            new WorkerTierTarget("  ", "ignored"),
+                            new WorkerTierTarget(" AGY ", " gemini-4-neon-high "),
+                            new WorkerTierTarget("DSH-1214", "  "),
+                        ]),
+                        new WorkerTierRoute("free", "自定义免费",
+                        [
+                            new WorkerTierTarget("opencode", "opencode/custom:free"),
+                        ]),
+                    ],
+                },
+            });
+
+            var reloaded = new RuntimeSettings(settingsPath, persistOnChange: true);
+            var coding = reloaded.WorkerPolicy.FindTier("CODING");
+            Assert.NotNull(coding);
+            Assert.Equal("coding", coding!.Name);
+            Assert.Equal("自定义编码", coding.Description);
+            Assert.Equal(2, coding.Targets.Count);
+            Assert.Equal(new WorkerTierTarget("agy", "gemini-4-neon-high"), coding.Targets[0]);
+            Assert.Equal(new WorkerTierTarget("dsh-1214", null), coding.Targets[1]);
+
+            var free = reloaded.WorkerPolicy.FindTier("free");
+            Assert.NotNull(free);
+            Assert.Single(free!.Targets);
+            Assert.Equal(new WorkerTierTarget("opencode", "opencode/custom:free"), free.Targets[0]);
+            Assert.Null(reloaded.WorkerPolicy.FindTier("deep"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

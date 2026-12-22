@@ -93,6 +93,21 @@ public sealed class WorkerBindingSettings
 
 public sealed record DiscoveredModelInfo(string Id, string DisplayName);
 
+public sealed record WorkerTierTarget(string Channel, string? Model = null);
+
+public sealed record WorkerTierRoute(string Name, string Description, List<WorkerTierTarget> Targets)
+{
+    public WorkerTierRoute DeepCopy() => new(
+        Name ?? string.Empty,
+        Description ?? string.Empty,
+        (Targets ?? [])
+            .Where(t => t is not null && !string.IsNullOrWhiteSpace(t.Channel))
+            .Select(t => new WorkerTierTarget(
+                t.Channel.Trim().ToLowerInvariant(),
+                string.IsNullOrWhiteSpace(t.Model) ? null : t.Model.Trim()))
+            .ToList());
+}
+
 public sealed class WorkerPolicySettings
 {
     public List<string> DisabledChannels { get; set; } = [];
@@ -100,6 +115,47 @@ public sealed class WorkerPolicySettings
     public List<string> GlobalDisabledModelPatterns { get; set; } = [];
     public Dictionary<string, List<DiscoveredModelInfo>> DiscoveredModelsCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public DateTimeOffset? LastModelRefreshUtc { get; set; }
+    public List<WorkerTierRoute> Tiers { get; set; } = CreateDefaultTiers();
+
+    public static List<WorkerTierRoute> CreateDefaultTiers() =>
+    [
+        new WorkerTierRoute(
+            "coding",
+            "主力编码",
+            [
+                new WorkerTierTarget("agy", "gemini-helium-high"),
+                new WorkerTierTarget("agy", "gemini-4-neon-high"),
+                new WorkerTierTarget("dsh-1214"),
+                new WorkerTierTarget("opencode"),
+            ]),
+        new WorkerTierRoute(
+            "deep",
+            "深度推理",
+            [
+                new WorkerTierTarget("agy", "gemini-4-hydrogen-high"),
+                new WorkerTierTarget("agy", "gemini-helium-xhigh"),
+                new WorkerTierTarget("agy", "gemini-4-neon-xhigh"),
+            ]),
+        new WorkerTierRoute(
+            "free",
+            "免费批处理",
+            [
+                new WorkerTierTarget("dsh"),
+                new WorkerTierTarget("dsh-1214"),
+                new WorkerTierTarget("opencode"),
+            ]),
+    ];
+
+    public WorkerTierRoute? FindTier(string? tierName)
+    {
+        if (string.IsNullOrWhiteSpace(tierName))
+            return null;
+
+        string target = tierName.Trim();
+        List<WorkerTierRoute> routes = (Tiers is null || Tiers.Count == 0) ? CreateDefaultTiers() : Tiers;
+        return routes.FirstOrDefault(r =>
+            r is not null && string.Equals(r.Name?.Trim(), target, StringComparison.OrdinalIgnoreCase));
+    }
 
     public WorkerPolicySettings Clone()
     {
@@ -123,6 +179,16 @@ public sealed class WorkerPolicySettings
             }
         }
 
+        var tiers = (Tiers is null || Tiers.Count == 0)
+            ? CreateDefaultTiers()
+            : Tiers.Where(t => t is not null && !string.IsNullOrWhiteSpace(t.Name))
+                   .Select(t => t.DeepCopy())
+                   .ToList();
+        if (tiers.Count == 0)
+        {
+            tiers = CreateDefaultTiers();
+        }
+
         return new WorkerPolicySettings
         {
             DisabledChannels = DisabledChannels is null ? [] : new List<string>(DisabledChannels),
@@ -130,6 +196,7 @@ public sealed class WorkerPolicySettings
             GlobalDisabledModelPatterns = GlobalDisabledModelPatterns is null ? [] : new List<string>(GlobalDisabledModelPatterns),
             DiscoveredModelsCache = cache,
             LastModelRefreshUtc = LastModelRefreshUtc,
+            Tiers = tiers,
         };
     }
 
@@ -607,6 +674,36 @@ public sealed class RuntimeSettings
             }
         }
 
+        var tiers = new List<WorkerTierRoute>();
+        if (src.Tiers is not null && src.Tiers.Count > 0)
+        {
+            var seenTierNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var tier in src.Tiers)
+            {
+                if (tier is null || string.IsNullOrWhiteSpace(tier.Name)) continue;
+                string normName = tier.Name.Trim().ToLowerInvariant();
+                if (!seenTierNames.Add(normName)) continue;
+
+                var targets = new List<WorkerTierTarget>();
+                if (tier.Targets is not null)
+                {
+                    foreach (var target in tier.Targets)
+                    {
+                        if (target is null || string.IsNullOrWhiteSpace(target.Channel)) continue;
+                        string ch = target.Channel.Trim().ToLowerInvariant();
+                        string? model = string.IsNullOrWhiteSpace(target.Model) ? null : target.Model.Trim();
+                        targets.Add(new WorkerTierTarget(ch, model));
+                    }
+                }
+
+                tiers.Add(new WorkerTierRoute(normName, (tier.Description ?? string.Empty).Trim(), targets));
+            }
+        }
+        if (tiers.Count == 0)
+        {
+            tiers = WorkerPolicySettings.CreateDefaultTiers();
+        }
+
         return new WorkerPolicySettings
         {
             DisabledChannels = disabledChannels,
@@ -614,6 +711,7 @@ public sealed class RuntimeSettings
             GlobalDisabledModelPatterns = globalPatterns,
             DiscoveredModelsCache = cache,
             LastModelRefreshUtc = src.LastModelRefreshUtc,
+            Tiers = tiers,
         };
     }
 
