@@ -153,7 +153,7 @@ public sealed class McpServer
 
     private static readonly HashSet<string> MutatingL1Tools = new(StringComparer.Ordinal)
     {
-        "run_cmd", "write_file", "edit_file", "fs_ops", "dispatch_worker",
+        "run_cmd", "write_file", "edit_file", "fs_ops", "dispatch_worker", "job_ctl", "upstream_call",
     };
 
     private static void ValidateL1Arguments(string name, JsonObject args)
@@ -220,7 +220,8 @@ public sealed class McpServer
             if (_settings.Paused && MutatingL1Tools.Contains(name))
             {
                 bool isReadOnlyFsStat = name == "fs_ops" && string.Equals(GetString(args, "action"), "stat", StringComparison.OrdinalIgnoreCase);
-                if (!isReadOnlyFsStat)
+                bool isAllowedJobCtl = name == "job_ctl" && !string.Equals(GetString(args, "action"), "send_input", StringComparison.OrdinalIgnoreCase);
+                if (!isReadOnlyFsStat && !isAllowedJobCtl)
                 {
                     throw new UnauthorizedAccessException("ERR_PAUSED: ComputerMcp 当前处于暂停/急停状态，请在托盘或 /ui 恢复后再执行变更操作。");
                 }

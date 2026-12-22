@@ -43,7 +43,10 @@ public sealed class HttpUpstreamHost : IMcpUpstream
     {
         _config = config;
         _auditLogger = auditLogger;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(120),
+        };
     }
 
     public async Task<JsonObject?> ForwardAsync(JsonObject message, CancellationToken ct = default)
