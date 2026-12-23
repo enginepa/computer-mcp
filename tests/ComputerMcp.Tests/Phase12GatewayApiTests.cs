@@ -374,6 +374,17 @@ public sealed class Phase12GatewayApiTests : IDisposable
             killReq.Headers.TryAddWithoutValidation("Origin", baseUrl);
             using var killResp = await http.SendAsync(killReq);
             Assert.Equal(HttpStatusCode.NotFound, killResp.StatusCode);
+
+            using var procResp = await http.GetAsync("/api/processes?limit=20");
+            Assert.Equal(HttpStatusCode.OK, procResp.StatusCode);
+            JsonObject? procJson = JsonNode.Parse(await procResp.Content.ReadAsStringAsync())?.AsObject();
+            Assert.NotNull(procJson);
+            Assert.True(procJson!["items"]?.AsArray().Count > 0);
+
+            using var selfKillReq = new HttpRequestMessage(HttpMethod.Post, $"/api/processes/{Environment.ProcessId}/kill");
+            selfKillReq.Headers.TryAddWithoutValidation("Origin", baseUrl);
+            using var selfKillResp = await http.SendAsync(selfKillReq);
+            Assert.Equal(HttpStatusCode.BadRequest, selfKillResp.StatusCode);
         }
         finally
         {

@@ -1905,6 +1905,99 @@ public sealed class McpGatewayHost
             return Results.Content(RenderJobsHtml(), "text/html; charset=utf-8");
         });
 
+        app.MapGet("/api/processes", (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            bool windowedOnly = string.Equals(ctx.Request.Query["windowed"].FirstOrDefault(), "1", StringComparison.Ordinal)
+                || string.Equals(ctx.Request.Query["windowed"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+            string? q = ctx.Request.Query["q"].FirstOrDefault()?.Trim();
+            int limit = 200;
+            if (int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out int parsedLimit))
+            {
+                limit = Math.Clamp(parsedLimit, 1, 500);
+            }
+
+            int selfPid = Environment.ProcessId;
+            var items = new List<object>();
+            foreach (System.Diagnostics.Process proc in System.Diagnostics.Process.GetProcesses())
+            {
+                using (proc)
+                {
+                    try
+                    {
+                        string title = string.Empty;
+                        try { title = proc.MainWindowTitle ?? string.Empty; } catch { }
+                        if (windowedOnly && string.IsNullOrWhiteSpace(title)) continue;
+
+                        string name = proc.ProcessName;
+                        if (!string.IsNullOrEmpty(q) &&
+                            !name.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                            !title.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                            !proc.Id.ToString().Contains(q, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        long memBytes = 0;
+                        try { memBytes = proc.WorkingSet64; } catch { }
+                        string? startedAt = null;
+                        try { startedAt = proc.StartTime.ToUniversalTime().ToString("o"); } catch { }
+
+                        items.Add(new
+                        {
+                            pid = proc.Id,
+                            name,
+                            windowTitle = title,
+                            memoryMb = Math.Round(memBytes / (1024.0 * 1024.0), 1),
+                            startedAt,
+                            isSelf = proc.Id == selfPid
+                        });
+                    }
+                    catch
+                    {
+                        // Ignore inaccessible / exited processes
+                    }
+                }
+            }
+
+            var ordered = items
+                .OrderByDescending(x => !string.IsNullOrWhiteSpace((string?)x.GetType().GetProperty("windowTitle")?.GetValue(x)))
+                .ThenByDescending(x => (double)(x.GetType().GetProperty("memoryMb")?.GetValue(x) ?? 0.0))
+                .Take(limit)
+                .ToList();
+
+            return Results.Json(new { count = ordered.Count, items = ordered });
+        });
+
+        app.MapPost("/api/processes/{pid:int}/kill", (HttpContext ctx, int pid) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            if (pid <= 4 || pid == Environment.ProcessId)
+            {
+                return Results.BadRequest(new { ok = false, error = "Cannot terminate system or gateway process" });
+            }
+
+            try
+            {
+                using System.Diagnostics.Process proc = System.Diagnostics.Process.GetProcessById(pid);
+                string name = proc.ProcessName;
+                proc.Kill(entireProcessTree: true);
+                return Results.Json(new { ok = true, pid, name });
+            }
+            catch (ArgumentException)
+            {
+                return Results.NotFound(new { ok = false, error = "Process not found", pid });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { ok = false, error = ex.Message, pid }, statusCode: StatusCodes.Status500InternalServerError);
+            }
+        });
+
         // --- Phase 12: Log Tail & Icon Library API (/api/logs, /api/icons) ---
         app.MapGet("/api/logs", (HttpContext ctx) =>
         {
@@ -2143,16 +2236,19 @@ public sealed class McpGatewayHost
     :root { --bg:#0f1115; --card:#171a21; --border:#2a2f3a; --text:#e6e9ef; --muted:#9aa3b2; --accent:#4c8dff; --ok:#2ea043; --err:#e5534b; --warn:#d29922; }
     * { box-sizing: border-box; }
     body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
-    header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--card); }
+    header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--card); flex-wrap:wrap; }
     header h1 { margin:0; font-size:16px; }
     .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .btn { padding:6px 12px; border-radius:7px; border:1px solid var(--border); background:#222630; color:var(--text); cursor:pointer; text-decoration:none; font-size:13px; }
     .btn:hover { background:#2b303c; }
+    .btn.active { border-color:var(--accent); background:rgba(76,141,255,.16); color:#fff; }
     .btn.danger { background:#3c1f22; border-color:#6b2d34; color:#ff9ea3; }
     .btn.danger:hover { background:#51272b; }
+    input[type=text] { padding:6px 10px; border-radius:7px; border:1px solid var(--border); background:#11141a; color:var(--text); font-size:13px; }
     main { max-width:1180px; margin:18px auto; padding:0 16px; display:grid; gap:14px; }
+    .tabs { display:flex; gap:8px; align-items:center; }
     .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
-    .card-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+    .card-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; flex-wrap:wrap; }
     .muted { color:var(--muted); font-size:12px; }
     .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:#222630; }
     .badge.ok { color:#7ee787; border-color:rgba(46,160,67,.45); background:rgba(46,160,67,.12); }
@@ -2162,7 +2258,8 @@ public sealed class McpGatewayHost
     th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
     th { color:var(--muted); font-weight:500; }
     tr.selected { background:rgba(76,141,255,.1); }
-    tr:hover { background:rgba(255,255,255,.03); cursor:pointer; }
+    tr:hover { background:rgba(255,255,255,.03); }
+    tbody#jobsBody tr { cursor:pointer; }
     .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
     pre { margin:6px 0 0; padding:10px; background:#0b0d11; border:1px solid var(--border); border-radius:8px; max-height:280px; overflow:auto; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
     .hide { display:none; }
@@ -2174,17 +2271,24 @@ public sealed class McpGatewayHost
     <div class="actions">
       <a class="btn" href="/ui" id="backLink">返回控制台</a>
       <h1 id="pageTitle">任务</h1>
-      <span id="jobCount" class="badge">0</span>
+      <div class="tabs">
+        <button class="btn active" id="tabJobsBtn" onclick="setTab('jobs')"><span id="lblTabJobs">正在执行的任务</span> <span id="jobCount" class="badge">0</span></button>
+        <button class="btn" id="tabProcsBtn" onclick="setTab('procs')"><span id="lblTabProcs">打开的进程</span> <span id="procCount" class="badge">0</span></button>
+      </div>
     </div>
     <div class="actions">
       <label class="muted"><input id="autoRefresh" type="checkbox" checked /> <span id="lblAuto">自动刷新</span></label>
-      <button class="btn" id="btnRefresh" onclick="loadJobs()">刷新</button>
+      <button class="btn" id="btnRefresh" onclick="refreshCurrent()">刷新</button>
       <button class="btn" id="btnLang" onclick="toggleLang()">EN</button>
     </div>
   </header>
   <main>
-    <section class="card">
-      <div id="errBox" class="warn-box hide"></div>
+    <div id="errBox" class="warn-box hide"></div>
+
+    <section id="paneJobs" class="card">
+      <div class="card-head">
+        <label class="muted"><input id="showHistory" type="checkbox" onchange="renderJobs()" /> <span id="lblHistory">显示已结束</span></label>
+      </div>
       <div style="overflow-x:auto">
         <table>
           <thead>
@@ -2197,10 +2301,11 @@ public sealed class McpGatewayHost
               <th id="thAct">操作</th>
             </tr>
           </thead>
-          <tbody id="jobsBody"><tr><td colspan="6" class="muted" id="emptyCell">暂无任务</td></tr></tbody>
+          <tbody id="jobsBody"><tr><td colspan="6" class="muted">暂无任务</td></tr></tbody>
         </table>
       </div>
     </section>
+
     <section id="detailCard" class="card hide">
       <div class="card-head">
         <div>
@@ -2209,21 +2314,61 @@ public sealed class McpGatewayHost
         </div>
         <button id="detKill" class="btn danger hide" onclick="killJob(selectedId)">终止</button>
       </div>
-      <div class="muted" id="lblOut">stdout</div>
+      <div class="muted">stdout</div>
       <pre id="detStdout"></pre>
-      <div class="muted" style="margin-top:10px" id="lblErr">stderr</div>
+      <div class="muted" style="margin-top:10px">stderr</div>
       <pre id="detStderr"></pre>
+    </section>
+
+    <section id="paneProcs" class="card hide">
+      <div class="card-head">
+        <div class="actions">
+          <input id="procQuery" type="text" placeholder="名称 / 标题 / PID" oninput="scheduleProcSearch()" />
+          <label class="muted"><input id="windowedOnly" type="checkbox" onchange="loadProcs()" /> <span id="lblWindowed">只看有窗口的</span></label>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>PID</th>
+              <th id="thProcName">进程</th>
+              <th id="thWinTitle">窗口标题</th>
+              <th id="thMem">内存</th>
+              <th id="thProcAct">操作</th>
+            </tr>
+          </thead>
+          <tbody id="procsBody"><tr><td colspan="5" class="muted">暂无进程</td></tr></tbody>
+        </table>
+      </div>
     </section>
   </main>
   <script>
     const T = {
-      zh: { back:'返回控制台', title:'任务', auto:'自动刷新', refresh:'刷新', id:'ID', status:'状态', label:'命令', cwd:'目录', started:'开始时间', act:'操作', empty:'暂无任务', kill:'终止', view:'详情', confirmKill:'确认终止任务 ', lang:'EN' },
-      en: { back:'Console', title:'Jobs', auto:'Auto refresh', refresh:'Refresh', id:'ID', status:'Status', label:'Command', cwd:'Directory', started:'Started', act:'Actions', empty:'No jobs', kill:'Kill', view:'View', confirmKill:'Kill job ', lang:'中文' }
+      zh: {
+        back:'返回控制台', title:'任务', tabJobs:'正在执行的任务', tabProcs:'打开的进程',
+        auto:'自动刷新', refresh:'刷新', history:'显示已结束', windowed:'只看有窗口的',
+        id:'ID', status:'状态', label:'命令', cwd:'目录', started:'开始时间', act:'操作',
+        procName:'进程', winTitle:'窗口标题', mem:'内存', phProc:'名称 / 标题 / PID',
+        emptyJobs:'暂无任务', emptyProcs:'暂无进程', kill:'终止', view:'详情', self:'自身',
+        confirmKillJob:'终止任务 ', confirmKillProc:'结束进程 ', lang:'EN'
+      },
+      en: {
+        back:'Console', title:'Jobs', tabJobs:'Running Jobs', tabProcs:'Open Processes',
+        auto:'Auto refresh', refresh:'Refresh', history:'Show finished', windowed:'Windowed only',
+        id:'ID', status:'Status', label:'Command', cwd:'Directory', started:'Started', act:'Actions',
+        procName:'Process', winTitle:'Window Title', mem:'Memory', phProc:'Name / Title / PID',
+        emptyJobs:'No jobs', emptyProcs:'No processes', kill:'Kill', view:'View', self:'Self',
+        confirmKillJob:'Kill job ', confirmKillProc:'Kill process ', lang:'中文'
+      }
     };
     let lang = localStorage.getItem('cmcp_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en');
     if (!T[lang]) lang = 'zh';
+    let curTab = 'jobs';
     let selectedId = null;
     let jobs = [];
+    let procs = [];
+    let procTimer = null;
     const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     function tr(k) { return T[lang][k] || k; }
     function applyLang() {
@@ -2231,51 +2376,81 @@ public sealed class McpGatewayHost
       document.title = tr('title');
       document.getElementById('backLink').textContent = tr('back');
       document.getElementById('pageTitle').textContent = tr('title');
+      document.getElementById('lblTabJobs').textContent = tr('tabJobs');
+      document.getElementById('lblTabProcs').textContent = tr('tabProcs');
       document.getElementById('lblAuto').textContent = tr('auto');
       document.getElementById('btnRefresh').textContent = tr('refresh');
       document.getElementById('btnLang').textContent = tr('lang');
+      document.getElementById('lblHistory').textContent = tr('history');
+      document.getElementById('lblWindowed').textContent = tr('windowed');
+      document.getElementById('procQuery').placeholder = tr('phProc');
       document.getElementById('thId').textContent = tr('id');
       document.getElementById('thStatus').textContent = tr('status');
       document.getElementById('thLabel').textContent = tr('label');
       document.getElementById('thCwd').textContent = tr('cwd');
       document.getElementById('thStarted').textContent = tr('started');
       document.getElementById('thAct').textContent = tr('act');
+      document.getElementById('thProcName').textContent = tr('procName');
+      document.getElementById('thWinTitle').textContent = tr('winTitle');
+      document.getElementById('thMem').textContent = tr('mem');
+      document.getElementById('thProcAct').textContent = tr('act');
       document.getElementById('detKill').textContent = tr('kill');
       renderJobs();
+      renderProcs();
     }
     function toggleLang() {
       lang = lang === 'zh' ? 'en' : 'zh';
       localStorage.setItem('cmcp_lang', lang);
       applyLang();
     }
+    function setTab(tab) {
+      curTab = tab;
+      document.getElementById('tabJobsBtn').classList.toggle('active', tab === 'jobs');
+      document.getElementById('tabProcsBtn').classList.toggle('active', tab === 'procs');
+      document.getElementById('paneJobs').classList.toggle('hide', tab !== 'jobs');
+      document.getElementById('detailCard').classList.toggle('hide', tab !== 'jobs' || !selectedId);
+      document.getElementById('paneProcs').classList.toggle('hide', tab !== 'procs');
+      refreshCurrent();
+    }
+    function refreshCurrent() {
+      if (curTab === 'procs') return loadProcs();
+      return loadJobs();
+    }
     function badgeCls(st) {
       if (st === 'running') return 'badge run';
       if (st === 'completed') return 'badge ok';
       return 'badge err';
     }
-    async function loadJobs() {
+    function showErr(msg) {
       const err = document.getElementById('errBox');
-      err.classList.add('hide');
+      if (!msg) { err.classList.add('hide'); err.textContent = ''; return; }
+      err.textContent = msg;
+      err.classList.remove('hide');
+    }
+    async function loadJobs() {
+      showErr('');
       try {
         const res = await fetch('/api/jobs', { credentials:'same-origin' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         jobs = Array.isArray(data?.jobs) ? data.jobs : [];
-        document.getElementById('jobCount').textContent = String(jobs.length);
+        const runningCount = jobs.filter(j => j.status === 'running').length;
+        document.getElementById('jobCount').textContent = String(runningCount);
         renderJobs();
-        if (selectedId) await loadDetail(selectedId);
+        if (selectedId && curTab === 'jobs') await loadDetail(selectedId);
       } catch (e) {
-        err.textContent = String(e?.message || e);
-        err.classList.remove('hide');
+        showErr(String(e?.message || e));
       }
     }
     function renderJobs() {
       const body = document.getElementById('jobsBody');
-      if (!jobs.length) {
-        body.innerHTML = `<tr><td colspan="6" class="muted">${esc(tr('empty'))}</td></tr>`;
+      const showHist = document.getElementById('showHistory').checked;
+      const list = showHist ? jobs : jobs.filter(j => j.status === 'running');
+      if (!list.length) {
+        body.innerHTML = `<tr><td colspan="6" class="muted">${esc(tr('emptyJobs'))}</td></tr>`;
         return;
       }
-      body.innerHTML = jobs.map(j => {
+      body.innerHTML = list.map(j => {
         const active = j.status === 'running';
         const ts = String(j.startedAt || '').replace('T', ' ').slice(0, 19);
         const sel = j.jobId === selectedId ? ' class="selected"' : '';
@@ -2301,7 +2476,7 @@ public sealed class McpGatewayHost
       const res = await fetch('/api/jobs/' + encodeURIComponent(id) + '?tailLines=200', { credentials:'same-origin' });
       if (!res.ok) return;
       const d = await res.json();
-      card.classList.remove('hide');
+      if (curTab === 'jobs') card.classList.remove('hide');
       document.getElementById('detId').textContent = d.jobId || id;
       const st = document.getElementById('detStatus');
       st.textContent = d.status || '';
@@ -2311,13 +2486,62 @@ public sealed class McpGatewayHost
       document.getElementById('detStderr').textContent = d.stderrTail || '';
     }
     async function killJob(id) {
-      if (!id || !confirm(tr('confirmKill') + id + '?')) return;
+      if (!id || !confirm(tr('confirmKillJob') + id + '?')) return;
       const res = await fetch('/api/jobs/' + encodeURIComponent(id) + '/kill', { method:'POST', credentials:'same-origin' });
       if (res.ok) await loadJobs();
     }
-    setInterval(() => { if (document.getElementById('autoRefresh').checked) loadJobs(); }, 3000);
+    function scheduleProcSearch() {
+      clearTimeout(procTimer);
+      procTimer = setTimeout(() => loadProcs(), 250);
+    }
+    async function loadProcs() {
+      showErr('');
+      const q = (document.getElementById('procQuery').value || '').trim();
+      const windowed = document.getElementById('windowedOnly').checked ? '1' : '0';
+      const url = `/api/processes?windowed=${windowed}&limit=200${q ? '&q=' + encodeURIComponent(q) : ''}`;
+      try {
+        const res = await fetch(url, { credentials:'same-origin' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        procs = Array.isArray(data?.items) ? data.items : [];
+        document.getElementById('procCount').textContent = String(procs.length);
+        renderProcs();
+      } catch (e) {
+        showErr(String(e?.message || e));
+      }
+    }
+    function renderProcs() {
+      const body = document.getElementById('procsBody');
+      if (!procs.length) {
+        body.innerHTML = `<tr><td colspan="5" class="muted">${esc(tr('emptyProcs'))}</td></tr>`;
+        return;
+      }
+      body.innerHTML = procs.map(p => {
+        const act = p.isSelf
+          ? `<span class="badge">${esc(tr('self'))}</span>`
+          : `<button class="btn danger" onclick="killProc(${Number(p.pid)}, '${esc(p.name)}')">${esc(tr('kill'))}</button>`;
+        return `<tr>
+          <td class="mono">${Number(p.pid)}</td>
+          <td class="mono">${esc(p.name || '')}</td>
+          <td>${esc(p.windowTitle || '')}</td>
+          <td class="mono muted">${esc(p.memoryMb)} MB</td>
+          <td>${act}</td>
+        </tr>`;
+      }).join('');
+    }
+    async function killProc(pid, name) {
+      if (!confirm(tr('confirmKillProc') + `${name} (${pid})?`)) return;
+      const res = await fetch('/api/processes/' + pid + '/kill', { method:'POST', credentials:'same-origin' });
+      if (res.ok) await loadProcs();
+      else {
+        const txt = await res.text();
+        showErr(`HTTP ${res.status}: ${txt}`);
+      }
+    }
+    setInterval(() => { if (document.getElementById('autoRefresh').checked) refreshCurrent(); }, 3000);
     applyLang();
     loadJobs();
+    loadProcs();
   </script>
 </body>
 </html>
