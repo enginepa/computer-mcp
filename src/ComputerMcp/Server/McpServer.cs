@@ -167,9 +167,9 @@ public sealed class McpServer
         ["job_ctl"] = ["action", "jobId", "input", "appendNewline", "waitMs", "tailLines", "confirmToken"],
         ["read_file"] = ["path", "paths", "offset", "length", "lineNumbers"],
         ["write_file"] = ["path", "content", "append"],
-        ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "verifyCmd", "verify_cmd", "cwd", "confirmToken"],
+        ["edit_file"] = ["path", "oldText", "newText", "expectedOccurrences", "edits", "files", "verifyCmd", "verify_cmd", "cwd", "confirmToken"],
         ["list_dir"] = ["path", "depth", "includeIgnored", "maxEntries"],
-        ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults"],
+        ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults", "contextLines"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
         ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "tier", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "background", "confirmToken"],
@@ -557,10 +557,32 @@ public sealed class McpServer
 
     private async Task<object> HandleEditFileAsync(JsonObject args, string sessionId)
     {
-        string path = RequireString(args, "path");
-        var edits = FileTools.ParseEdits(args);
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         string? cwd = GetString(args, "cwd");
+        bool hasFiles = args["files"] is JsonArray;
+
+        if (hasFiles)
+        {
+            List<FileEditSpec> specs = FileTools.ParseFileEdits(args);
+            bool verifyCmdApprovedMulti = false;
+            if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
+            {
+                var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+                if (!cmdCheck.Allowed)
+                {
+                    throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
+                }
+                string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
+                    ? (Path.GetDirectoryName(Path.GetFullPath(specs[0].Path)) ?? Environment.CurrentDirectory)
+                    : cwd;
+                await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+                verifyCmdApprovedMulti = true;
+            }
+            return await FileTools.EditFilesAsync(specs, verifyCmd, cwd, _jobManager, verifyCmdApprovedMulti);
+        }
+
+        string path = RequireString(args, "path");
+        var edits = FileTools.ParseEdits(args);
         bool verifyCmdApproved = false;
         if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
         {
@@ -593,6 +615,7 @@ public sealed class McpServer
         string? glob = GetString(args, "glob");
         bool ignoreCase = GetBool(args, "ignoreCase", true);
         int maxResults = GetInt(args, "maxResults", 100);
+        int contextLines = GetInt(args, "contextLines", 0);
 
         if (args["patterns"] is JsonArray patArr && patArr.Count > 0)
         {
@@ -600,11 +623,11 @@ public sealed class McpServer
                 .Select(n => n?.GetValue<string>() ?? string.Empty)
                 .Where(s => !string.IsNullOrWhiteSpace(s))
                 .ToList();
-            return await SearchTools.GrepCodeBatchAsync(patterns, path, glob, ignoreCase, maxResults);
+            return await SearchTools.GrepCodeBatchAsync(patterns, path, glob, ignoreCase, maxResults, contextLines);
         }
 
         string pattern = RequireString(args, "pattern");
-        return await SearchTools.GrepCodeAsync(pattern, path, glob, ignoreCase, maxResults);
+        return await SearchTools.GrepCodeAsync(pattern, path, glob, ignoreCase, maxResults, contextLines);
     }
 
     private static async Task<object> HandleFindFilesAsync(JsonObject args)
@@ -932,7 +955,8 @@ public sealed class McpServer
         "run_cmd" => GetString(args, "cwd"),
         "dispatch_worker" => GetString(args, "workdir"),
         "read_file" => GetString(args, "path") ?? (args["paths"] is JsonArray a && a.Count > 0 ? a[0]?.GetValue<string>() : null),
-        "write_file" or "edit_file" or "list_dir" or "grep_code" or "find_files" or "fs_ops" => GetString(args, "path"),
+        "edit_file" => GetString(args, "path") ?? (args["files"] is JsonArray f && f.Count > 0 ? (f[0] as JsonObject)?["path"]?.GetValue<string>() : null),
+        "write_file" or "list_dir" or "grep_code" or "find_files" or "fs_ops" => GetString(args, "path"),
         _ => null,
     };
 
@@ -1086,12 +1110,11 @@ public sealed class McpServer
         new
         {
             name = "edit_file",
-            description = "Atomic replace + verifyCmd.",
+            description = "Atomic replace (single/files[]) + verifyCmd.",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
                 type = "object",
-                required = new[] { "path" },
                 properties = new
                 {
                     path = new { type = "string" },
@@ -1112,6 +1135,12 @@ public sealed class McpServer
                                 expectedOccurrences = new { type = "integer" },
                             }
                         }
+                    },
+                    files = new
+                    {
+                        type = "array",
+                        items = new { type = "object" },
+                        description = "[{path, edits|oldText, newText}]",
                     },
                     verifyCmd = new { type = "string" },
                     cwd = new { type = "string" },
@@ -1154,6 +1183,7 @@ public sealed class McpServer
                     glob = new { type = "string" },
                     ignoreCase = new { type = "boolean" },
                     maxResults = new { type = "integer" },
+                    contextLines = new { type = "integer" },
                 }
             }
         },

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using ComputerMcp.Core;
@@ -12,7 +13,8 @@ public static class SearchTools
         string path,
         string? glob = null,
         bool ignoreCase = true,
-        int maxResults = 100)
+        int maxResults = 100,
+        int contextLines = 0)
     {
         string[] cleaned = patterns
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -27,8 +29,9 @@ public static class SearchTools
 
         int totalCap = Math.Clamp(maxResults, 1, 500);
         int perPatternCap = Math.Max(1, totalCap / cleaned.Length);
+        int ctx = Math.Clamp(contextLines, 0, 10);
         Task<object>[] tasks = cleaned
-            .Select(p => GrepCodeAsync(p, path, glob, ignoreCase, perPatternCap))
+            .Select(p => GrepCodeAsync(p, path, glob, ignoreCase, perPatternCap, ctx))
             .ToArray();
         object[] rawResults = await Task.WhenAll(tasks).ConfigureAwait(false);
         // Strip redundant per-item path field to save tokens
@@ -59,7 +62,8 @@ public static class SearchTools
         string path,
         string? glob = null,
         bool ignoreCase = true,
-        int maxResults = 100)
+        int maxResults = 100,
+        int contextLines = 0)
     {
         string fullPath = Path.GetFullPath(path);
         if (!Directory.Exists(fullPath) && !File.Exists(fullPath))
@@ -68,6 +72,7 @@ public static class SearchTools
         }
 
         int cap = Math.Clamp(maxResults, 1, 500);
+        int ctx = Math.Clamp(contextLines, 0, 10);
         string? rgExe = ProcessJobManager.FindOnPath("rg.exe");
 
         if (!string.IsNullOrEmpty(rgExe))
@@ -87,6 +92,11 @@ public static class SearchTools
             psi.ArgumentList.Add("--no-heading");
             psi.ArgumentList.Add("--color=never");
             psi.ArgumentList.Add("--max-count=50");
+            if (ctx > 0)
+            {
+                psi.ArgumentList.Add("-C");
+                psi.ArgumentList.Add(ctx.ToString(CultureInfo.InvariantCulture));
+            }
             if (ignoreCase) psi.ArgumentList.Add("-i");
             if (!string.IsNullOrWhiteSpace(glob))
             {
@@ -118,6 +128,18 @@ public static class SearchTools
         }
 
         // Built-in fallback when rg is unavailable
+        return GrepCodeFallback(pattern, fullPath, ignoreCase, cap, ctx);
+    }
+
+    internal static object GrepCodeFallback(
+        string pattern,
+        string fullPath,
+        bool ignoreCase = true,
+        int maxResults = 100,
+        int contextLines = 0)
+    {
+        int cap = Math.Clamp(maxResults, 1, 500);
+        int ctx = Math.Clamp(contextLines, 0, 10);
         var regex = new Regex(pattern, ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
         var fallbackMatches = new List<string>();
         IEnumerable<string> targetFiles = File.Exists(fullPath)
@@ -130,15 +152,69 @@ public static class SearchTools
             if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
             try
             {
-                int lineNo = 0;
-                foreach (string line in File.ReadLines(f, Encoding.UTF8))
+                if (ctx <= 0)
                 {
-                    lineNo++;
-                    if (regex.IsMatch(line))
+                    int lineNo = 0;
+                    foreach (string line in File.ReadLines(f, Encoding.UTF8))
                     {
-                        fallbackMatches.Add(TruncateGrepMatchLine($"{f}:{lineNo}:{line.TrimEnd()}", pattern, ignoreCase));
-                        if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+                        lineNo++;
+                        if (regex.IsMatch(line))
+                        {
+                            fallbackMatches.Add(TruncateGrepMatchLine($"{f}:{lineNo}:{line.TrimEnd()}", pattern, ignoreCase));
+                            if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+                        }
                     }
+                    continue;
+                }
+
+                string[] allLines = File.ReadAllLines(f, Encoding.UTF8);
+                var matchIndices = new List<int>();
+                for (int i = 0; i < allLines.Length && matchIndices.Count < 50; i++)
+                {
+                    if (regex.IsMatch(allLines[i])) matchIndices.Add(i);
+                }
+                if (matchIndices.Count == 0) continue;
+
+                var matchSet = new HashSet<int>(matchIndices);
+                var ranges = new List<(int Start, int End)>();
+                foreach (int idx in matchIndices)
+                {
+                    int start = Math.Max(0, idx - ctx);
+                    int end = Math.Min(allLines.Length - 1, idx + ctx);
+                    if (ranges.Count > 0 && start <= ranges[^1].End + 1)
+                    {
+                        ranges[^1] = (ranges[^1].Start, Math.Max(ranges[^1].End, end));
+                    }
+                    else
+                    {
+                        ranges.Add((start, end));
+                    }
+                }
+
+                if (fallbackMatches.Count > 0)
+                {
+                    fallbackMatches.Add("--");
+                    if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+                }
+
+                for (int r = 0; r < ranges.Count; r++)
+                {
+                    if (r > 0)
+                    {
+                        if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+                        fallbackMatches.Add("--");
+                    }
+
+                    var (start, end) = ranges[r];
+                    for (int i = start; i <= end; i++)
+                    {
+                        if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+                        char sep = matchSet.Contains(i) ? ':' : '-';
+                        string formatted = $"{f}{sep}{i + 1}{sep}{allLines[i].TrimEnd()}";
+                        fallbackMatches.Add(TruncateGrepMatchLine(formatted, pattern, ignoreCase));
+                    }
+
+                    if (fbTruncated) break;
                 }
             }
             catch
@@ -158,7 +234,7 @@ public static class SearchTools
         };
     }
 
-    private static readonly Regex GrepPrefixRegex = new(@"^(?:[A-Za-z]:)?[^:\r\n]*:\d+:", RegexOptions.Compiled);
+    private static readonly Regex GrepPrefixRegex = new(@"^(?:[A-Za-z]:)?[^:\r\n]*?(?::\d+:|-\d+-)", RegexOptions.Compiled);
 
     /// <summary>
     /// Truncates overlong single-line grep matches (e.g., minified JS bundles) around the first match

@@ -8,6 +8,21 @@ using System.Text.Json;
 
 namespace ComputerMcp.Gui;
 
+public static class ExecutionMethods
+{
+    public const string UiaInvoke = "uia_invoke";
+    public const string UiaValue = "uia_value";
+    public const string BgMessage = "bg_message";
+    public const string PhysicalClick = "physical_click";
+    public const string OcrFallback = "ocr_fallback";
+}
+
+public sealed record LocalRectCheckResult(
+    bool Changed,
+    double ChangedRatio,
+    double MeanAbsDiff,
+    bool IsStable);
+
 public sealed class TierStats
 {
     public int Successes { get; set; }
@@ -22,20 +37,38 @@ public sealed class WindowStrategyProfile
 {
     public string ProcessName { get; set; } = string.Empty;
     public string WindowClass { get; set; } = string.Empty;
+    public string ControlType { get; set; } = string.Empty;
     public int RecommendedHoldMs { get; set; } = 35;
     public Dictionary<string, TierStats> Tiers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, TierStats> Methods { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
 /// <summary>
-/// Lightweight local EMA strategy cache keyed by (processName, windowClass).
-/// Learns which perception tier (L1_UIA / L2_UIA_OCR / L3_VISION) works best per app window,
-/// with immediate fallback after 2 consecutive failures.
+/// Lightweight local EMA strategy cache keyed by (processName, windowClass) for perception tiers
+/// and (processName, windowClass, controlType) for execution-method routing (v2).
+/// Immediately forces fallback to the next candidate after 2 consecutive failures.
 /// </summary>
 public sealed class StrategyCache
 {
     private const double Alpha = 0.3;
-    private const int FastRollbackFailureThreshold = 2;
+    public const int FastRollbackFailureThreshold = 2;
+
+    public static readonly string[] DefaultClickMethodOrder =
+    [
+        ExecutionMethods.UiaInvoke,
+        ExecutionMethods.BgMessage,
+        ExecutionMethods.PhysicalClick,
+        ExecutionMethods.OcrFallback,
+    ];
+
+    public static readonly string[] DefaultTypeMethodOrder =
+    [
+        ExecutionMethods.UiaValue,
+        ExecutionMethods.BgMessage,
+        ExecutionMethods.PhysicalClick,
+        ExecutionMethods.OcrFallback,
+    ];
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -58,6 +91,216 @@ public sealed class StrategyCache
 
     public static string BuildKey(string? processName, string? windowClass) =>
         $"{(processName ?? string.Empty).Trim().ToLowerInvariant()}|{(windowClass ?? string.Empty).Trim().ToLowerInvariant()}";
+
+    public static string BuildKey(string? processName, string? windowClass, string? controlType)
+    {
+        string baseKey = BuildKey(processName, windowClass);
+        string ctrl = (controlType ?? string.Empty).Trim().ToLowerInvariant();
+        if (ctrl.StartsWith("controltype.", StringComparison.Ordinal))
+        {
+            ctrl = ctrl["controltype.".Length..];
+        }
+        return string.IsNullOrEmpty(ctrl) ? baseKey : $"{baseKey}|{ctrl}";
+    }
+
+    public static LocalRectCheckResult EvaluateLocalRectOutcome(
+        IconMatcher.GrayImage beforePatch,
+        IconMatcher.GrayImage afterPatch,
+        IconMatcher.GrayImage? settledPatch = null)
+    {
+        IconMatcher.VisualDiffResult diff = IconMatcher.ComputeVisualDiff(beforePatch, afterPatch);
+        bool isStable = settledPatch is null || !IconMatcher.ComputeVisualDiff(afterPatch, settledPatch).Changed;
+        return new LocalRectCheckResult(diff.Changed, diff.ChangedRatio, diff.MeanAbsDiff, isStable);
+    }
+
+    public static bool EvaluateControlStateOutcome(
+        string? beforeValue,
+        string? afterValue,
+        bool patternSucceeded,
+        string? expectedValue = null)
+    {
+        if (!patternSucceeded) return false;
+        if (expectedValue is not null && afterValue is not null)
+        {
+            return string.Equals(afterValue, expectedValue, StringComparison.Ordinal);
+        }
+        if (beforeValue is not null && afterValue is not null &&
+            !string.Equals(beforeValue, afterValue, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        return true;
+    }
+
+    public string RecommendExecutionMethod(
+        string? processName,
+        string? windowClass,
+        string? controlType,
+        IReadOnlyList<string>? candidates = null)
+    {
+        IReadOnlyList<string> ranked = GetRankedExecutionMethods(processName, windowClass, controlType, candidates);
+        return ranked[0];
+    }
+
+    public bool IsMethodDemoted(string? processName, string? windowClass, string? controlType, string method)
+    {
+        TierStats? stats = FindMethodStats(processName, windowClass, controlType, method);
+        return stats is not null && stats.ConsecutiveFailures >= FastRollbackFailureThreshold;
+    }
+
+    public IReadOnlyList<string> GetRankedExecutionMethods(
+        string? processName,
+        string? windowClass,
+        string? controlType,
+        IReadOnlyList<string>? candidates = null)
+    {
+        IReadOnlyList<string> order = (candidates is not null && candidates.Count > 0)
+            ? candidates
+            : DefaultClickMethodOrder;
+
+        var proven = new List<(string Method, int Index, TierStats Stats)>();
+        var available = new List<(string Method, int Index)>();
+        var demoted = new List<(string Method, int Index, TierStats Stats)>();
+
+        for (int i = 0; i < order.Count; i++)
+        {
+            string method = order[i];
+            TierStats? stats = FindMethodStats(processName, windowClass, controlType, method);
+            if (stats is null)
+            {
+                available.Add((method, i));
+            }
+            else if (stats.ConsecutiveFailures >= FastRollbackFailureThreshold)
+            {
+                demoted.Add((method, i, stats));
+            }
+            else if (stats.Successes >= 2 && stats.ConsecutiveFailures == 0 && stats.EmaSuccessRate >= 0.7)
+            {
+                proven.Add((method, i, stats));
+            }
+            else
+            {
+                available.Add((method, i));
+            }
+        }
+
+        var result = new List<string>(order.Count);
+        foreach (var item in proven
+            .OrderByDescending(x => x.Stats.EmaSuccessRate)
+            .ThenBy(x => x.Stats.EmaElapsedMs)
+            .ThenBy(x => x.Index))
+        {
+            result.Add(item.Method);
+        }
+
+        foreach (var item in available)
+        {
+            result.Add(item.Method);
+        }
+
+        foreach (var item in demoted
+            .OrderBy(x => x.Stats.ConsecutiveFailures)
+            .ThenByDescending(x => x.Stats.EmaSuccessRate)
+            .ThenBy(x => x.Index))
+        {
+            result.Add(item.Method);
+        }
+
+        return result;
+    }
+
+    public void RecordMethodOutcome(
+        string? processName,
+        string? windowClass,
+        string? controlType,
+        string method,
+        bool success,
+        double elapsedMs = 0)
+    {
+        if (string.IsNullOrWhiteSpace(processName) &&
+            string.IsNullOrWhiteSpace(windowClass) &&
+            string.IsNullOrWhiteSpace(controlType))
+        {
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(method)) return;
+
+        string key = BuildKey(processName, windowClass, controlType);
+        WindowStrategyProfile profile = _profiles.GetOrAdd(key, _ => new WindowStrategyProfile
+        {
+            ProcessName = (processName ?? string.Empty).Trim(),
+            WindowClass = (windowClass ?? string.Empty).Trim(),
+            ControlType = (controlType ?? string.Empty).Trim(),
+        });
+
+        lock (profile)
+        {
+            if (!profile.Methods.TryGetValue(method, out TierStats? stats))
+            {
+                stats = new TierStats();
+                profile.Methods[method] = stats;
+            }
+
+            UpdateStats(stats, success, elapsedMs, elementCount: success ? 1 : 0);
+            profile.UpdatedAtUtc = DateTimeOffset.UtcNow;
+        }
+
+        TrySaveToDisk();
+    }
+
+    public void RecordImplicitRetry(
+        string? processName,
+        string? windowClass,
+        string? controlType,
+        string method,
+        double elapsedMs = 0) =>
+        RecordMethodOutcome(processName, windowClass, controlType, method, success: false, elapsedMs: elapsedMs);
+
+    private TierStats? FindMethodStats(string? processName, string? windowClass, string? controlType, string method)
+    {
+        string key3 = BuildKey(processName, windowClass, controlType);
+        if (_profiles.TryGetValue(key3, out WindowStrategyProfile? profile3))
+        {
+            lock (profile3)
+            {
+                if (profile3.Methods.TryGetValue(method, out TierStats? stats3))
+                {
+                    return new TierStats
+                    {
+                        Successes = stats3.Successes,
+                        Failures = stats3.Failures,
+                        ConsecutiveFailures = stats3.ConsecutiveFailures,
+                        EmaSuccessRate = stats3.EmaSuccessRate,
+                        EmaElapsedMs = stats3.EmaElapsedMs,
+                        EmaElementCount = stats3.EmaElementCount,
+                    };
+                }
+            }
+        }
+
+        string key2 = BuildKey(processName, windowClass);
+        if (!string.Equals(key2, key3, StringComparison.OrdinalIgnoreCase) &&
+            _profiles.TryGetValue(key2, out WindowStrategyProfile? profile2))
+        {
+            lock (profile2)
+            {
+                if (profile2.Methods.TryGetValue(method, out TierStats? stats2))
+                {
+                    return new TierStats
+                    {
+                        Successes = stats2.Successes,
+                        Failures = stats2.Failures,
+                        ConsecutiveFailures = stats2.ConsecutiveFailures,
+                        EmaSuccessRate = stats2.EmaSuccessRate,
+                        EmaElapsedMs = stats2.EmaElapsedMs,
+                        EmaElementCount = stats2.EmaElementCount,
+                    };
+                }
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// Returns the historically preferred OCR mode ("auto" or "force") for a window,
@@ -117,32 +360,36 @@ public sealed class StrategyCache
                 profile.Tiers[tier] = stats;
             }
 
-            if (success)
-            {
-                stats.Successes++;
-                stats.ConsecutiveFailures = 0;
-            }
-            else
-            {
-                stats.Failures++;
-                stats.ConsecutiveFailures++;
-            }
-
-            double sample = success ? 1.0 : 0.0;
-            stats.EmaSuccessRate = (Alpha * sample) + ((1.0 - Alpha) * stats.EmaSuccessRate);
-            stats.EmaElapsedMs = (Alpha * Math.Max(0, elapsedMs)) + ((1.0 - Alpha) * stats.EmaElapsedMs);
-            stats.EmaElementCount = (Alpha * Math.Max(0, elementCount)) + ((1.0 - Alpha) * stats.EmaElementCount);
-
-            // Fast rollback: 2 consecutive failures immediately demote this tier's EMA score
-            if (stats.ConsecutiveFailures >= FastRollbackFailureThreshold)
-            {
-                stats.EmaSuccessRate = Math.Min(stats.EmaSuccessRate, 0.25);
-            }
-
+            UpdateStats(stats, success, elapsedMs, elementCount);
             profile.UpdatedAtUtc = DateTimeOffset.UtcNow;
         }
 
         TrySaveToDisk();
+    }
+
+    private static void UpdateStats(TierStats stats, bool success, double elapsedMs, int elementCount)
+    {
+        if (success)
+        {
+            stats.Successes++;
+            stats.ConsecutiveFailures = 0;
+        }
+        else
+        {
+            stats.Failures++;
+            stats.ConsecutiveFailures++;
+        }
+
+        double sample = success ? 1.0 : 0.0;
+        stats.EmaSuccessRate = (Alpha * sample) + ((1.0 - Alpha) * stats.EmaSuccessRate);
+        stats.EmaElapsedMs = (Alpha * Math.Max(0, elapsedMs)) + ((1.0 - Alpha) * stats.EmaElapsedMs);
+        stats.EmaElementCount = (Alpha * Math.Max(0, elementCount)) + ((1.0 - Alpha) * stats.EmaElementCount);
+
+        // Fast rollback: 2 consecutive failures immediately demote this tier/method's EMA score
+        if (stats.ConsecutiveFailures >= FastRollbackFailureThreshold)
+        {
+            stats.EmaSuccessRate = Math.Min(stats.EmaSuccessRate, 0.25);
+        }
     }
 
     public int ProfileCount => _profiles.Count;

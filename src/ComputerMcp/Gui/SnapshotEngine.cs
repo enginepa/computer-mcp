@@ -16,6 +16,7 @@ public static class SnapshotErrorCodes
 {
     public const string StaleSnapshot = "ERR_STALE_SNAPSHOT";
     public const string ElementNotFound = "ERR_ELEMENT_NOT_FOUND";
+    public const string AmbiguousTarget = "ERR_AMBIGUOUS_TARGET";
     public const string FocusChanged = "ERR_FOCUS_CHANGED";
     public const string DesktopUnavailable = "ERR_DESKTOP_UNAVAILABLE";
     public const string ElevatedWindow = "ERR_ELEVATED_WINDOW";
@@ -28,15 +29,27 @@ public sealed class SnapshotException : Exception
     public string Code { get; }
     public long? Hwnd { get; }
     public string? ProcessName { get; }
+    public IReadOnlyList<object>? Candidates { get; }
 
-    public SnapshotException(string code, string message, long? hwnd = null, string? processName = null)
+    public SnapshotException(
+        string code,
+        string message,
+        long? hwnd = null,
+        string? processName = null,
+        IReadOnlyList<object>? candidates = null)
         : base(message)
     {
         Code = code;
         Hwnd = hwnd;
         ProcessName = processName;
+        Candidates = candidates;
     }
 }
+
+internal sealed record TargetElementMatchResult(
+    TargetWindowInfo Target,
+    IReadOnlyList<SnapshotElement> Matches,
+    Dictionary<string, IUiaNode> UiaNodes);
 
 public sealed record SnapshotElement(
     string Id,
@@ -603,6 +616,61 @@ public sealed class SnapshotEngine
         }
 
         return null;
+    }
+
+    internal TargetElementMatchResult FindElementsInWindow(
+        long? windowHandle,
+        string? windowTitle,
+        string? textOrName,
+        string? controlType,
+        int maxDepth = 12,
+        int timeoutMs = 1500)
+    {
+        var opts = new SnapshotOptions
+        {
+            WindowHandle = windowHandle,
+            WindowTitle = windowTitle,
+            MaxElements = 400,
+            MaxDepth = Math.Clamp(maxDepth, 1, 20),
+            TimeoutMs = Math.Clamp(timeoutMs, 200, 5000),
+            OcrMode = "off",
+        }.Normalize();
+
+        TargetWindowInfo target = _windowResolver.Resolve(opts);
+        long startMs = _monotonicMs();
+        var elements = new List<SnapshotElement>();
+        var uiaNodes = new Dictionary<string, IUiaNode>(StringComparer.OrdinalIgnoreCase);
+        CollectUia(target.Hwnd, opts, startMs, elements, uiaNodes);
+
+        string query = (textOrName ?? string.Empty).Trim();
+        string roleFilter = (controlType ?? string.Empty).Trim();
+        if (roleFilter.StartsWith("ControlType.", StringComparison.OrdinalIgnoreCase))
+        {
+            roleFilter = roleFilter["ControlType.".Length..];
+        }
+
+        var matches = new List<SnapshotElement>();
+        foreach (SnapshotElement el in elements)
+        {
+            if (roleFilter.Length > 0 &&
+                !string.Equals(el.Role, roleFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (query.Length > 0)
+            {
+                bool nameHit = !string.IsNullOrEmpty(el.Name) &&
+                               el.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
+                bool valueHit = !string.IsNullOrEmpty(el.Value) &&
+                                el.Value.Contains(query, StringComparison.OrdinalIgnoreCase);
+                if (!nameHit && !valueHit) continue;
+            }
+
+            matches.Add(el);
+        }
+
+        return new TargetElementMatchResult(target, matches, uiaNodes);
     }
 
     private IUiaNode? FindDocumentRoot(IUiaNode root, int timeoutMs, long startMs)

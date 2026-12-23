@@ -11,6 +11,8 @@ using ComputerMcp.Core;
 
 namespace ComputerMcp.Gui;
 
+internal sealed record ForegroundWindowSummary(long Hwnd, string Title, string ProcessName, string WindowClass = "");
+
 public sealed class GuiServer
 {
     private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
@@ -40,6 +42,7 @@ public sealed class GuiServer
     {
         "focus_window",
         "click_element",
+        "click_target",
         "type_into_element",
         "mouse_click",
         "mouse_drag",
@@ -49,6 +52,46 @@ public sealed class GuiServer
         "wait_ms",
         "wait_for_ui",
     };
+
+    private static readonly HashSet<string> InputInjectingStepActions = new(StringComparer.Ordinal)
+    {
+        "click_element",
+        "click_target",
+        "type_into_element",
+        "mouse_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "type_text",
+        "key_press",
+    };
+
+    private static readonly HashSet<string> ClickTargetAllowedParams = new(StringComparer.Ordinal)
+    {
+        "target",
+        "name",
+        "text",
+        "controlType",
+        "button",
+        "doubleClick",
+        "holdMs",
+        "autoRefocus",
+        "preferBackground",
+        "force",
+        "verifyVisualChange",
+        "verifyDelayMs",
+        "verifyRadius",
+    };
+
+    private const long ImplicitRetryWindowMs = 5_000;
+
+    private sealed record ActionAttemptRecord(
+        long Hwnd,
+        string TargetKey,
+        string ProcessName,
+        string WindowClass,
+        string ControlType,
+        string Method,
+        long TimestampMs);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -68,11 +111,14 @@ public sealed class GuiServer
     private readonly Action<int> _sleepMs;
     private readonly Func<long, WindowTools.WindowElevationInfo> _elevationProbe;
     private readonly Func<bool?> _currentElevationProbe;
+    private readonly Func<long, ForegroundWindowSummary> _getWindowSummary;
     private readonly Func<int, int, int, IconMatcher.GrayImage> _capturePatch;
     private readonly Action<bool> _ensureUserIdle;
     private readonly Action _pulseOverlay;
     private readonly Action _markAgentInput;
     private readonly bool _isMockedInput;
+    private readonly object _attemptLock = new();
+    private ActionAttemptRecord? _lastActionAttempt;
 
     public GuiServer()
         : this(new SnapshotEngine())
@@ -94,7 +140,8 @@ public sealed class GuiServer
         AuditLogger? auditLogger = null,
         Action<bool>? ensureUserIdle = null,
         Action? pulseOverlay = null,
-        Action? markAgentInput = null)
+        Action? markAgentInput = null,
+        Func<long, ForegroundWindowSummary>? getWindowSummary = null)
     {
         bool isMockedInput = clickMouse is not null || typeText is not null || typeTextWithMode is not null || pressHotkey is not null;
         _isMockedInput = isMockedInput;
@@ -121,6 +168,17 @@ public sealed class GuiServer
         _sleepMs = sleepMs ?? Thread.Sleep;
         _elevationProbe = elevationProbe ?? WindowTools.GetWindowElevationInfo;
         _currentElevationProbe = currentElevationProbe ?? WindowTools.IsCurrentProcessElevated;
+        _getWindowSummary = getWindowSummary ?? (hwnd =>
+        {
+            if (hwnd == 0) return new ForegroundWindowSummary(0, string.Empty, string.Empty, string.Empty);
+            string proc = string.Empty;
+            string title = string.Empty;
+            string winClass = string.Empty;
+            try { proc = _elevationProbe(hwnd)?.ProcessName ?? string.Empty; } catch { }
+            try { title = WindowTools.GetWindowTitle(hwnd); } catch { }
+            try { winClass = WindowTools.GetWindowClassName(hwnd); } catch { }
+            return new ForegroundWindowSummary(hwnd, title, proc, winClass);
+        });
         _capturePatch = capturePatch ?? IconMatcher.CapturePatchGrayscale;
         _ensureUserIdle = ensureUserIdle ?? (isMockedInput ? static _ => { } : force => UserInputWatchdog.EnsureUserIdle(force));
         _pulseOverlay = pulseOverlay ?? (isMockedInput ? static () => { } : () => EdgeGlowOverlay.Pulse());
@@ -326,7 +384,12 @@ public sealed class GuiServer
 
     private static void ValidateToolArguments(string name, JsonObject args)
     {
-        if (!ToolAllowedParams.Value.TryGetValue(name, out HashSet<string>? allowed))
+        HashSet<string>? allowed;
+        if (string.Equals(name, "click_target", StringComparison.Ordinal))
+        {
+            allowed = ClickTargetAllowedParams;
+        }
+        else if (!ToolAllowedParams.Value.TryGetValue(name, out allowed))
         {
             return;
         }
@@ -626,27 +689,50 @@ public sealed class GuiServer
 
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
+        ForegroundWindowSummary winSummary = SafeGetWindowSummary(session.Hwnd);
+        bool hasWinKey = !string.IsNullOrWhiteSpace(winSummary.ProcessName) || !string.IsNullOrWhiteSpace(winSummary.WindowClass);
+        string targetKey = $"el:{element.Id}";
+        RecordImplicitRetryIfRepeated(session.Hwnd, targetKey, hasWinKey);
 
-        if (preferBackground && !doubleClick && button == "left" && !element.IsOcr &&
-            session.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode) &&
-            uiaNode.TryBackgroundInvoke(out string patternUsed))
+        bool uiaInvokeDemoted = hasWinKey &&
+            _snapshotEngine.StrategyCache.IsMethodDemoted(winSummary.ProcessName, winSummary.WindowClass, element.Role, ExecutionMethods.UiaInvoke);
+
+        if (preferBackground && !doubleClick && button == "left" && !element.IsOcr && !uiaInvokeDemoted &&
+            session.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode))
         {
-            return TextResult(new
+            var invSw = Stopwatch.StartNew();
+            bool invoked = uiaNode.TryBackgroundInvoke(out string patternUsed);
+            invSw.Stop();
+            if (hasWinKey)
             {
-                clicked = new
+                _snapshotEngine.StrategyCache.RecordMethodOutcome(
+                    winSummary.ProcessName,
+                    winSummary.WindowClass,
+                    element.Role,
+                    ExecutionMethods.UiaInvoke,
+                    invoked,
+                    invSw.ElapsedMilliseconds);
+            }
+            if (invoked)
+            {
+                TrackActionAttempt(session.Hwnd, targetKey, winSummary, element.Role, ExecutionMethods.UiaInvoke, hasWinKey);
+                return TextResult(new
                 {
-                    elementId = element.Id,
-                    snapshotId = session.SnapshotId,
-                    x = element.CenterX,
-                    y = element.CenterY,
-                    button,
-                    doubleClick,
-                },
-                executionMode = "uia_background",
-                uiaPattern = patternUsed,
-                role = element.Role,
-                name = element.Name,
-            });
+                    clicked = new
+                    {
+                        elementId = element.Id,
+                        snapshotId = session.SnapshotId,
+                        x = element.CenterX,
+                        y = element.CenterY,
+                        button,
+                        doubleClick,
+                    },
+                    executionMode = "uia_background",
+                    uiaPattern = patternUsed,
+                    role = element.Role,
+                    name = element.Name,
+                });
+            }
         }
 
         return InputGuard.RunSerialized(() =>
@@ -660,6 +746,7 @@ public sealed class GuiServer
                 ? _capturePatch(element.CenterX, element.CenterY, verifyRadius)
                 : null;
 
+            var clickSw = Stopwatch.StartNew();
             try
             {
                 int holdMs = Math.Clamp(GetInt(args, "holdMs", RuntimeSettings.Current.DefaultClickHoldMs), 0, 500);
@@ -670,22 +757,36 @@ public sealed class GuiServer
             {
                 InputGuard.ReleaseAllHeldInputs();
             }
+            clickSw.Stop();
 
+            string physMethod = element.IsOcr ? ExecutionMethods.OcrFallback : ExecutionMethods.PhysicalClick;
             object? visualCheck = null;
             if (verifyVisualChange && beforePatch is not null)
             {
                 _sleepMs(verifyDelayMs);
                 IconMatcher.GrayImage afterPatch = _capturePatch(element.CenterX, element.CenterY, verifyRadius);
-                IconMatcher.VisualDiffResult diff = IconMatcher.ComputeVisualDiff(beforePatch, afterPatch);
+                LocalRectCheckResult localOutcome = StrategyCache.EvaluateLocalRectOutcome(beforePatch, afterPatch);
+                if (hasWinKey)
+                {
+                    _snapshotEngine.StrategyCache.RecordMethodOutcome(
+                        winSummary.ProcessName,
+                        winSummary.WindowClass,
+                        element.Role,
+                        physMethod,
+                        localOutcome.Changed,
+                        clickSw.ElapsedMilliseconds);
+                }
                 visualCheck = new
                 {
-                    changed = diff.Changed,
-                    changedRatio = diff.ChangedRatio,
-                    meanAbsDiff = diff.MeanAbsDiff,
+                    changed = localOutcome.Changed,
+                    changedRatio = localOutcome.ChangedRatio,
+                    meanAbsDiff = localOutcome.MeanAbsDiff,
+                    isStable = localOutcome.IsStable,
                     radius = verifyRadius,
                     delayMs = verifyDelayMs,
                 };
             }
+            TrackActionAttempt(session.Hwnd, targetKey, winSummary, element.Role, physMethod, hasWinKey);
 
             return TextResult(new
             {
@@ -706,6 +807,340 @@ public sealed class GuiServer
         });
     }
 
+    private object HandleClickTarget(JsonObject args)
+    {
+        string? query = GetString(args, "target") ?? GetString(args, "name") ?? GetString(args, "text");
+        string? controlType = GetString(args, "controlType");
+        if (string.IsNullOrWhiteSpace(query) && string.IsNullOrWhiteSpace(controlType))
+        {
+            throw new ArgumentException("click_target 至少需要提供 target、name、text 或 controlType 之一");
+        }
+
+        long fgHwnd = _getForegroundWindow();
+        if (fgHwnd == 0)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 当前没有前台窗口（可能处于锁屏或 UAC 安全桌面）。");
+        }
+
+        string button = NormalizeButton(GetString(args, "button") ?? "left");
+        bool doubleClick = GetBool(args, "doubleClick", false);
+        bool autoRefocus = GetBool(args, "autoRefocus", false);
+        bool preferBackground = GetBool(args, "preferBackground", true);
+        bool force = GetBool(args, "force", false);
+        bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
+        int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
+        int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
+
+        TargetElementMatchResult found = _snapshotEngine.FindElementsInWindow(
+            fgHwnd,
+            windowTitle: null,
+            textOrName: query,
+            controlType: controlType,
+            maxDepth: 12,
+            timeoutMs: 1500);
+
+        if (found.Matches.Count == 0)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.ElementNotFound,
+                $"{SnapshotErrorCodes.ElementNotFound}: 未找到匹配目标（target=\"{query ?? ""}\", controlType=\"{controlType ?? ""}\"）。",
+                found.Target.Hwnd,
+                candidates: Array.Empty<object>());
+        }
+
+        if (found.Matches.Count >= 2)
+        {
+            var candidates = found.Matches
+                .Take(10)
+                .Select(m => (object)new
+                {
+                    id = m.Id,
+                    role = m.Role,
+                    name = m.Name,
+                    value = m.Value,
+                    x = m.X,
+                    y = m.Y,
+                    width = m.Width,
+                    height = m.Height,
+                    centerX = m.CenterX,
+                    centerY = m.CenterY,
+                })
+                .ToArray();
+
+            throw new SnapshotException(
+                SnapshotErrorCodes.AmbiguousTarget,
+                $"{SnapshotErrorCodes.AmbiguousTarget}: 命中 {found.Matches.Count} 个候选目标（target=\"{query ?? ""}\", controlType=\"{controlType ?? ""}\"），请细化匹配条件。",
+                found.Target.Hwnd,
+                candidates: candidates);
+        }
+
+        SnapshotElement element = found.Matches[0];
+        ForegroundWindowSummary winSummary = SafeGetWindowSummary(found.Target.Hwnd);
+        bool hasWinKey = !string.IsNullOrWhiteSpace(winSummary.ProcessName) || !string.IsNullOrWhiteSpace(winSummary.WindowClass);
+        string targetKey = $"tgt:{element.Role}:{element.Name}";
+        RecordImplicitRetryIfRepeated(found.Target.Hwnd, targetKey, hasWinKey);
+
+        bool uiaInvokeDemoted = hasWinKey &&
+            _snapshotEngine.StrategyCache.IsMethodDemoted(winSummary.ProcessName, winSummary.WindowClass, element.Role, ExecutionMethods.UiaInvoke);
+
+        if (preferBackground && !doubleClick && button == "left" && !element.IsOcr && !uiaInvokeDemoted &&
+            found.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode))
+        {
+            var invSw = Stopwatch.StartNew();
+            bool invoked = uiaNode.TryBackgroundInvoke(out string patternUsed);
+            invSw.Stop();
+            if (hasWinKey)
+            {
+                _snapshotEngine.StrategyCache.RecordMethodOutcome(
+                    winSummary.ProcessName,
+                    winSummary.WindowClass,
+                    element.Role,
+                    ExecutionMethods.UiaInvoke,
+                    invoked,
+                    invSw.ElapsedMilliseconds);
+            }
+            if (invoked)
+            {
+                TrackActionAttempt(found.Target.Hwnd, targetKey, winSummary, element.Role, ExecutionMethods.UiaInvoke, hasWinKey);
+                return TextResult(new
+                {
+                    clicked = new
+                    {
+                        target = query,
+                        controlType = controlType ?? element.Role,
+                        x = element.CenterX,
+                        y = element.CenterY,
+                        button,
+                        doubleClick,
+                    },
+                    executionMode = "uia_background",
+                    uiaPattern = patternUsed,
+                    role = element.Role,
+                    name = element.Name,
+                });
+            }
+        }
+
+        return InputGuard.RunSerialized(() =>
+        {
+            _ensureUserIdle(force);
+            var tempSession = new SnapshotSession
+            {
+                SnapshotId = "target",
+                CreatedAtUtc = DateTime.UtcNow,
+                Hwnd = found.Target.Hwnd,
+                WindowTitle = found.Target.Title,
+                DpiScale = found.Target.DpiScale,
+                Truncated = false,
+                OcrStatus = OcrProvider.StatusOff,
+                OrderedElements = found.Matches,
+                Elements = new Dictionary<string, SnapshotElement>(StringComparer.OrdinalIgnoreCase) { [element.Id] = element },
+                UiaNodes = found.UiaNodes,
+            };
+            EnsureInputAllowed(tempSession);
+            EnsureTargetFocused(tempSession, autoRefocus);
+            _pulseOverlay();
+
+            IconMatcher.GrayImage? beforePatch = verifyVisualChange
+                ? _capturePatch(element.CenterX, element.CenterY, verifyRadius)
+                : null;
+
+            var clickSw = Stopwatch.StartNew();
+            try
+            {
+                int holdMs = Math.Clamp(GetInt(args, "holdMs", RuntimeSettings.Current.DefaultClickHoldMs), 0, 500);
+                _clickMouseWithHold(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1, holdMs);
+                _markAgentInput();
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+            clickSw.Stop();
+
+            string physMethod = element.IsOcr ? ExecutionMethods.OcrFallback : ExecutionMethods.PhysicalClick;
+            object? visualCheck = null;
+            if (verifyVisualChange && beforePatch is not null)
+            {
+                _sleepMs(verifyDelayMs);
+                IconMatcher.GrayImage afterPatch = _capturePatch(element.CenterX, element.CenterY, verifyRadius);
+                LocalRectCheckResult localOutcome = StrategyCache.EvaluateLocalRectOutcome(beforePatch, afterPatch);
+                if (hasWinKey)
+                {
+                    _snapshotEngine.StrategyCache.RecordMethodOutcome(
+                        winSummary.ProcessName,
+                        winSummary.WindowClass,
+                        element.Role,
+                        physMethod,
+                        localOutcome.Changed,
+                        clickSw.ElapsedMilliseconds);
+                }
+                visualCheck = new
+                {
+                    changed = localOutcome.Changed,
+                    changedRatio = localOutcome.ChangedRatio,
+                    meanAbsDiff = localOutcome.MeanAbsDiff,
+                    isStable = localOutcome.IsStable,
+                    radius = verifyRadius,
+                    delayMs = verifyDelayMs,
+                };
+            }
+            TrackActionAttempt(found.Target.Hwnd, targetKey, winSummary, element.Role, physMethod, hasWinKey);
+
+            return TextResult(new
+            {
+                clicked = new
+                {
+                    target = query,
+                    controlType = controlType ?? element.Role,
+                    x = element.CenterX,
+                    y = element.CenterY,
+                    button,
+                    doubleClick,
+                },
+                executionMode = preferBackground ? "send_input_fallback" : "send_input",
+                role = element.Role,
+                name = element.Name,
+                visualCheck,
+            });
+        });
+    }
+
+    private ForegroundWindowSummary SafeGetWindowSummary(long hwnd)
+    {
+        try
+        {
+            return _getWindowSummary(hwnd);
+        }
+        catch
+        {
+            return new ForegroundWindowSummary(hwnd, string.Empty, string.Empty, string.Empty);
+        }
+    }
+
+    private void RecordImplicitRetryIfRepeated(long hwnd, string targetKey, bool hasWinKey)
+    {
+        if (!hasWinKey) return;
+        long nowMs = Environment.TickCount64;
+        ActionAttemptRecord? prev;
+        lock (_attemptLock)
+        {
+            prev = _lastActionAttempt;
+        }
+        if (prev is not null &&
+            prev.Hwnd == hwnd &&
+            string.Equals(prev.TargetKey, targetKey, StringComparison.OrdinalIgnoreCase) &&
+            (nowMs - prev.TimestampMs) is >= 0 and <= ImplicitRetryWindowMs)
+        {
+            _snapshotEngine.StrategyCache.RecordImplicitRetry(
+                prev.ProcessName,
+                prev.WindowClass,
+                prev.ControlType,
+                prev.Method,
+                nowMs - prev.TimestampMs);
+        }
+    }
+
+    private void TrackActionAttempt(
+        long hwnd,
+        string targetKey,
+        ForegroundWindowSummary winSummary,
+        string controlType,
+        string method,
+        bool hasWinKey)
+    {
+        if (!hasWinKey) return;
+        lock (_attemptLock)
+        {
+            _lastActionAttempt = new ActionAttemptRecord(
+                hwnd,
+                targetKey,
+                winSummary.ProcessName,
+                winSummary.WindowClass,
+                controlType,
+                method,
+                Environment.TickCount64);
+        }
+    }
+
+    private void EnsureExpectedWindow(string? expectedWindow)
+    {
+        if (string.IsNullOrWhiteSpace(expectedWindow)) return;
+        string needle = expectedWindow.Trim();
+        long fgHwnd = _getForegroundWindow();
+        if (fgHwnd == 0)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 当前没有前台窗口（期望匹配 \"{needle}\"）。");
+        }
+
+        ForegroundWindowSummary fg = SafeGetWindowSummary(fgHwnd);
+        bool titleHit = !string.IsNullOrEmpty(fg.Title) && fg.Title.Contains(needle, StringComparison.OrdinalIgnoreCase);
+        bool procHit = !string.IsNullOrEmpty(fg.ProcessName) && fg.ProcessName.Contains(needle, StringComparison.OrdinalIgnoreCase);
+        if (!titleHit && !procHit)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.FocusChanged,
+                $"{SnapshotErrorCodes.FocusChanged}: 前台窗口已漂移（期望匹配 \"{needle}\"，当前 title=\"{fg.Title}\" process=\"{fg.ProcessName}\" hwnd=0x{fgHwnd:X8}），已中止步骤。",
+                fgHwnd,
+                fg.ProcessName);
+        }
+    }
+
+    private object BuildFailureSnapshot()
+    {
+        long fgHwnd = 0;
+        ForegroundWindowSummary fg = new(0, string.Empty, string.Empty, string.Empty);
+        try
+        {
+            fgHwnd = _getForegroundWindow();
+            if (fgHwnd != 0) fg = SafeGetWindowSummary(fgHwnd);
+        }
+        catch { }
+
+        string? snapshotDiff = null;
+        string? snapshotStatus = null;
+        if (fgHwnd != 0)
+        {
+            try
+            {
+                bool hasPrev = _snapshotEngine.LastSession is not null;
+                SnapshotResult snap = _snapshotEngine.GetSnapshotResult(new SnapshotOptions
+                {
+                    WindowHandle = fgHwnd,
+                    MaxElements = 25,
+                    MaxDepth = 6,
+                    TimeoutMs = 400,
+                    OcrMode = "off",
+                    DiffFromLast = hasPrev,
+                });
+                snapshotStatus = snap.Status;
+                snapshotDiff = snap.Text.Length > 2000 ? snap.Text[..2000] + "\n... [truncated]" : snap.Text;
+            }
+            catch (Exception ex)
+            {
+                snapshotStatus = "unavailable";
+                snapshotDiff = ex.Message;
+            }
+        }
+
+        return new
+        {
+            foreground = new
+            {
+                hwnd = fgHwnd,
+                title = fg.Title,
+                processName = fg.ProcessName,
+                windowClass = fg.WindowClass,
+            },
+            snapshotStatus,
+            snapshotDiff,
+        };
+    }
+
     private object HandleTypeIntoElement(JsonObject args)
     {
         string elementId = RequireElementId(args);
@@ -722,30 +1157,52 @@ public sealed class GuiServer
 
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
+        ForegroundWindowSummary winSummary = SafeGetWindowSummary(session.Hwnd);
+        bool hasWinKey = !string.IsNullOrWhiteSpace(winSummary.ProcessName) || !string.IsNullOrWhiteSpace(winSummary.WindowClass);
+        string targetKey = $"type:{element.Id}";
+        RecordImplicitRetryIfRepeated(session.Hwnd, targetKey, hasWinKey);
 
-        if (preferBackground && !element.IsOcr &&
+        bool uiaValueDemoted = hasWinKey &&
+            _snapshotEngine.StrategyCache.IsMethodDemoted(winSummary.ProcessName, winSummary.WindowClass, element.Role, ExecutionMethods.UiaValue);
+
+        if (preferBackground && !element.IsOcr && !uiaValueDemoted &&
             session.UiaNodes.TryGetValue(element.Id, out IUiaNode? uiaNode) &&
-            (!submit || uiaNode.CanBackgroundSubmit) &&
-            uiaNode.TryBackgroundSetValue(text) &&
-            (!submit || uiaNode.TryBackgroundSubmit()))
+            (!submit || uiaNode.CanBackgroundSubmit))
         {
-            return TextResult(new
+            var valSw = Stopwatch.StartNew();
+            bool valueOk = uiaNode.TryBackgroundSetValue(text) && (!submit || uiaNode.TryBackgroundSubmit());
+            valSw.Stop();
+            if (hasWinKey)
             {
-                typed = new
+                _snapshotEngine.StrategyCache.RecordMethodOutcome(
+                    winSummary.ProcessName,
+                    winSummary.WindowClass,
+                    element.Role,
+                    ExecutionMethods.UiaValue,
+                    valueOk,
+                    valSw.ElapsedMilliseconds);
+            }
+            if (valueOk)
+            {
+                TrackActionAttempt(session.Hwnd, targetKey, winSummary, element.Role, ExecutionMethods.UiaValue, hasWinKey);
+                return TextResult(new
                 {
-                    elementId = element.Id,
-                    snapshotId = session.SnapshotId,
-                    textLength = text.Length,
-                    mode = submit ? "uia_value_pattern+post_enter" : "uia_value_pattern",
-                    clearFirst = true,
-                    submit,
-                },
-                executionMode = "uia_background",
-                role = element.Role,
-                name = element.Name,
-                x = element.CenterX,
-                y = element.CenterY,
-            });
+                    typed = new
+                    {
+                        elementId = element.Id,
+                        snapshotId = session.SnapshotId,
+                        textLength = text.Length,
+                        mode = submit ? "uia_value_pattern+post_enter" : "uia_value_pattern",
+                        clearFirst = true,
+                        submit,
+                    },
+                    executionMode = "uia_background",
+                    role = element.Role,
+                    name = element.Name,
+                    x = element.CenterX,
+                    y = element.CenterY,
+                });
+            }
         }
 
         return InputGuard.RunSerialized(() =>
@@ -781,6 +1238,9 @@ public sealed class GuiServer
             {
                 InputGuard.ReleaseAllHeldInputs();
             }
+
+            string fallbackMethod = element.IsOcr ? ExecutionMethods.OcrFallback : ExecutionMethods.PhysicalClick;
+            TrackActionAttempt(session.Hwnd, targetKey, winSummary, element.Role, fallbackMethod, hasWinKey);
 
             return TextResult(new
             {
@@ -1287,6 +1747,7 @@ public sealed class GuiServer
 
         bool stopOnError = GetBool(args, "stopOnError", true);
         bool includeSnapshotAfter = GetBool(args, "includeSnapshotAfter", false);
+        string? topExpectedWindow = GetString(args, "expectedWindow");
         JsonObject? snapshotOpts = null;
         if (args["snapshotOptions"] is JsonNode snapNode)
         {
@@ -1296,7 +1757,7 @@ public sealed class GuiServer
         }
 
         // Phase 1: pre-validate every step before executing step 0
-        var parsedSteps = new List<(string Action, JsonObject Args)>(stepsArr.Count);
+        var parsedSteps = new List<(string Action, JsonObject Args, string? ExpectedWindow)>(stepsArr.Count);
         for (int i = 0; i < stepsArr.Count; i++)
         {
             if (stepsArr[i] is not JsonObject stepObj)
@@ -1311,10 +1772,12 @@ public sealed class GuiServer
                 throw new ArgumentException($"steps[{i}].action 不受支持: '{action}'（允许: {allowed}）");
             }
 
+            string? stepExpectedWindow = GetString(stepObj, "expectedWindow");
             var stepArgs = new JsonObject();
             foreach (var kv in stepObj)
             {
                 if (string.Equals(kv.Key, "action", StringComparison.Ordinal)) continue;
+                if (string.Equals(kv.Key, "expectedWindow", StringComparison.Ordinal)) continue;
                 stepArgs[kv.Key] = kv.Value?.DeepClone();
             }
 
@@ -1328,7 +1791,7 @@ public sealed class GuiServer
                 throw new ArgumentException($"steps[{i}] ({action}) 参数校验失败: {ex.Message}", ex);
             }
 
-            parsedSteps.Add((action, stepArgs));
+            parsedSteps.Add((action, stepArgs, stepExpectedWindow));
         }
 
         // Phase 2: execute sequentially inside InputGuard (already held by HandleToolCallScheduled)
@@ -1339,7 +1802,7 @@ public sealed class GuiServer
 
         for (int i = 0; i < parsedSteps.Count; i++)
         {
-            var (action, stepArgs) = parsedSteps[i];
+            var (action, stepArgs, stepExpectedWindow) = parsedSteps[i];
             if (emergencyStop is { WasTriggered: true })
             {
                 failedIndex ??= i;
@@ -1358,6 +1821,14 @@ public sealed class GuiServer
             var stepSw = Stopwatch.StartNew();
             try
             {
+                if (InputInjectingStepActions.Contains(action))
+                {
+                    string? effectiveExpected = !string.IsNullOrWhiteSpace(stepExpectedWindow)
+                        ? stepExpectedWindow
+                        : topExpectedWindow;
+                    EnsureExpectedWindow(effectiveExpected);
+                }
+
                 if (!_isMockedInput)
                 {
                     TryFlashStepReticle(action, stepArgs);
@@ -1386,6 +1857,7 @@ public sealed class GuiServer
                     elapsedMs = stepSw.ElapsedMilliseconds,
                     errorCode = ex.Code,
                     error = ex.Message,
+                    candidates = ex.Candidates,
                 });
                 if (stopOnError) break;
             }
@@ -1408,6 +1880,7 @@ public sealed class GuiServer
 
         bool allOk = failedIndex is null;
         string? snapshotText = null;
+        object? failureSnapshot = null;
         if (allOk && includeSnapshotAfter)
         {
             JsonObject afterOpts = snapshotOpts is not null
@@ -1422,6 +1895,10 @@ public sealed class GuiServer
             object snapOut = HandleScreenSnapshot(afterOpts);
             snapshotText = ExtractStepText(snapOut);
         }
+        else if (!allOk)
+        {
+            failureSnapshot = BuildFailureSnapshot();
+        }
 
         var summary = new
         {
@@ -1430,6 +1907,7 @@ public sealed class GuiServer
             completedSteps,
             failedIndex,
             steps = stepResults,
+            failureSnapshot,
         };
 
         var contentBlocks = new List<object>
@@ -1476,6 +1954,7 @@ public sealed class GuiServer
             GetLongNullable(stepArgs, "hwnd"),
             GetString(stepArgs, "titleContains"))),
         "click_element" => HandleClickElement(stepArgs),
+        "click_target" => HandleClickTarget(stepArgs),
         "type_into_element" => HandleTypeIntoElement(stepArgs),
         "mouse_click" => HandleMouseClick(stepArgs),
         "mouse_drag" => HandleMouseDrag(stepArgs),
@@ -1493,6 +1972,15 @@ public sealed class GuiServer
         {
             case "click_element":
                 RequireElementId(stepArgs);
+                break;
+            case "click_target":
+                if (string.IsNullOrWhiteSpace(GetString(stepArgs, "target")) &&
+                    string.IsNullOrWhiteSpace(GetString(stepArgs, "name")) &&
+                    string.IsNullOrWhiteSpace(GetString(stepArgs, "text")) &&
+                    string.IsNullOrWhiteSpace(GetString(stepArgs, "controlType")))
+                {
+                    throw new ArgumentException("click_target 至少需要 target、name、text 或 controlType 之一");
+                }
                 break;
             case "type_into_element":
                 RequireElementId(stepArgs);
@@ -2117,6 +2605,7 @@ public sealed class GuiServer
                                     {
                                         "focus_window",
                                         "click_element",
+                                        "click_target",
                                         "type_into_element",
                                         "mouse_click",
                                         "mouse_drag",
@@ -2127,6 +2616,11 @@ public sealed class GuiServer
                                         "wait_for_ui"
                                     }
                                 },
+                                expectedWindow = new { type = "string" },
+                                target = new { type = "string" },
+                                name = new { type = "string" },
+                                controlType = new { type = "string" },
+                                preferBackground = new { type = "boolean" },
                                 hwnd = new { type = "integer" },
                                 titleContains = new { type = "string" },
                                 elementId = new { type = "string" },
@@ -2164,6 +2658,7 @@ public sealed class GuiServer
                             }
                         }
                     },
+                    expectedWindow = new { type = "string" },
                     stopOnError = new { type = "boolean" },
                     includeSnapshotAfter = new { type = "boolean" },
                     snapshotOptions = new { type = "object" }

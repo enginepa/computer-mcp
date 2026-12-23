@@ -8,8 +8,12 @@ namespace ComputerMcp.L1;
 
 public sealed record FileEditHunk(string OldText, string NewText, int ExpectedOccurrences = 1);
 
+public sealed record FileEditSpec(string Path, List<FileEditHunk> Edits);
+
 public static class FileTools
 {
+    public const int DefaultVerifyTimeoutMs = 10_000;
+
     static FileTools()
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -165,26 +169,106 @@ public static class FileTools
         };
     }
 
+    public static Task<object> EditFileAsync(
+        string path,
+        List<FileEditHunk> edits,
+        string? verifyCmd,
+        string? cwd,
+        ProcessJobManager jobManager,
+        bool verifyCmdApproved = false) =>
+        EditFileAsync(path, edits, verifyCmd, cwd, jobManager, verifyCmdApproved, DefaultVerifyTimeoutMs);
+
     public static async Task<object> EditFileAsync(
         string path,
         List<FileEditHunk> edits,
         string? verifyCmd,
         string? cwd,
         ProcessJobManager jobManager,
-        bool verifyCmdApproved = false)
+        bool verifyCmdApproved,
+        int verifyTimeoutMs) =>
+        await EditFilesInternalAsync(
+            [new FileEditSpec(path, edits)],
+            multiFileMode: false,
+            verifyCmd,
+            cwd,
+            jobManager,
+            verifyCmdApproved,
+            verifyTimeoutMs).ConfigureAwait(false);
+
+    public static Task<object> EditFilesAsync(
+        IReadOnlyList<FileEditSpec> files,
+        string? verifyCmd,
+        string? cwd,
+        ProcessJobManager jobManager,
+        bool verifyCmdApproved = false,
+        int verifyTimeoutMs = DefaultVerifyTimeoutMs) =>
+        EditFilesInternalAsync(
+            files,
+            multiFileMode: true,
+            verifyCmd,
+            cwd,
+            jobManager,
+            verifyCmdApproved,
+            verifyTimeoutMs);
+
+    private sealed class PreparedFileState
     {
-        var check = SafetyGuard.CheckFileMutation(path, "edit");
-        if (!check.Allowed)
+        public required string FullPath { get; init; }
+        public required byte[] OriginalBytes { get; init; }
+        public required string EncodingName { get; init; }
+        public required Encoding WriteEncoding { get; init; }
+        public required bool UseCrlf { get; init; }
+        public required string Working { get; set; }
+        public int HunksApplied { get; set; }
+        public int TotalReplacements { get; set; }
+    }
+
+    private static async Task<object> EditFilesInternalAsync(
+        IReadOnlyList<FileEditSpec> fileSpecs,
+        bool multiFileMode,
+        string? verifyCmd,
+        string? cwd,
+        ProcessJobManager jobManager,
+        bool verifyCmdApproved,
+        int verifyTimeoutMs)
+    {
+        if (fileSpecs is null || fileSpecs.Count == 0)
         {
-            throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
+            throw new ArgumentException("files 不能为空");
         }
 
-        if (edits.Count == 0)
+        // Pre-validate mutation permissions and non-empty hunks for ALL files before touching disk
+        var normalizedSpecs = new List<(string FullPath, List<FileEditHunk> Edits, int FileIndex)>(fileSpecs.Count);
+        for (int fileIdx = 0; fileIdx < fileSpecs.Count; fileIdx++)
         {
-            throw new ArgumentException("edits 不能为空");
+            FileEditSpec spec = fileSpecs[fileIdx];
+            if (string.IsNullOrWhiteSpace(spec.Path))
+            {
+                throw new ArgumentException(multiFileMode ? $"files[{fileIdx}].path 不能为空" : "path 不能为空");
+            }
+
+            var check = SafetyGuard.CheckFileMutation(spec.Path, "edit");
+            if (!check.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
+            }
+
+            if (spec.Edits is null || spec.Edits.Count == 0)
+            {
+                throw new ArgumentException(multiFileMode ? $"files[{fileIdx}].edits 不能为空（file={spec.Path}）" : "edits 不能为空");
+            }
+
+            string fullPath = Path.GetFullPath(spec.Path);
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException(
+                    multiFileMode ? $"files[{fileIdx}] 文件不存在: {fullPath}" : $"文件不存在: {fullPath}");
+            }
+
+            normalizedSpecs.Add((fullPath, spec.Edits, fileIdx));
         }
 
-        // Validate verifyCmd BEFORE mutating the file on disk (both blocklist and high-risk gate)
+        // Validate verifyCmd BEFORE mutating any file on disk (both blocklist and high-risk gate)
         if (!string.IsNullOrWhiteSpace(verifyCmd))
         {
             var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
@@ -202,77 +286,181 @@ public static class FileTools
             }
         }
 
-        string fullPath = Path.GetFullPath(path);
-        if (!File.Exists(fullPath))
-        {
-            throw new FileNotFoundException($"文件不存在: {fullPath}");
-        }
+        // Acquire per-file locks in deterministic sorted order to prevent deadlocks
+        string[] lockOrder = normalizedSpecs
+            .Select(s => s.FullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
 
-        string encodingName;
-        int totalReplacements = 0;
-        SemaphoreSlim fileLock = GetFileLock(fullPath);
-        await fileLock.WaitAsync().ConfigureAwait(false);
+        var acquiredLocks = new List<SemaphoreSlim>(lockOrder.Length);
+        var preparedOrder = new List<PreparedFileState>(lockOrder.Length);
+        var preparedMap = new Dictionary<string, PreparedFileState>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
-            var (rawText, encName, writeEncoding) = ReadTextSmartWithEncoding(fullPath);
-            encodingName = encName;
-            bool useCrlf = rawText.Contains("\r\n", StringComparison.Ordinal);
-            string working = rawText.Replace("\r\n", "\n");
-
-            for (int i = 0; i < edits.Count; i++)
+            foreach (string p in lockOrder)
             {
-                var hunk = edits[i];
-                if (string.IsNullOrEmpty(hunk.OldText))
-                {
-                    throw new ArgumentException($"edits[{i}].oldText 不能为空");
-                }
-
-                string normOld = hunk.OldText.Replace("\r\n", "\n");
-                string normNew = (hunk.NewText ?? string.Empty).Replace("\r\n", "\n");
-                int found = CountOccurrences(working, normOld);
-                if (found != hunk.ExpectedOccurrences)
-                {
-                    string hint = BuildMismatchContextHint(working, normOld, found);
-                    throw new InvalidOperationException(
-                        $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。{hint}");
-                }
-
-                working = working.Replace(normOld, normNew, StringComparison.Ordinal);
-                totalReplacements += found;
+                SemaphoreSlim fileLock = GetFileLock(p);
+                await fileLock.WaitAsync().ConfigureAwait(false);
+                acquiredLocks.Add(fileLock);
             }
 
-            string finalContent = useCrlf ? working.Replace("\n", "\r\n") : working;
-            string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
+            // Phase 1: Read and apply/validate ALL files and hunks strictly in memory
+            foreach (var (fullPath, edits, fileIdx) in normalizedSpecs)
+            {
+                if (!preparedMap.TryGetValue(fullPath, out PreparedFileState? state))
+                {
+                    if (!File.Exists(fullPath))
+                    {
+                        throw new FileNotFoundException(
+                            multiFileMode ? $"files[{fileIdx}] 文件不存在: {fullPath}" : $"文件不存在: {fullPath}");
+                    }
+
+                    var (origBytes, rawText, encName, writeEncoding) = ReadTextSmartWithEncodingAndBytes(fullPath);
+                    state = new PreparedFileState
+                    {
+                        FullPath = fullPath,
+                        OriginalBytes = origBytes,
+                        EncodingName = encName,
+                        WriteEncoding = writeEncoding,
+                        UseCrlf = rawText.Contains("\r\n", StringComparison.Ordinal),
+                        Working = rawText.Replace("\r\n", "\n"),
+                    };
+                    preparedMap[fullPath] = state;
+                    preparedOrder.Add(state);
+                }
+
+                for (int i = 0; i < edits.Count; i++)
+                {
+                    var hunk = edits[i];
+                    if (string.IsNullOrEmpty(hunk.OldText))
+                    {
+                        throw new ArgumentException(
+                            multiFileMode
+                                ? $"files[{fileIdx}] ({fullPath}) edits[{i}].oldText 不能为空"
+                                : $"edits[{i}].oldText 不能为空");
+                    }
+
+                    string normOld = hunk.OldText.Replace("\r\n", "\n");
+                    string normNew = (hunk.NewText ?? string.Empty).Replace("\r\n", "\n");
+                    int found = CountOccurrences(state.Working, normOld);
+                    if (found != hunk.ExpectedOccurrences)
+                    {
+                        string hint = BuildMismatchContextHint(state.Working, normOld, found);
+                        string msg = multiFileMode
+                            ? $"files[{fileIdx}] ({fullPath}) edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。所有文件均未被修改。{hint}"
+                            : $"edits[{i}] 匹配次数不符: 期望 {hunk.ExpectedOccurrences} 次，实际找到 {found} 次。文件未被修改。{hint}";
+                        throw new InvalidOperationException(msg);
+                    }
+
+                    state.Working = state.Working.Replace(normOld, normNew, StringComparison.Ordinal);
+                    state.HunksApplied++;
+                    state.TotalReplacements += found;
+                }
+            }
+
+            // Phase 2: All validations passed — write all prepared files via temp file + atomic move
+            var writtenStates = new List<PreparedFileState>(preparedOrder.Count);
             try
             {
-                File.WriteAllText(tmpPath, finalContent, writeEncoding);
-                MoveOverwriteWithRetry(tmpPath, fullPath);
+                foreach (PreparedFileState state in preparedOrder)
+                {
+                    string finalContent = state.UseCrlf ? state.Working.Replace("\n", "\r\n") : state.Working;
+                    string tmpPath = state.FullPath + $".tmp.{Guid.NewGuid():N}";
+                    try
+                    {
+                        File.WriteAllText(tmpPath, finalContent, state.WriteEncoding);
+                        MoveOverwriteWithRetry(tmpPath, state.FullPath);
+                        writtenStates.Add(state);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                        throw;
+                    }
+                }
             }
             catch
             {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                // Best-effort rollback if a mid-batch disk write failed
+                foreach (PreparedFileState written in writtenStates)
+                {
+                    string rollbackTmp = written.FullPath + $".rollback.{Guid.NewGuid():N}";
+                    try
+                    {
+                        File.WriteAllBytes(rollbackTmp, written.OriginalBytes);
+                        MoveOverwriteWithRetry(rollbackTmp, written.FullPath);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(rollbackTmp)) File.Delete(rollbackTmp); } catch { }
+                    }
+                }
                 throw;
             }
         }
         finally
         {
-            fileLock.Release();
+            for (int i = acquiredLocks.Count - 1; i >= 0; i--)
+            {
+                acquiredLocks[i].Release();
+            }
         }
 
         CommandRunResult? verifyResult = null;
+        string? verifyJobId = null;
+        string? verifyStatus = null;
         if (!string.IsNullOrWhiteSpace(verifyCmd))
         {
-            string verifyCwd = string.IsNullOrWhiteSpace(cwd) ? (Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory) : cwd;
-            verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: verifyCwd);
+            string firstFullPath = normalizedSpecs[0].FullPath;
+            string verifyCwd = string.IsNullOrWhiteSpace(cwd)
+                ? (Path.GetDirectoryName(firstFullPath) ?? Environment.CurrentDirectory)
+                : cwd;
+            int effectiveTimeout = verifyTimeoutMs > 0 ? verifyTimeoutMs : DefaultVerifyTimeoutMs;
+            verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: verifyCwd, timeoutMs: effectiveTimeout).ConfigureAwait(false);
+            if (string.Equals(verifyResult.Status, "running", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(verifyResult.JobId))
+            {
+                verifyJobId = verifyResult.JobId;
+                verifyStatus = "running";
+            }
+            else
+            {
+                verifyStatus = verifyResult.Status;
+            }
+        }
+
+        if (!multiFileMode)
+        {
+            PreparedFileState single = preparedOrder[0];
+            return new
+            {
+                path = single.FullPath,
+                encoding = single.EncodingName,
+                hunksApplied = single.HunksApplied,
+                totalReplacements = single.TotalReplacements,
+                verifyResult,
+                verifyJobId,
+                verifyStatus,
+            };
         }
 
         return new
         {
-            path = fullPath,
-            encoding = encodingName,
-            hunksApplied = edits.Count,
-            totalReplacements,
+            filesModified = preparedOrder.Count,
+            totalHunksApplied = preparedOrder.Sum(s => s.HunksApplied),
+            totalReplacements = preparedOrder.Sum(s => s.TotalReplacements),
+            files = preparedOrder.Select(s => new
+            {
+                path = s.FullPath,
+                encoding = s.EncodingName,
+                hunksApplied = s.HunksApplied,
+                totalReplacements = s.TotalReplacements,
+            }).ToArray(),
             verifyResult,
+            verifyJobId,
+            verifyStatus,
         };
     }
 
@@ -595,16 +783,22 @@ public static class FileTools
 
     private static (string Text, string EncodingName, Encoding WriteEncoding) ReadTextSmartWithEncoding(string fullPath)
     {
+        var (_, text, encodingName, writeEncoding) = ReadTextSmartWithEncodingAndBytes(fullPath);
+        return (text, encodingName, writeEncoding);
+    }
+
+    private static (byte[] RawBytes, string Text, string EncodingName, Encoding WriteEncoding) ReadTextSmartWithEncodingAndBytes(string fullPath)
+    {
         byte[] bytes = ReadAllBytesSharedWithRetry(fullPath);
-        if (bytes.Length == 0) return (string.Empty, "utf-8", Utf8NoBom);
+        if (bytes.Length == 0) return (bytes, string.Empty, "utf-8", Utf8NoBom);
 
         // BOM detection
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            return (Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3), "utf-8-bom", Utf8WithBom);
+            return (bytes, Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3), "utf-8-bom", Utf8WithBom);
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-            return (Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2), "utf-16le", Utf16LeWithBom);
+            return (bytes, Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2), "utf-16le", Utf16LeWithBom);
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-            return (Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2), "utf-16be", Utf16BeWithBom);
+            return (bytes, Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2), "utf-16be", Utf16BeWithBom);
 
         // Heuristic for BOM-less UTF-16LE (common in Windows PowerShell logs)
         int sampleLen = Math.Min(bytes.Length, 512);
@@ -620,14 +814,14 @@ public static class FileTools
         }
         if (sampleLen >= 8 && oddNulls > sampleLen / 4 && evenNulls < sampleLen / 16)
         {
-            return (Encoding.Unicode.GetString(bytes), "utf-16le-heuristic", Utf16LeNoBom);
+            return (bytes, Encoding.Unicode.GetString(bytes), "utf-16le-heuristic", Utf16LeNoBom);
         }
 
         // Strict UTF-8 check
         try
         {
             var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-            return (strictUtf8.GetString(bytes), "utf-8", Utf8NoBom);
+            return (bytes, strictUtf8.GetString(bytes), "utf-8", Utf8NoBom);
         }
         catch (DecoderFallbackException)
         {
@@ -638,11 +832,11 @@ public static class FileTools
             {
                 Encoding cpEnc = Encoding.GetEncoding(targetCp);
                 string encLabel = targetCp == 936 ? "gbk" : $"cp{targetCp}";
-                return (cpEnc.GetString(bytes), encLabel, cpEnc);
+                return (bytes, cpEnc.GetString(bytes), encLabel, cpEnc);
             }
             catch
             {
-                return (Encoding.Latin1.GetString(bytes), "latin1", Encoding.Latin1);
+                return (bytes, Encoding.Latin1.GetString(bytes), "latin1", Encoding.Latin1);
             }
         }
     }
@@ -759,6 +953,40 @@ public static class FileTools
             sb.Append(entry);
         }
         return sb.ToString().TrimEnd();
+    }
+
+    public static List<FileEditSpec> ParseFileEdits(JsonObject args)
+    {
+        if (args["files"] is not JsonArray filesArr)
+        {
+            throw new ArgumentException("缺少 files 数组参数");
+        }
+        if (filesArr.Count == 0)
+        {
+            throw new ArgumentException("files 不能为空");
+        }
+
+        var specs = new List<FileEditSpec>(filesArr.Count);
+        for (int i = 0; i < filesArr.Count; i++)
+        {
+            if (filesArr[i] is not JsonObject obj)
+            {
+                throw new ArgumentException($"files[{i}] 必须是 JSON 对象");
+            }
+            string filePath = obj["path"]?.GetValue<string>() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                throw new ArgumentException($"files[{i}].path 不能为空");
+            }
+            List<FileEditHunk> fileEdits = ParseEdits(obj);
+            if (fileEdits.Count == 0)
+            {
+                throw new ArgumentException($"files[{i}].edits 不能为空（file={filePath}）");
+            }
+            specs.Add(new FileEditSpec(filePath, fileEdits));
+        }
+
+        return specs;
     }
 
     public static List<FileEditHunk> ParseEdits(JsonObject args)

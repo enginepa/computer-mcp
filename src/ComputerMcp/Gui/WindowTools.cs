@@ -80,6 +80,17 @@ public static class WindowTools
         return len > 0 ? sb.ToString() : string.Empty;
     }
 
+    public static string GetWindowTitle(long hwnd)
+    {
+        if (hwnd == 0) return string.Empty;
+        IntPtr ptr = new(hwnd);
+        int len = GetWindowTextLength(ptr);
+        if (len <= 0) return string.Empty;
+        var sb = new StringBuilder(len + 1);
+        int read = GetWindowText(ptr, sb, sb.Capacity);
+        return read > 0 ? sb.ToString() : string.Empty;
+    }
+
     internal static WindowElevationInfo GetWindowElevationInfo(long hwnd)
     {
         IntPtr ptr = new(hwnd);
