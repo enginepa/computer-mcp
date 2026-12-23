@@ -70,6 +70,7 @@ public sealed class TokenMetricsCollector
     };
 
     private readonly string? _ledgerPath;
+    private readonly StateStore? _stateStore;
     private readonly object _ledgerGate = new();
     private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
 
@@ -79,14 +80,45 @@ public sealed class TokenMetricsCollector
     private readonly ConcurrentDictionary<string, TokenBucket> _bySession = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SchemaOverheadReport> _schemas = new(StringComparer.OrdinalIgnoreCase);
 
-    public TokenMetricsCollector(string? ledgerPath = null)
+    public TokenMetricsCollector(string? ledgerPath = null, StateStore? stateStore = null)
     {
-        _ledgerPath = string.IsNullOrWhiteSpace(ledgerPath)
-            ? Environment.GetEnvironmentVariable("COMPUTER_MCP_TOKEN_LEDGER")
-            : ledgerPath;
+        _stateStore = stateStore;
+        _ledgerPath = stateStore is not null
+            ? null
+            : (string.IsNullOrWhiteSpace(ledgerPath)
+                ? Environment.GetEnvironmentVariable("COMPUTER_MCP_TOKEN_LEDGER")
+                : ledgerPath);
+
+        if (_stateStore is not null)
+        {
+            HydrateFromStateStore();
+        }
     }
 
-    public string? LedgerPath => _ledgerPath;
+    public string? LedgerPath => _stateStore?.DbPath ?? _ledgerPath;
+
+    private void HydrateFromStateStore()
+    {
+        try
+        {
+            foreach (var row in _stateStore!.LoadTokenUsageRows())
+            {
+                string safeRoute = string.IsNullOrWhiteSpace(row.Route) ? "/computer" : row.Route;
+                string safeTool = string.IsNullOrWhiteSpace(row.ToolName) ? "unknown" : row.ToolName;
+                string safeSession = string.IsNullOrWhiteSpace(row.SessionId) ? "default" : row.SessionId;
+                string qualifiedTool = $"{safeRoute}:{safeTool}";
+
+                _totals.Add(row.ElapsedMs, row.Ok, row.InputTokens, row.OutputTextTokens, row.OutputImageTokens, row.SavedImageTokens);
+                _byRoute.GetOrAdd(safeRoute, _ => new TokenBucket()).Add(row.ElapsedMs, row.Ok, row.InputTokens, row.OutputTextTokens, row.OutputImageTokens, row.SavedImageTokens);
+                _byTool.GetOrAdd(qualifiedTool, _ => new TokenBucket()).Add(row.ElapsedMs, row.Ok, row.InputTokens, row.OutputTextTokens, row.OutputImageTokens, row.SavedImageTokens);
+                _bySession.GetOrAdd(safeSession, _ => new TokenBucket()).Add(row.ElapsedMs, row.Ok, row.InputTokens, row.OutputTextTokens, row.OutputImageTokens, row.SavedImageTokens);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[TokenMetricsCollector] Failed to hydrate from SQLite: {ex.Message}");
+        }
+    }
 
     public (long Calls, long SavedImageTokens) GetQuickSummary() =>
         (Interlocked.Read(ref _totals.Calls), Interlocked.Read(ref _totals.SavedImageTokens));
@@ -119,13 +151,42 @@ public sealed class TokenMetricsCollector
         _byTool.GetOrAdd(qualifiedTool, _ => new TokenBucket()).Add(elapsedMs, ok, inputTokens, outputTextTokens, outputImageTokens, savedImageTokens);
         _bySession.GetOrAdd(safeSession, _ => new TokenBucket()).Add(elapsedMs, ok, inputTokens, outputTextTokens, outputImageTokens, savedImageTokens);
 
+        string safeOrigin = string.IsNullOrWhiteSpace(origin) ? "local" : origin;
+        string ts = DateTimeOffset.UtcNow.ToString("O");
+
+        if (_stateStore is not null)
+        {
+            try
+            {
+                _stateStore.InsertTokenUsage(new TokenUsageRow(
+                    ts,
+                    "computer_mcp",
+                    "mcp",
+                    safeSession,
+                    safeOrigin,
+                    safeRoute,
+                    safeTool,
+                    ok,
+                    Math.Max(0, elapsedMs),
+                    Math.Max(0, inputTokens),
+                    Math.Max(0, outputTextTokens),
+                    Math.Max(0, outputImageTokens),
+                    Math.Max(0, savedImageTokens)));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[TokenMetricsCollector] Failed to write SQLite token usage: {ex.Message}");
+            }
+            return;
+        }
+
         AppendLedgerRecord(new
         {
-            timestamp = DateTimeOffset.UtcNow.ToString("O"),
+            timestamp = ts,
             data_source = "computer_mcp",
             app_type = "mcp",
             session_id = safeSession,
-            origin = string.IsNullOrWhiteSpace(origin) ? "local" : origin,
+            origin = safeOrigin,
             route = safeRoute,
             tool_name = safeTool,
             ok,

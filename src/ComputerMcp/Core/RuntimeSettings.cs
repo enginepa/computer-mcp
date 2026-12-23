@@ -450,6 +450,8 @@ public sealed class RuntimeSettingsData
     public int DefaultWorkerTimeoutMs { get; set; } = 12_000;
     public Dictionary<string, ClientTimeoutOverride> ClientTimeoutOverrides { get; set; } = CreateDefaultClientTimeoutOverrides();
     public List<string> GlobalRuleFilenames { get; set; } = ["GEMINI.md", "AGENTS.md"];
+    public bool RequireLoginOnLoopback { get; set; } = false;
+    public List<string> TrustedWorkspaceRoots { get; set; } = [];
     public bool Paused { get; set; } = false;
     public NotificationSettings Notifications { get; set; } = new();
     public WorkerBindingSettings WorkerBindings { get; set; } = new();
@@ -485,6 +487,8 @@ public sealed class RuntimeSettingsData
                 .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
                 .ToDictionary(kv => kv.Key.Trim(), kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase),
         GlobalRuleFilenames = new List<string>(GlobalRuleFilenames ?? ["GEMINI.md", "AGENTS.md"]),
+        RequireLoginOnLoopback = RequireLoginOnLoopback,
+        TrustedWorkspaceRoots = new List<string>(TrustedWorkspaceRoots ?? []),
         Paused = Paused,
         Notifications = (Notifications ?? new NotificationSettings()).Clone(),
         WorkerBindings = (WorkerBindings ?? new WorkerBindingSettings()).Clone(),
@@ -510,6 +514,8 @@ public sealed class RuntimeSettingsPatch
     public int? DefaultWorkerTimeoutMs { get; set; }
     public Dictionary<string, ClientTimeoutOverride>? ClientTimeoutOverrides { get; set; }
     public List<string>? GlobalRuleFilenames { get; set; }
+    public bool? RequireLoginOnLoopback { get; set; }
+    public List<string>? TrustedWorkspaceRoots { get; set; }
     public bool? Paused { get; set; }
     public NotificationSettings? Notifications { get; set; }
     public WorkerBindingSettings? WorkerBindings { get; set; }
@@ -662,6 +668,22 @@ public sealed class RuntimeSettings
         get { lock (_gate) return _data.GlobalRuleFilenames.ToArray(); }
     }
 
+    public bool RequireLoginOnLoopback
+    {
+        get { lock (_gate) return _data.RequireLoginOnLoopback; }
+    }
+
+    public IReadOnlyList<string> TrustedWorkspaceRoots
+    {
+        get { lock (_gate) return _data.TrustedWorkspaceRoots.ToArray(); }
+    }
+
+    public bool IsWorkspaceTrusted(string? targetPath)
+    {
+        IReadOnlyList<string> roots = TrustedWorkspaceRoots;
+        return WorkspaceRulesInjector.IsWorkspaceTrusted(targetPath, roots);
+    }
+
     public IReadOnlyList<EndpointGroupConfig> EndpointGroups
     {
         get
@@ -766,6 +788,16 @@ public sealed class RuntimeSettings
                 next.GlobalRuleFilenames = NormalizeGlobalRuleFilenames(patch.GlobalRuleFilenames);
             }
 
+            if (patch.RequireLoginOnLoopback.HasValue)
+            {
+                next.RequireLoginOnLoopback = patch.RequireLoginOnLoopback.Value;
+            }
+
+            if (patch.TrustedWorkspaceRoots is not null)
+            {
+                next.TrustedWorkspaceRoots = NormalizeTrustedWorkspaceRoots(patch.TrustedWorkspaceRoots);
+            }
+
             if (patch.Notifications is not null)
             {
                 next.Notifications = NormalizeNotifications(patch.Notifications, validateStrict);
@@ -866,6 +898,8 @@ public sealed class RuntimeSettings
             GlobalRuleFilenames = data.GlobalRuleFilenames is null
                 ? ["GEMINI.md", "AGENTS.md"]
                 : NormalizeGlobalRuleFilenames(data.GlobalRuleFilenames),
+            RequireLoginOnLoopback = data.RequireLoginOnLoopback,
+            TrustedWorkspaceRoots = NormalizeTrustedWorkspaceRoots(data.TrustedWorkspaceRoots),
             Paused = data.Paused,
             Notifications = NormalizeNotifications(data.Notifications, validateStrict: false),
             WorkerBindings = NormalizeWorkerBindings(data.WorkerBindings),
@@ -912,6 +946,30 @@ public sealed class RuntimeSettings
             if (string.IsNullOrWhiteSpace(name) || name is "." or "..") continue;
             if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) continue;
             if (seen.Add(name)) result.Add(name);
+        }
+        return result;
+    }
+
+    private static List<string> NormalizeTrustedWorkspaceRoots(IEnumerable<string>? raw)
+    {
+        if (raw is null) return [];
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string item in raw)
+        {
+            if (string.IsNullOrWhiteSpace(item)) continue;
+            string trimmed = item.Trim();
+            string normalized;
+            try
+            {
+                normalized = Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (normalized.Length == 0) normalized = trimmed;
+            }
+            catch
+            {
+                normalized = trimmed;
+            }
+            if (seen.Add(normalized)) result.Add(normalized);
         }
         return result;
     }

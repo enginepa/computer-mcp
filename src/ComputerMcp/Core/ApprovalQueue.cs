@@ -81,6 +81,7 @@ public sealed class ApprovalQueue
     private readonly TimeSpan _ttl;
     private readonly TimeSpan _waitTimeout;
     private readonly Func<ApprovalRecord, string> _approveUrlBuilder;
+    private readonly StateStore? _stateStore;
     private readonly ConcurrentDictionary<string, ApprovalRecord> _records = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ApprovalStatus>> _waiters = new(StringComparer.Ordinal);
     private readonly object _gate = new();
@@ -90,12 +91,100 @@ public sealed class ApprovalQueue
     public ApprovalQueue(
         TimeSpan? ttl = null,
         TimeSpan? waitTimeout = null,
-        Func<ApprovalRecord, string>? approveUrlBuilder = null)
+        Func<ApprovalRecord, string>? approveUrlBuilder = null,
+        StateStore? stateStore = null)
     {
-        _hmacKey = RandomNumberGenerator.GetBytes(32);
+        _stateStore = stateStore;
+        _hmacKey = LoadOrCreateHmacKey(stateStore);
         _ttl = ttl ?? DefaultTtl;
         _waitTimeout = waitTimeout ?? DefaultWaitTimeout;
         _approveUrlBuilder = approveUrlBuilder ?? (r => $"/ui/approve/{r.Id}?sig={r.Signature}");
+        if (_stateStore is not null)
+        {
+            LoadFromStateStore();
+        }
+    }
+
+    private static byte[] LoadOrCreateHmacKey(StateStore? store)
+    {
+        if (store is not null)
+        {
+            try
+            {
+                string? existing = store.GetMeta("approval_hmac_key");
+                if (!string.IsNullOrWhiteSpace(existing))
+                {
+                    byte[] decoded = Convert.FromBase64String(existing);
+                    if (decoded.Length == 32) return decoded;
+                }
+                byte[] fresh = RandomNumberGenerator.GetBytes(32);
+                store.SetMeta("approval_hmac_key", Convert.ToBase64String(fresh));
+                return fresh;
+            }
+            catch { }
+        }
+        return RandomNumberGenerator.GetBytes(32);
+    }
+
+    private void LoadFromStateStore()
+    {
+        try
+        {
+            foreach (var row in _stateStore!.LoadApprovals())
+            {
+                if (!Enum.TryParse<ApprovalStatus>(row.Status, ignoreCase: true, out var status))
+                {
+                    status = ApprovalStatus.Expired;
+                }
+                if (status == ApprovalStatus.Pending && row.ExpiresAtUtc < DateTimeOffset.UtcNow)
+                {
+                    status = ApprovalStatus.Expired;
+                }
+                CallerAttribution? attr = null;
+                if (!string.IsNullOrWhiteSpace(row.AttributionJson))
+                {
+                    try { attr = System.Text.Json.JsonSerializer.Deserialize<CallerAttribution>(row.AttributionJson); }
+                    catch { }
+                }
+                var rec = new ApprovalRecord
+                {
+                    Id = row.Id,
+                    Tool = row.Tool,
+                    Target = row.Target,
+                    RiskLabel = row.RiskLabel,
+                    SessionId = row.SessionId,
+                    Cwd = row.Cwd,
+                    Fingerprint = row.Fingerprint,
+                    Signature = row.Signature,
+                    CreatedAtUtc = row.CreatedAtUtc,
+                    ExpiresAtUtc = row.ExpiresAtUtc,
+                    Attribution = attr,
+                    Status = status,
+                    DecidedAtUtc = row.DecidedAtUtc,
+                    DecidedBy = row.DecidedBy,
+                };
+                _records[rec.Id] = rec;
+                if (status == ApprovalStatus.Pending)
+                {
+                    _waiters[rec.Id] = new TaskCompletionSource<ApprovalStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void PersistRecord(ApprovalRecord r)
+    {
+        if (_stateStore is null) return;
+        try
+        {
+            string? attrJson = r.Attribution is null ? null : System.Text.Json.JsonSerializer.Serialize(r.Attribution);
+            _stateStore.UpsertApproval(new ApprovalDbRow(
+                r.Id, r.Tool, r.Target, r.RiskLabel, r.SessionId, r.Cwd, r.Fingerprint, r.Signature,
+                attrJson, r.Status.ToString().ToLowerInvariant(), r.CreatedAtUtc, r.ExpiresAtUtc,
+                r.DecidedAtUtc, r.DecidedBy));
+        }
+        catch { }
     }
 
     public static string NormalizeApprovalId(string? token)
@@ -161,10 +250,12 @@ public sealed class ApprovalQueue
                 if (existing.Status == ApprovalStatus.Pending && existing.ExpiresAtUtc < DateTimeOffset.UtcNow)
                 {
                     existing.Status = ApprovalStatus.Expired;
+                    PersistRecord(existing);
                 }
                 if (existing.Status == ApprovalStatus.Approved)
                 {
                     existing.Status = ApprovalStatus.Consumed;
+                    PersistRecord(existing);
                     return new ApprovalCheckResult(true, ApprovalId: id, Status: "consumed");
                 }
                 if (existing.Status == ApprovalStatus.Denied)
@@ -215,6 +306,7 @@ public sealed class ApprovalQueue
                 };
                 _records[id] = record;
                 _waiters[id] = new TaskCompletionSource<ApprovalStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+                PersistRecord(record);
                 TrimOldRecordsLocked();
                 created = true;
             }
@@ -262,11 +354,13 @@ public sealed class ApprovalQueue
             if (record.Status == ApprovalStatus.Pending && record.ExpiresAtUtc < DateTimeOffset.UtcNow)
             {
                 record.Status = ApprovalStatus.Expired;
+                PersistRecord(record);
             }
 
             if (record.Status == ApprovalStatus.Approved)
             {
                 record.Status = ApprovalStatus.Consumed;
+                PersistRecord(record);
                 return new ApprovalCheckResult(true, ApprovalId: record.Id, Status: "consumed");
             }
             if (record.Status == ApprovalStatus.Denied)
@@ -309,6 +403,7 @@ public sealed class ApprovalQueue
             if (record.Status == ApprovalStatus.Pending && record.ExpiresAtUtc < DateTimeOffset.UtcNow)
             {
                 record.Status = ApprovalStatus.Expired;
+                PersistRecord(record);
                 return false;
             }
             if (record.Status != ApprovalStatus.Pending)
@@ -319,6 +414,7 @@ public sealed class ApprovalQueue
             record.Status = targetStatus;
             record.DecidedAtUtc = DateTimeOffset.UtcNow;
             record.DecidedBy = string.IsNullOrWhiteSpace(decidedBy) ? "ui" : decidedBy.Trim();
+            PersistRecord(record);
             transitioned = true;
         }
 
@@ -368,6 +464,7 @@ public sealed class ApprovalQueue
                 if (r.Status == ApprovalStatus.Pending && r.ExpiresAtUtc < now)
                 {
                     r.Status = ApprovalStatus.Expired;
+                    PersistRecord(r);
                     if (_waiters.TryGetValue(r.Id, out var tcs))
                     {
                         tcs.TrySetResult(ApprovalStatus.Expired);
@@ -390,6 +487,7 @@ public sealed class ApprovalQueue
         {
             _records.TryRemove(id, out _);
             _waiters.TryRemove(id, out _);
+            _stateStore?.DeleteApproval(id);
         }
     }
 }

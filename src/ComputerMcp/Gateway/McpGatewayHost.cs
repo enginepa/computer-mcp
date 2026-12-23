@@ -25,6 +25,8 @@ public sealed class McpGatewayHost
     private const string CsrfCookieName = "cmcp_csrf";
 
     private readonly GatewayConfig _config;
+    private readonly StateStore _stateStore;
+    private readonly AdminAuthService _adminAuth;
     private readonly OAuthStore _oauth;
     private readonly Core.AuditLogger _auditLogger;
     private readonly TokenMetricsCollector _tokenMetrics;
@@ -56,20 +58,23 @@ public sealed class McpGatewayHost
         HttpMessageHandler? notifyHttpHandler = null)
     {
         _config = config;
-        _oauth = new OAuthStore(config.DataDir, password, staticBearerToken);
-        _auditLogger = new Core.AuditLogger(config.AuditLogPath, serverId: "computer-mcp", origin: "remote");
-        _tokenMetrics = new TokenMetricsCollector(Path.Combine(config.DataDir, "token-usage.jsonl"));
+        _stateStore = StateStore.OpenInDataDir(config.DataDir);
+        _stateStore.RunLegacyMigrations(config.DataDir, config.AuditLogPath);
+        _adminAuth = new AdminAuthService(_stateStore);
+        _oauth = new OAuthStore(config.DataDir, password, staticBearerToken, stateStore: _stateStore);
+        _auditLogger = new Core.AuditLogger(config.AuditLogPath, serverId: "computer-mcp", origin: "remote", stateStore: _stateStore);
+        _tokenMetrics = new TokenMetricsCollector(stateStore: _stateStore);
         _settings = new RuntimeSettings(Path.Combine(config.DataDir, "runtime-settings.json"), persistOnChange: true);
         if (setGlobalSettings)
         {
             RuntimeSettings.Current = _settings;
         }
         _envProbe = envProbe ?? EnvironmentProbe.Current;
-        _strategyCache = new StrategyCache(Path.Combine(config.DataDir, "strategy-cache.json"));
+        _strategyCache = new StrategyCache(stateStore: _stateStore);
 
         foreach (var route in config.Routes.Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Path)))
         {
-            var upAudit = new Core.AuditLogger(config.AuditLogPath, serverId: route.Id, origin: "remote");
+            var upAudit = new Core.AuditLogger(config.AuditLogPath, serverId: route.Id, origin: "remote", stateStore: _stateStore);
             bool isHttp = string.Equals(route.Type, "http", StringComparison.OrdinalIgnoreCase)
                 || !string.IsNullOrWhiteSpace(route.Url);
             _upstreams[route.Path] = isHttp
@@ -86,7 +91,8 @@ public sealed class McpGatewayHost
         _jobManager.OnJobCompleted += info => _jobNotifier.NotifyJobCompletedFireAndForget(info);
 
         _approvalQueue = new ApprovalQueue(
-            approveUrlBuilder: req => $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}");
+            approveUrlBuilder: req => $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}",
+            stateStore: _stateStore);
         _approvalQueue.OnCreated += req =>
         {
             string link = $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}";
@@ -117,6 +123,8 @@ public sealed class McpGatewayHost
             approvalQueue: _approvalQueue);
     }
 
+    public StateStore StateStore => _stateStore;
+    public AdminAuthService AdminAuth => _adminAuth;
     public RuntimeSettings Settings => _settings;
     public EnvironmentProbe EnvProbe => _envProbe;
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
@@ -226,7 +234,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.6.1",
+                version = "1.7.0",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -240,7 +248,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.6.1",
+                version = "1.7.0",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,
@@ -507,6 +515,7 @@ public sealed class McpGatewayHost
         {
             _jobNotifier.Dispose();
             foreach (var up in _upstreams.Values) up.Dispose();
+            _stateStore.Dispose();
         });
 
         return app;
@@ -805,21 +814,201 @@ public sealed class McpGatewayHost
     {
         app.MapGet("/ui", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/ui")) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Content(SettingsUiPage.Html, "text/html; charset=utf-8");
         });
 
+        // --- v1.7.0: Control-Plane Single-Admin Auth API (/api/admin/auth/*) ---
+        app.MapGet("/api/admin/auth/status", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            bool isLoopback = IsDirectLoopbackRequest(ctx);
+            bool requireLogin = _settings.RequireLoginOnLoopback;
+            bool authenticated = TryValidateAdminSession(ctx, out string? username);
+            return Results.Json(new
+            {
+                initialized = _adminAuth.IsInitialized,
+                authenticated,
+                username,
+                isLoopback,
+                requireLoginOnLoopback = requireLogin,
+                authRequired = requireLogin || !isLoopback,
+            });
+        });
+
+        app.MapPost("/api/admin/auth/setup", async (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!ValidateOriginIfPresent(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Forbidden: invalid Origin header." });
+                return;
+            }
+            if (!IsDirectLoopbackRequest(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Initial admin setup must be performed from direct loopback." });
+                return;
+            }
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+            AdminCredentialsRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<AdminCredentialsRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            if (body is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Empty payload" });
+                return;
+            }
+            var (ok, err, token, exp) = _adminAuth.Setup(body.Username, body.Password);
+            if (!ok)
+            {
+                ctx.Response.StatusCode = _adminAuth.IsInitialized ? StatusCodes.Status409Conflict : StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = err });
+                return;
+            }
+            AppendAdminSessionCookie(ctx, token!, exp);
+            await ctx.Response.WriteAsJsonAsync(new { ok = true, username = _adminAuth.GetAdminUsername() });
+        });
+
+        app.MapPost("/api/admin/auth/login", async (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!ValidateOriginIfPresent(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Forbidden: invalid Origin header." });
+                return;
+            }
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+            if (!AllowRate("admin-login", maxRequests: 20, window: TimeSpan.FromMinutes(1)))
+            {
+                ctx.Response.Headers["Retry-After"] = "60";
+                ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "rate_limit_exceeded" });
+                return;
+            }
+            AdminCredentialsRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<AdminCredentialsRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            var (ok, lockedOut, retrySec, err, token, username, exp) = _adminAuth.Login(body?.Username, body?.Password);
+            if (!ok)
+            {
+                if (lockedOut)
+                {
+                    ctx.Response.Headers["Retry-After"] = Math.Max(1, retrySec).ToString();
+                    ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                }
+                else if (!_adminAuth.IsInitialized)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status409Conflict;
+                }
+                else
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                }
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = err });
+                return;
+            }
+            AppendAdminSessionCookie(ctx, token!, exp);
+            await ctx.Response.WriteAsJsonAsync(new { ok = true, username });
+        });
+
+        app.MapPost("/api/admin/auth/logout", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!ValidateOriginIfPresent(ctx))
+            {
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            }
+            string? cookieVal = ctx.Request.Cookies[AdminAuthService.SessionCookieName];
+            _adminAuth.Logout(cookieVal);
+            ctx.Response.Cookies.Delete(AdminAuthService.SessionCookieName, new CookieOptions
+            {
+                Path = "/",
+                HttpOnly = true,
+                SameSite = SameSiteMode.Strict,
+                Secure = IsHttpsRequest(ctx),
+            });
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapPost("/api/admin/auth/password", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+            AdminPasswordChangeRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<AdminPasswordChangeRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            if (body is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Empty payload" });
+                return;
+            }
+            string? curCookie = ctx.Request.Cookies[AdminAuthService.SessionCookieName];
+            var (ok, err, newToken, exp) = _adminAuth.ChangePassword(body.CurrentPassword, body.NewPassword, curCookie);
+            if (!ok)
+            {
+                ctx.Response.StatusCode = !_adminAuth.IsInitialized ? StatusCodes.Status409Conflict : StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = err });
+                return;
+            }
+            AppendAdminSessionCookie(ctx, newToken!, exp);
+            await ctx.Response.WriteAsJsonAsync(new { ok = true });
+        });
+
         app.MapGet("/api/settings", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/settings")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Json(_settings.GetSnapshot());
         });
 
         app.MapPost("/api/settings", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/settings", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -863,7 +1052,7 @@ public sealed class McpGatewayHost
 
         app.MapPost("/api/notify", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/notify", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -940,28 +1129,28 @@ public sealed class McpGatewayHost
 
         app.MapGet("/api/env", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/env")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Json(_envProbe.GetReport());
         });
 
         app.MapPost("/api/env/refresh", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/env/refresh", checkOrigin: true)) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Json(_envProbe.Refresh());
         });
 
         app.MapGet("/api/workers/overview", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/overview")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Json(WorkerModelDiscovery.DiscoverChannels(_settings.WorkerPolicy, GetUpstreamRouteNames()));
         });
 
         app.MapPost("/api/workers/models/refresh", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/models/refresh", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
 
             string? channel = ctx.Request.Query["channel"].FirstOrDefault()?.Trim();
@@ -1025,26 +1214,10 @@ public sealed class McpGatewayHost
             });
         });
 
-        app.MapGet("/api/strategy-cache", (HttpContext ctx) =>
-        {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy-cache")) return Results.Empty;
-            ctx.Response.Headers["Cache-Control"] = "no-store";
-            var profiles = _strategyCache.GetProfiles();
-            return Results.Json(new { count = profiles.Count, profiles });
-        });
-
-        app.MapDelete("/api/strategy-cache", (HttpContext ctx) =>
-        {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy-cache", checkOrigin: true)) return Results.Empty;
-            ctx.Response.Headers["Cache-Control"] = "no-store";
-            int cleared = _strategyCache.Clear();
-            return Results.Json(new { cleared });
-        });
-
         // --- v1.6.0: Endpoint Groups API (/api/groups) ---
         app.MapGet("/api/groups", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             WorkerPolicySettings policy = _settings.WorkerPolicy;
             return Results.Json(new
@@ -1057,9 +1230,76 @@ public sealed class McpGatewayHost
             });
         });
 
+        app.MapGet("/api/groups/export", (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["Content-Disposition"] = "attachment; filename=\"endpoint-groups.json\"";
+            string json = JsonSerializer.Serialize(_settings.EndpointGroups, PrettyJsonOpts);
+            return Results.Content(json, "application/json; charset=utf-8");
+        });
+
+        app.MapPost("/api/groups/import", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            string rawBody;
+            using (var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8))
+            {
+                rawBody = await sr.ReadToEndAsync(ctx.RequestAborted);
+            }
+            try
+            {
+                string payload = rawBody;
+                bool replace = false;
+                if (JsonNode.Parse(rawBody) is JsonObject wrapper && wrapper.ContainsKey("groups"))
+                {
+                    payload = wrapper["groups"]!.ToJsonString();
+                    replace = wrapper["replace"]?.GetValue<bool>() == true;
+                }
+                var imported = JsonSerializer.Deserialize<List<EndpointGroupConfig>>(payload, CaseInsensitiveJsonOpts)
+                    ?? throw new ArgumentException("Groups payload must be a JSON array.");
+                if (imported.Count == 0) throw new ArgumentException("Groups array cannot be empty.");
+
+                List<EndpointGroupConfig> merged;
+                if (replace)
+                {
+                    merged = imported;
+                }
+                else
+                {
+                    merged = _settings.EndpointGroups.ToList();
+                    foreach (var g in imported)
+                    {
+                        if (!EndpointGroupConfig.TryValidatePath(g.Path, out string np, out string? pe))
+                            throw new ArgumentException(pe ?? "Invalid group path");
+                        if (_upstreams.ContainsKey(np))
+                            throw new ArgumentException($"路径 '{np}' 已被上游路由占用");
+                        g.Path = np;
+                        int idx = merged.FindIndex(x => string.Equals(EndpointGroupConfig.NormalizePath(x.Path), np, StringComparison.OrdinalIgnoreCase));
+                        if (idx >= 0) merged[idx] = g;
+                        else merged.Add(g);
+                    }
+                }
+                RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { EndpointGroups = merged }, validateStrict: true);
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, imported = imported.Count, groups = updated.EndpointGroups });
+            }
+            catch (Exception ex) when (ex is ArgumentException or JsonException)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
         app.MapPost("/api/groups", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1117,7 +1357,7 @@ public sealed class McpGatewayHost
 
         app.MapPut("/api/groups/{slug}", async (HttpContext ctx, string slug) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1173,7 +1413,7 @@ public sealed class McpGatewayHost
 
         app.MapDelete("/api/groups/{slug}", (HttpContext ctx, string slug) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups", checkOrigin: true)) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             string normPath = EndpointGroupConfig.NormalizePath(slug);
             if (string.Equals(normPath, "/computer", StringComparison.OrdinalIgnoreCase))
@@ -1193,15 +1433,78 @@ public sealed class McpGatewayHost
         // --- v1.6.0: Custom Named Model Pools API (/api/workers/pools) ---
         app.MapGet("/api/workers/pools", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             var policy = _settings.WorkerPolicy;
             return Results.Json(new { pools = policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers() });
         });
 
+        app.MapGet("/api/workers/pools/export", (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["Content-Disposition"] = "attachment; filename=\"model-pools.json\"";
+            var policy = _settings.WorkerPolicy;
+            string json = JsonSerializer.Serialize(policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers(), PrettyJsonOpts);
+            return Results.Content(json, "application/json; charset=utf-8");
+        });
+
+        app.MapPost("/api/workers/pools/import", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            string rawBody;
+            using (var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8))
+            {
+                rawBody = await sr.ReadToEndAsync(ctx.RequestAborted);
+            }
+            try
+            {
+                string payload = rawBody;
+                bool replace = false;
+                if (JsonNode.Parse(rawBody) is JsonObject wrapper && wrapper.ContainsKey("pools"))
+                {
+                    payload = wrapper["pools"]!.ToJsonString();
+                    replace = wrapper["replace"]?.GetValue<bool>() == true;
+                }
+                var incoming = JsonSerializer.Deserialize<List<PoolUpsertRequest>>(payload, CaseInsensitiveJsonOpts)
+                    ?? throw new ArgumentException("Pools payload must be a JSON array.");
+                if (incoming.Count == 0) throw new ArgumentException("Pools array cannot be empty.");
+
+                WorkerPolicySettings policy = _settings.WorkerPolicy;
+                var tiers = replace ? new List<WorkerTierRoute>() : (policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers()).ToList();
+                int count = 0;
+                foreach (var item in incoming)
+                {
+                    string poolName = (item?.Name ?? string.Empty).Trim().ToLowerInvariant();
+                    if (!IsValidPoolName(poolName))
+                        throw new ArgumentException($"无效模型池名称: '{item?.Name}'");
+                    var route = new WorkerTierRoute(poolName, (item?.Description ?? string.Empty).Trim(), NormalizePoolTargets(item?.Targets));
+                    int idx = tiers.FindIndex(t => string.Equals(t.Name, poolName, StringComparison.OrdinalIgnoreCase));
+                    if (idx >= 0) tiers[idx] = route;
+                    else tiers.Add(route);
+                    count++;
+                }
+                policy.Tiers = tiers;
+                RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { WorkerPolicy = policy }, validateStrict: true);
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, imported = count, pools = updated.WorkerPolicy.Tiers });
+            }
+            catch (Exception ex) when (ex is ArgumentException or JsonException)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
         app.MapPost("/api/workers/pools", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1240,7 +1543,7 @@ public sealed class McpGatewayHost
 
         app.MapPut("/api/workers/pools/{name}", async (HttpContext ctx, string name) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1278,7 +1581,7 @@ public sealed class McpGatewayHost
 
         app.MapDelete("/api/workers/pools/{name}", (HttpContext ctx, string name) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools", checkOrigin: true)) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             string poolName = name.Trim().ToLowerInvariant();
             WorkerPolicySettings policy = _settings.WorkerPolicy;
@@ -1301,7 +1604,7 @@ public sealed class McpGatewayHost
         // --- v1.6.0: StrategyCache v2 Decision Table API (/api/strategy/*) ---
         app.MapGet("/api/strategy", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             string? q = ctx.Request.Query["q"].FirstOrDefault();
             var items = _strategyCache.GetProfileViews(q);
@@ -1316,7 +1619,7 @@ public sealed class McpGatewayHost
 
         app.MapPost("/api/strategy/pin", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/pin", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1358,7 +1661,7 @@ public sealed class McpGatewayHost
 
         app.MapPost("/api/strategy/reset", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/reset", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             StrategyResetRequest? body = null;
             if (HasJsonContentType(ctx))
@@ -1389,7 +1692,7 @@ public sealed class McpGatewayHost
 
         app.MapGet("/api/strategy/export", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/export")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             ctx.Response.Headers["Content-Disposition"] = "attachment; filename=\"strategy-cache.json\"";
             return Results.Content(_strategyCache.ExportJson(), "application/json; charset=utf-8");
@@ -1397,7 +1700,7 @@ public sealed class McpGatewayHost
 
         app.MapPost("/api/strategy/import", async (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/import", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1440,7 +1743,7 @@ public sealed class McpGatewayHost
         // --- v1.6.0: Recent Audit / Block Summary API (/api/audit/recent) ---
         app.MapGet("/api/audit/recent", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/audit/recent")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             int limit = 40;
             if (int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out int parsedLimit))
@@ -1452,7 +1755,7 @@ public sealed class McpGatewayHost
 
         app.MapGet("/api/overview", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/overview")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
 
             var routeStates = BuildRouteStates();
@@ -1464,7 +1767,7 @@ public sealed class McpGatewayHost
                 health = new
                 {
                     status = "ok",
-                    version = "1.6.1",
+                    version = "1.7.0",
                     uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                     listen = _config.Listen,
                     externalUrl = _config.ExternalUrl,
@@ -1485,7 +1788,7 @@ public sealed class McpGatewayHost
 
         app.MapGet("/api/approvals", (HttpContext ctx) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/approvals")) return Results.Empty;
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Json(new
             {
@@ -1495,7 +1798,7 @@ public sealed class McpGatewayHost
 
         app.MapPost("/api/approvals/{id}/decide", async (HttpContext ctx, string id) =>
         {
-            if (!AuthorizeLocalUiOrBearer(ctx, "/api/approvals", checkOrigin: true)) return;
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
             if (!HasJsonContentType(ctx))
             {
@@ -1619,6 +1922,13 @@ public sealed class McpGatewayHost
         PropertyNameCaseInsensitive = true,
     };
 
+    private static readonly JsonSerializerOptions PrettyJsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        WriteIndented = true,
+    };
+
     internal static bool HasJsonContentType(HttpContext ctx)
     {
         string? ct = ctx.Request.ContentType;
@@ -1626,28 +1936,97 @@ public sealed class McpGatewayHost
             && ct.Contains("application/json", StringComparison.OrdinalIgnoreCase);
     }
 
-    private bool AuthorizeLocalUiOrBearer(HttpContext ctx, string routePath, bool checkOrigin = false)
+    internal static bool IsHttpsRequest(HttpContext ctx)
     {
-        if (IsDirectLoopbackRequest(ctx))
+        if (ctx.Request.IsHttps) return true;
+        string? proto = ctx.Request.Headers["X-Forwarded-Proto"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(proto))
         {
-            if (checkOrigin && ctx.Request.Headers.TryGetValue("Origin", out var originVals))
-            {
-                string? origin = originVals.FirstOrDefault()?.Trim();
-                // Fail closed on missing/blank/null/malformed/non-loopback Origin header
-                if (string.IsNullOrWhiteSpace(origin)
-                    || string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase)
-                    || !Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri)
-                    || !IsLoopbackHostName(originUri.Host))
-                {
-                    ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
-                    return false;
-                }
-            }
+            // Support comma-separated proxy chains (take leftmost client-facing proto)
+            string first = proto.Split(',')[0].Trim();
+            return string.Equals(first, "https", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    private void AppendAdminSessionCookie(HttpContext ctx, string token, DateTimeOffset expiresAt)
+    {
+        ctx.Response.Cookies.Append(AdminAuthService.SessionCookieName, token, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = IsHttpsRequest(ctx),
+            Path = "/",
+            Expires = expiresAt,
+            MaxAge = AdminAuthService.SessionTtl,
+        });
+    }
+
+    private bool TryValidateAdminSession(HttpContext ctx, out string? username)
+    {
+        username = null;
+        string? cookieVal = ctx.Request.Cookies[AdminAuthService.SessionCookieName];
+        return !string.IsNullOrWhiteSpace(cookieVal) && _adminAuth.ValidateSession(cookieVal, out username);
+    }
+
+    private bool ValidateOriginIfPresent(HttpContext ctx)
+    {
+        if (!ctx.Request.Headers.TryGetValue("Origin", out var originVals))
+        {
+            return true;
+        }
+        string? origin = originVals.FirstOrDefault()?.Trim();
+        // Fail closed on missing/blank/null/malformed/cross-origin Origin header
+        if (string.IsNullOrWhiteSpace(origin)
+            || string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase)
+            || !Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri))
+        {
+            return false;
+        }
+
+        string reqHost = ctx.Request.Host.Host ?? string.Empty;
+        if (string.Equals(originUri.Host, reqHost, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (IsDirectLoopbackRequest(ctx) && IsLoopbackHostName(originUri.Host))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Control-plane authorization (strictly separated from data-plane MCP Bearer/OAuth tokens).
+    /// MCP Bearer/OAuth tokens MUST NEVER authorize control-plane access.
+    /// </summary>
+    private bool AuthorizeControlPlane(HttpContext ctx, bool checkOrigin = false)
+    {
+        if (checkOrigin && !ValidateOriginIfPresent(ctx))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return false;
+        }
+
+        if (TryValidateAdminSession(ctx, out _))
+        {
             return true;
         }
 
-        // Non-loopback or reverse-proxied requests MUST carry a valid Bearer token
-        return AuthorizeOrChallenge(ctx, routePath);
+        if (IsDirectLoopbackRequest(ctx) && !_settings.RequireLoginOnLoopback)
+        {
+            return true;
+        }
+
+        ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        ctx.Response.WriteAsync(
+            JsonSerializer.Serialize(new
+            {
+                error = "admin_auth_required",
+                initialized = _adminAuth.IsInitialized,
+            })).GetAwaiter().GetResult();
+        return false;
     }
 
     private bool AuthorizeOrChallenge(HttpContext ctx, string routePath)
@@ -1802,6 +2181,43 @@ public sealed class McpGatewayHost
 
     private object ReadRecentAuditSummary(int limit)
     {
+        // Primary source: SQLite WAL audit_events table
+        try
+        {
+            var rows = _stateStore.ReadRecentAuditEvents(limit * 2);
+            if (rows.Count > 0)
+            {
+                var dbItems = new List<object>();
+                int dbErrors = 0;
+                int dbBlocked = 0;
+                foreach (var row in rows)
+                {
+                    bool ok = row.Ok != false;
+                    string? err = row.Error is null ? null : Core.AuditLogger.RedactSensitiveText(row.Error);
+                    if (!ok) dbErrors++;
+                    if (!ok && err is not null && (err.Contains("ERR_", StringComparison.OrdinalIgnoreCase) || err.Contains("BLOCKED", StringComparison.OrdinalIgnoreCase) || err.Contains("PAUSED", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        dbBlocked++;
+                    }
+                    if (dbItems.Count < limit)
+                    {
+                        dbItems.Add(new
+                        {
+                            ts = row.Ts,
+                            tool = row.Tool,
+                            tier = row.Tier,
+                            origin = row.Origin,
+                            ok,
+                            elapsedMs = row.ElapsedMs ?? 0,
+                            error = err,
+                        });
+                    }
+                }
+                return new { total = dbItems.Count, errors = dbErrors, blocked = dbBlocked, items = dbItems };
+            }
+        }
+        catch { }
+
         string? logPath = _config.AuditLogPath;
         if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath))
         {
@@ -1906,5 +2322,17 @@ public sealed class McpGatewayHost
         public string? ChannelId { get; set; }
         public string? Event { get; set; }
         public Dictionary<string, string>? Vars { get; set; }
+    }
+
+    private sealed class AdminCredentialsRequest
+    {
+        public string? Username { get; set; }
+        public string? Password { get; set; }
+    }
+
+    private sealed class AdminPasswordChangeRequest
+    {
+        public string? CurrentPassword { get; set; }
+        public string? NewPassword { get; set; }
     }
 }

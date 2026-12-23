@@ -70,6 +70,18 @@ public sealed class StdioUpstreamHost : IMcpUpstream
 
             foreach (string arg in _config.Args) psi.ArgumentList.Add(arg);
 
+            // Scrub gateway secret environment variables so child upstreams never inherit them
+            foreach (string secretKey in new[]
+            {
+                "COMPUTER_MCP_GATEWAY_PASSWORD",
+                "MCP_PROXY_PASSWORD",
+                "COMPUTER_MCP_STATIC_TOKEN",
+                "COMPUTER_MCP_ADMIN_PASSWORD",
+            })
+            {
+                psi.Environment.Remove(secretKey);
+            }
+
             // Properly forward configured env vars to child process
             if (_config.Env is not null)
             {
@@ -112,7 +124,7 @@ public sealed class StdioUpstreamHost : IMcpUpstream
                 {
                     ["protocolVersion"] = "2025-03-26",
                     ["capabilities"] = new JsonObject(),
-                    ["clientInfo"] = new JsonObject { ["name"] = "computer-mcp-gateway", ["version"] = "1.5.0" },
+                    ["clientInfo"] = new JsonObject { ["name"] = "computer-mcp-gateway", ["version"] = "1.7.0" },
                 }
             };
             await SendInternalAsync(initReq, timeoutMs: 20_000, ct);
@@ -158,7 +170,7 @@ public sealed class StdioUpstreamHost : IMcpUpstream
                 {
                     ["protocolVersion"] = reqVer,
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                    ["serverInfo"] = new JsonObject { ["name"] = Id, ["version"] = "1.5.0" },
+                    ["serverInfo"] = new JsonObject { ["name"] = Id, ["version"] = "1.7.0" },
                 }
             } : null;
         }

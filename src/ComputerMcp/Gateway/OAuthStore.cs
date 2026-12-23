@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using ComputerMcp.Core;
 
 namespace ComputerMcp.Gateway;
 
@@ -12,7 +17,7 @@ public sealed record OAuthClientRecord(
     DateTimeOffset CreatedAt);
 
 public sealed record AuthCodeRecord(
-    string Code,
+    string CodeHash,
     string ClientId,
     string RedirectUri,
     string CodeChallenge,
@@ -23,7 +28,8 @@ public sealed record StoredTokenRecord(
     string RefreshTokenHash,
     string ClientId,
     DateTimeOffset AccessExpiresAt,
-    DateTimeOffset RefreshExpiresAt);
+    DateTimeOffset RefreshExpiresAt,
+    string FamilyId = "");
 
 public sealed record IssuedTokenPair(
     string AccessToken,
@@ -42,31 +48,65 @@ internal sealed class PersistedOAuthState
 public sealed class OAuthStore
 {
     public const int MaxRegisteredClients = 50;
+    public const int MaxPendingAuthCodes = 500;
+    public static readonly TimeSpan AuthCodeTtl = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan AccessTokenTtl = TimeSpan.FromHours(24);
+    public static readonly TimeSpan RefreshTokenTtl = TimeSpan.FromDays(90);
+
+    private static readonly Regex Base64UrlChallengeRegex = new(@"^[A-Za-z0-9\-_]{43,128}$", RegexOptions.Compiled);
+    private static readonly Regex PkceVerifierRegex = new(@"^[A-Za-z0-9\-._~]{43,128}$", RegexOptions.Compiled);
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
     private readonly object _persistLock = new();
-    private readonly string _stateFilePath;
+    private readonly object _tokenGate = new();
+    private readonly string? _stateFilePath;
+    private readonly StateStore? _stateStore;
     private readonly string? _password;
     private readonly string? _staticBearerToken;
+    private readonly Func<DateTimeOffset> _utcNow;
 
     private readonly ConcurrentDictionary<string, OAuthClientRecord> _clients = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, AuthCodeRecord> _codes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AuthCodeRecord> _codesByHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, StoredTokenRecord> _tokensByAccessHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _refreshHashToAccessHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string FamilyId, DateTimeOffset ExpiresAt)> _usedRefreshHashes = new(StringComparer.Ordinal);
 
-    public OAuthStore(string dataDir, string? password, string? staticBearerToken = null)
+    public OAuthStore(
+        string dataDir,
+        string? password,
+        string? staticBearerToken = null,
+        StateStore? stateStore = null,
+        Func<DateTimeOffset>? utcNow = null)
     {
-        string fullDataDir = Path.GetFullPath(dataDir);
-        Directory.CreateDirectory(fullDataDir);
-        _stateFilePath = Path.Combine(fullDataDir, "oauth-state.json");
+        _stateStore = stateStore;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         _password = password;
         _staticBearerToken = staticBearerToken;
-        LoadFromDisk();
+
+        if (_stateStore is not null)
+        {
+            _stateFilePath = null;
+            LoadFromStateStore();
+        }
+        else
+        {
+            string fullDataDir = Path.GetFullPath(dataDir);
+            Directory.CreateDirectory(fullDataDir);
+            _stateFilePath = Path.Combine(fullDataDir, "oauth-state.json");
+            LoadFromDisk();
+        }
     }
 
     public int RegisteredClientCount => _clients.Count;
-    public int ActiveTokenCount => _tokensByAccessHash.Values.Count(t => t.AccessExpiresAt > DateTimeOffset.UtcNow);
+    public int ActiveTokenCount
+    {
+        get
+        {
+            var now = _utcNow();
+            return _tokensByAccessHash.Values.Count(t => t.AccessExpiresAt > now);
+        }
+    }
     public bool PasswordConfigured => !string.IsNullOrWhiteSpace(_password);
 
     public bool VerifyPassword(string? input)
@@ -81,11 +121,16 @@ public sealed class OAuthStore
     {
         if (string.IsNullOrWhiteSpace(rawUri)) return false;
         if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? uri)) return false;
+        // OAuth 2.1 / RFC 6749 §3.1.2: forbid fragments and embedded credentials
+        if (!string.IsNullOrEmpty(uri.Fragment)) return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+
         if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) return true;
         if (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
             (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
              uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-             uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase)))
+             uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
+             uri.Host.Equals("[::1]", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }
@@ -99,7 +144,7 @@ public sealed class OAuthStore
             return (null, "client_registration_limit_reached");
         }
 
-        if (redirectUris.Count == 0 || redirectUris.Any(u => !IsValidRedirectUri(u)))
+        if (redirectUris is null || redirectUris.Count == 0 || redirectUris.Any(u => !IsValidRedirectUri(u)))
         {
             return (null, "invalid_redirect_uri");
         }
@@ -109,9 +154,9 @@ public sealed class OAuthStore
             ClientId: clientId,
             ClientName: string.IsNullOrWhiteSpace(clientName) ? "MCP Client" : clientName.Trim(),
             RedirectUris: redirectUris.Distinct(StringComparer.Ordinal).ToList(),
-            CreatedAt: DateTimeOffset.UtcNow);
+            CreatedAt: _utcNow());
         _clients[clientId] = record;
-        SaveToDisk();
+        PersistClient(record);
         return (record, null);
     }
 
@@ -124,21 +169,39 @@ public sealed class OAuthStore
 
     public static bool IsValidPkceChallenge(string? challenge, string? method)
     {
-        if (string.IsNullOrWhiteSpace(challenge) || challenge.Length < 43 || challenge.Length > 128) return false;
+        if (string.IsNullOrWhiteSpace(challenge) || !Base64UrlChallengeRegex.IsMatch(challenge)) return false;
         return string.Equals(method, "S256", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool IsValidPkceVerifier(string? verifier) =>
+        !string.IsNullOrWhiteSpace(verifier) && PkceVerifierRegex.IsMatch(verifier);
+
     public string IssueAuthorizationCode(string clientId, string redirectUri, string codeChallenge)
     {
-        PruneExpiredCodes();
-        string code = GenerateRandomUrlToken(24);
-        _codes[code] = new AuthCodeRecord(
-            Code: code,
+        var now = _utcNow();
+        PruneExpiredCodes(now);
+
+        if (_codesByHash.Count >= MaxPendingAuthCodes)
+        {
+            foreach (var old in _codesByHash.OrderBy(kv => kv.Value.ExpiresAt).Take(_codesByHash.Count - MaxPendingAuthCodes + 1))
+            {
+                _codesByHash.TryRemove(old.Key, out _);
+            }
+        }
+
+        string rawCode = GenerateRandomUrlToken(24);
+        string codeHash = HashToken(rawCode);
+        var record = new AuthCodeRecord(
+            CodeHash: codeHash,
             ClientId: clientId,
             RedirectUri: redirectUri,
             CodeChallenge: codeChallenge,
-            ExpiresAt: DateTimeOffset.UtcNow.AddMinutes(5));
-        return code;
+            ExpiresAt: now.Add(AuthCodeTtl));
+
+        _codesByHash[codeHash] = record;
+        _stateStore?.InsertAuthCode(new OAuthAuthCodeDbRow(
+            record.CodeHash, record.ClientId, record.RedirectUri, record.CodeChallenge, record.ExpiresAt));
+        return rawCode;
     }
 
     public (IssuedTokenPair? Token, string? Error) ExchangeAuthorizationCode(
@@ -147,10 +210,31 @@ public sealed class OAuthStore
         string? redirectUri,
         string? codeVerifier)
     {
-        if (!_codes.TryRemove(code, out var record))
+        if (string.IsNullOrWhiteSpace(code))
             return (null, "invalid_grant");
 
-        if (record.ExpiresAt < DateTimeOffset.UtcNow)
+        string codeHash = HashToken(code);
+        AuthCodeRecord? record = null;
+
+        // Single-use guarantee: ALWAYS consume atomically regardless of subsequent validation outcome.
+        if (_stateStore is not null)
+        {
+            var dbRow = _stateStore.ConsumeAuthCode(codeHash);
+            _codesByHash.TryRemove(codeHash, out _);
+            if (dbRow is not null)
+            {
+                record = new AuthCodeRecord(dbRow.CodeHash, dbRow.ClientId, dbRow.RedirectUri, dbRow.CodeChallenge, dbRow.ExpiresAt);
+            }
+        }
+        else if (_codesByHash.TryRemove(codeHash, out var memRec))
+        {
+            record = memRec;
+        }
+
+        if (record is null)
+            return (null, "invalid_grant");
+
+        if (record.ExpiresAt <= _utcNow())
             return (null, "invalid_grant");
 
         if (string.IsNullOrWhiteSpace(clientId) || !string.Equals(record.ClientId, clientId, StringComparison.Ordinal))
@@ -160,19 +244,19 @@ public sealed class OAuthStore
             return (null, "invalid_grant");
 
         // Mandatory OAuth 2.1 PKCE S256 verification
-        if (string.IsNullOrWhiteSpace(codeVerifier))
+        if (!IsValidPkceVerifier(codeVerifier))
             return (null, "invalid_grant");
 
-        string computed = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier)));
-        if (!CryptographicOperations.FixedTimeEquals(
-                Encoding.ASCII.GetBytes(record.CodeChallenge),
-                Encoding.ASCII.GetBytes(computed)))
+        string computed = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier!)));
+        if (!FixedTimeEqualsUtf8(record.CodeChallenge, computed))
+            return (null, "invalid_grant");
+
+        lock (_tokenGate)
         {
-            return (null, "invalid_grant");
+            string familyId = "fam_" + GenerateRandomUrlToken(12);
+            var token = CreateAndStoreTokenUnsafe(record.ClientId, familyId);
+            return (token, null);
         }
-
-        var token = CreateAndStoreToken(record.ClientId);
-        return (token, null);
     }
 
     public (IssuedTokenPair? Token, string? Error) RefreshAccessToken(string refreshToken)
@@ -180,24 +264,120 @@ public sealed class OAuthStore
         if (string.IsNullOrWhiteSpace(refreshToken)) return (null, "invalid_grant");
 
         string refreshHash = HashToken(refreshToken);
-        if (!_refreshHashToAccessHash.TryGetValue(refreshHash, out string? oldAccessHash))
-            return (null, "invalid_grant");
+        var now = _utcNow();
 
-        if (!_tokensByAccessHash.TryGetValue(oldAccessHash, out var existing))
-            return (null, "invalid_grant");
-
-        if (existing.RefreshExpiresAt < DateTimeOffset.UtcNow)
+        lock (_tokenGate)
         {
+            PruneExpiredTokensUnsafe(now);
+
+            // Reuse detection: if an already-rotated refresh token is replayed, revoke the entire token family!
+            string? reusedFamily = null;
+            if (_usedRefreshHashes.TryGetValue(refreshHash, out var usedEntry) && usedEntry.ExpiresAt > now)
+            {
+                reusedFamily = usedEntry.FamilyId;
+            }
+            else if (_stateStore is not null)
+            {
+                reusedFamily = _stateStore.FindUsedRefreshTokenFamily(refreshHash, now);
+            }
+
+            if (!string.IsNullOrEmpty(reusedFamily))
+            {
+                RevokeTokenFamilyUnsafe(reusedFamily);
+                return (null, "invalid_grant");
+            }
+
+            if (!_refreshHashToAccessHash.TryGetValue(refreshHash, out string? oldAccessHash))
+                return (null, "invalid_grant");
+
+            if (!_tokensByAccessHash.TryGetValue(oldAccessHash, out var existing))
+                return (null, "invalid_grant");
+
+            if (existing.RefreshExpiresAt <= now)
+            {
+                _tokensByAccessHash.TryRemove(oldAccessHash, out _);
+                _refreshHashToAccessHash.TryRemove(refreshHash, out _);
+                if (_stateStore is not null) _stateStore.DeleteOAuthToken(oldAccessHash);
+                else SaveToDisk();
+                return (null, "invalid_grant");
+            }
+
+            string familyId = string.IsNullOrWhiteSpace(existing.FamilyId)
+                ? "fam_" + GenerateRandomUrlToken(12)
+                : existing.FamilyId;
+
             _tokensByAccessHash.TryRemove(oldAccessHash, out _);
             _refreshHashToAccessHash.TryRemove(refreshHash, out _);
-            SaveToDisk();
-            return (null, "invalid_grant");
-        }
+            _usedRefreshHashes[refreshHash] = (familyId, existing.RefreshExpiresAt);
 
-        _tokensByAccessHash.TryRemove(oldAccessHash, out _);
-        _refreshHashToAccessHash.TryRemove(refreshHash, out _);
-        var fresh = CreateAndStoreToken(existing.ClientId);
-        return (fresh, null);
+            var (pair, stored) = BuildTokenPair(existing.ClientId, familyId, now);
+            _tokensByAccessHash[stored.AccessTokenHash] = stored;
+            _refreshHashToAccessHash[stored.RefreshTokenHash] = stored.AccessTokenHash;
+
+            if (_stateStore is not null)
+            {
+                _stateStore.RotateOAuthToken(
+                    oldAccessHash,
+                    refreshHash,
+                    familyId,
+                    existing.RefreshExpiresAt,
+                    new OAuthTokenDbRow(stored.AccessTokenHash, stored.RefreshTokenHash, stored.ClientId, stored.FamilyId, stored.AccessExpiresAt, stored.RefreshExpiresAt));
+            }
+            else
+            {
+                SaveToDisk();
+            }
+
+            return (pair, null);
+        }
+    }
+
+    public bool RevokeRefreshToken(string? refreshToken)
+    {
+        if (string.IsNullOrWhiteSpace(refreshToken)) return false;
+        string refreshHash = HashToken(refreshToken);
+
+        lock (_tokenGate)
+        {
+            if (!_refreshHashToAccessHash.TryRemove(refreshHash, out string? accessHash))
+                return false;
+
+            if (_tokensByAccessHash.TryRemove(accessHash, out var existing))
+            {
+                string familyId = string.IsNullOrWhiteSpace(existing.FamilyId) ? "fam_" + refreshHash[..12] : existing.FamilyId;
+                _usedRefreshHashes[refreshHash] = (familyId, existing.RefreshExpiresAt);
+                if (_stateStore is not null) _stateStore.DeleteOAuthToken(accessHash);
+                else SaveToDisk();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public int RevokeAllTokensForClient(string clientId)
+    {
+        if (string.IsNullOrWhiteSpace(clientId)) return 0;
+        lock (_tokenGate)
+        {
+            int removed = 0;
+            foreach (var kv in _tokensByAccessHash.Where(kv => string.Equals(kv.Value.ClientId, clientId, StringComparison.Ordinal)).ToList())
+            {
+                if (_tokensByAccessHash.TryRemove(kv.Key, out var rec))
+                {
+                    _refreshHashToAccessHash.TryRemove(rec.RefreshTokenHash, out _);
+                    removed++;
+                }
+            }
+            if (_stateStore is not null)
+            {
+                _stateStore.DeleteOAuthTokensByClient(clientId);
+            }
+            else if (removed > 0)
+            {
+                SaveToDisk();
+            }
+            return removed;
+        }
     }
 
     public bool ValidateBearerToken(string? authorizationHeader)
@@ -219,59 +399,153 @@ public sealed class OAuthStore
         string accessHash = HashToken(token);
         if (_tokensByAccessHash.TryGetValue(accessHash, out var record))
         {
-            return record.AccessExpiresAt > DateTimeOffset.UtcNow;
+            return record.AccessExpiresAt > _utcNow();
         }
 
         return false;
     }
 
-    private IssuedTokenPair CreateAndStoreToken(string clientId)
+    private IssuedTokenPair CreateAndStoreTokenUnsafe(string clientId, string familyId)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _utcNow();
+        var (pair, stored) = BuildTokenPair(clientId, familyId, now);
+        _tokensByAccessHash[stored.AccessTokenHash] = stored;
+        _refreshHashToAccessHash[stored.RefreshTokenHash] = stored.AccessTokenHash;
+
+        if (_stateStore is not null)
+        {
+            _stateStore.UpsertOAuthToken(new OAuthTokenDbRow(
+                stored.AccessTokenHash, stored.RefreshTokenHash, stored.ClientId, stored.FamilyId,
+                stored.AccessExpiresAt, stored.RefreshExpiresAt));
+        }
+        else
+        {
+            SaveToDisk();
+        }
+
+        return pair;
+    }
+
+    private static (IssuedTokenPair Pair, StoredTokenRecord Stored) BuildTokenPair(string clientId, string familyId, DateTimeOffset now)
+    {
         string rawAccess = "at_" + GenerateRandomUrlToken(32);
         string rawRefresh = "rt_" + GenerateRandomUrlToken(32);
         string accessHash = HashToken(rawAccess);
         string refreshHash = HashToken(rawRefresh);
+        var accessExp = now.Add(AccessTokenTtl);
+        var refreshExp = now.Add(RefreshTokenTtl);
 
         var stored = new StoredTokenRecord(
             AccessTokenHash: accessHash,
             RefreshTokenHash: refreshHash,
             ClientId: clientId,
-            AccessExpiresAt: now.AddHours(24),
-            RefreshExpiresAt: now.AddDays(90));
+            AccessExpiresAt: accessExp,
+            RefreshExpiresAt: refreshExp,
+            FamilyId: familyId);
 
-        _tokensByAccessHash[accessHash] = stored;
-        _refreshHashToAccessHash[refreshHash] = accessHash;
-        SaveToDisk();
-
-        return new IssuedTokenPair(rawAccess, rawRefresh, clientId, stored.AccessExpiresAt, stored.RefreshExpiresAt);
+        return (new IssuedTokenPair(rawAccess, rawRefresh, clientId, accessExp, refreshExp), stored);
     }
 
-    private void PruneExpiredCodes()
+    private void RevokeTokenFamilyUnsafe(string familyId)
     {
-        var now = DateTimeOffset.UtcNow;
-        foreach (var kv in _codes)
+        bool changed = false;
+        foreach (var kv in _tokensByAccessHash.Where(kv => string.Equals(kv.Value.FamilyId, familyId, StringComparison.Ordinal)).ToList())
         {
-            if (kv.Value.ExpiresAt < now) _codes.TryRemove(kv.Key, out _);
+            if (_tokensByAccessHash.TryRemove(kv.Key, out var rec))
+            {
+                _refreshHashToAccessHash.TryRemove(rec.RefreshTokenHash, out _);
+                changed = true;
+            }
+        }
+        if (_stateStore is not null)
+        {
+            _stateStore.DeleteOAuthTokensByFamily(familyId);
+        }
+        else if (changed)
+        {
+            SaveToDisk();
+        }
+    }
+
+    private void PruneExpiredCodes(DateTimeOffset now)
+    {
+        foreach (var kv in _codesByHash)
+        {
+            if (kv.Value.ExpiresAt <= now) _codesByHash.TryRemove(kv.Key, out _);
+        }
+        _stateStore?.PruneExpiredOAuth(now);
+    }
+
+    private void PruneExpiredTokensUnsafe(DateTimeOffset now)
+    {
+        foreach (var kv in _tokensByAccessHash)
+        {
+            if (kv.Value.RefreshExpiresAt <= now && _tokensByAccessHash.TryRemove(kv.Key, out var rec))
+            {
+                _refreshHashToAccessHash.TryRemove(rec.RefreshTokenHash, out _);
+            }
+        }
+        foreach (var kv in _usedRefreshHashes)
+        {
+            if (kv.Value.ExpiresAt <= now) _usedRefreshHashes.TryRemove(kv.Key, out _);
+        }
+    }
+
+    private void LoadFromStateStore()
+    {
+        try
+        {
+            var now = _utcNow();
+            _stateStore!.PruneExpiredOAuth(now);
+            foreach (var c in _stateStore.LoadOAuthClients())
+            {
+                _clients[c.ClientId] = new OAuthClientRecord(c.ClientId, c.ClientName, c.RedirectUris, c.CreatedAt);
+            }
+            foreach (var t in _stateStore.LoadActiveOAuthTokens(now))
+            {
+                _tokensByAccessHash[t.AccessTokenHash] = new StoredTokenRecord(
+                    t.AccessTokenHash, t.RefreshTokenHash, t.ClientId, t.AccessExpiresAt, t.RefreshExpiresAt, t.FamilyId);
+                _refreshHashToAccessHash[t.RefreshTokenHash] = t.AccessTokenHash;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[OAuthStore] Failed to load OAuth state from SQLite: {ex.Message}");
+        }
+    }
+
+    private void PersistClient(OAuthClientRecord record)
+    {
+        if (_stateStore is not null)
+        {
+            _stateStore.UpsertOAuthClient(new OAuthClientDbRow(
+                record.ClientId, record.ClientName, record.RedirectUris, record.CreatedAt));
+        }
+        else
+        {
+            SaveToDisk();
         }
     }
 
     private void LoadFromDisk()
     {
-        if (!File.Exists(_stateFilePath)) return;
+        if (string.IsNullOrWhiteSpace(_stateFilePath) || !File.Exists(_stateFilePath)) return;
         try
         {
             string json = File.ReadAllText(_stateFilePath, Utf8NoBom);
             var state = JsonSerializer.Deserialize<PersistedOAuthState>(json);
             if (state is null) return;
 
-            var now = DateTimeOffset.UtcNow;
+            var now = _utcNow();
             foreach (var kv in state.Clients) _clients[kv.Key] = kv.Value;
             foreach (var kv in state.TokensByAccessHash)
             {
                 if (kv.Value.RefreshExpiresAt > now)
                 {
-                    _tokensByAccessHash[kv.Key] = kv.Value;
+                    string fam = string.IsNullOrWhiteSpace(kv.Value.FamilyId)
+                        ? "fam_" + kv.Key[..Math.Min(12, kv.Key.Length)].ToLowerInvariant()
+                        : kv.Value.FamilyId;
+                    _tokensByAccessHash[kv.Key] = kv.Value with { FamilyId = fam };
                     _refreshHashToAccessHash[kv.Value.RefreshTokenHash] = kv.Key;
                 }
             }
@@ -284,6 +558,7 @@ public sealed class OAuthStore
 
     private void SaveToDisk()
     {
+        if (string.IsNullOrWhiteSpace(_stateFilePath)) return;
         try
         {
             var snapshot = new PersistedOAuthState
@@ -313,6 +588,13 @@ public sealed class OAuthStore
     {
         byte[] bytes = RandomNumberGenerator.GetBytes(numBytes);
         return Base64UrlEncode(bytes);
+    }
+
+    private static bool FixedTimeEqualsUtf8(string a, string b)
+    {
+        byte[] ba = Utf8NoBom.GetBytes(a);
+        byte[] bb = Utf8NoBom.GetBytes(b);
+        return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
     }
 
     private static string Base64UrlEncode(byte[] bytes) =>

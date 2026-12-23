@@ -363,7 +363,7 @@ public sealed class Phase5UiAndProbeTests : IDisposable
                 new StringContent("{\"defaultShell\":\"invalid_sh\"}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.BadRequest, badSettings.StatusCode);
 
-            // 3. Direct loopback /api/env, /api/overview, and /api/strategy-cache (GET + DELETE)
+            // 3. Direct loopback /api/env, /api/overview, and /api/strategy (GET + POST /api/strategy/reset)
             var envJson = JsonNode.Parse(await client.GetStringAsync("/api/env"))!.AsObject();
             Assert.NotNull(envJson["shells"]);
             Assert.NotNull(envJson["clis"]);
@@ -373,12 +373,19 @@ public sealed class Phase5UiAndProbeTests : IDisposable
             Assert.NotNull(ovJson["health"]!["routes"]);
             Assert.NotNull(ovJson["tokens"]!["totals"]);
 
-            var scBefore = JsonNode.Parse(await client.GetStringAsync("/api/strategy-cache"))!.AsObject();
+            var scBefore = JsonNode.Parse(await client.GetStringAsync("/api/strategy"))!.AsObject();
             Assert.Equal(1, scBefore["count"]!.GetValue<int>());
 
-            var delResp = await client.DeleteAsync("/api/strategy-cache");
-            Assert.Equal(HttpStatusCode.OK, delResp.StatusCode);
+            var resetResp = await client.PostAsync("/api/strategy/reset",
+                new StringContent("{\"all\":true}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, resetResp.StatusCode);
             Assert.Equal(0, host.StrategyCache.ProfileCount);
+
+            // Deprecated /api/strategy-cache endpoints must be removed (404/405)
+            var legacyGet = await client.GetAsync("/api/strategy-cache");
+            Assert.Equal(HttpStatusCode.NotFound, legacyGet.StatusCode);
+            var legacyDel = await client.DeleteAsync("/api/strategy-cache");
+            Assert.True(legacyDel.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
 
             // 4. Reverse-proxy headers MUST block unauthenticated access even from loopback IP
             foreach (string hdr in new[] { "X-Forwarded-For", "X-Real-IP", "Forwarded" })
@@ -389,12 +396,13 @@ public sealed class Phase5UiAndProbeTests : IDisposable
                 Assert.Equal(HttpStatusCode.Unauthorized, proxiedResp.StatusCode);
             }
 
-            // 5. Public Host header (matching ExternalUrl) MUST require Bearer auth
+            // 5. Public Host header GET /ui serves login-capable static HTML; control-plane /api/settings requires admin session
             using (var pubReq = new HttpRequestMessage(HttpMethod.Get, "/ui"))
             {
                 pubReq.Headers.Host = "gateway.example.test";
-                var pubUnauth = await client.SendAsync(pubReq);
-                Assert.Equal(HttpStatusCode.Unauthorized, pubUnauth.StatusCode);
+                var pubUi = await client.SendAsync(pubReq);
+                Assert.Equal(HttpStatusCode.OK, pubUi.StatusCode);
+                Assert.Contains("authOverlay", await pubUi.Content.ReadAsStringAsync());
             }
 
             // 6. Cross-origin loopback POST rejected with 403
@@ -408,12 +416,28 @@ public sealed class Phase5UiAndProbeTests : IDisposable
                 Assert.Equal(HttpStatusCode.Forbidden, csrfResp.StatusCode);
             }
 
-            // 7. Proxied / public Host WITH valid Bearer token succeeds
+            // 7. Data-plane MCP Bearer token MUST NEVER authorize control-plane /api/settings (strict auth separation)
+            using (var bearerOnAdminReq = new HttpRequestMessage(HttpMethod.Get, "/api/settings"))
+            {
+                bearerOnAdminReq.Headers.Host = "gateway.example.test";
+                bearerOnAdminReq.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.10");
+                bearerOnAdminReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+                var bearerOnAdminResp = await client.SendAsync(bearerOnAdminReq);
+                Assert.Equal(HttpStatusCode.Unauthorized, bearerOnAdminResp.StatusCode);
+            }
+
+            // 8. Admin session cookie (from /api/admin/auth/setup) authorizes proxied /api/settings
+            var setupResp = await client.PostAsync("/api/admin/auth/setup",
+                new StringContent("{\"username\":\"admin\",\"password\":\"StrongAdmin!234\"}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, setupResp.StatusCode);
+            string setCookie = setupResp.Headers.GetValues("Set-Cookie").First();
+            string cookiePair = setCookie.Split(';')[0];
+
             using (var authedReq = new HttpRequestMessage(HttpMethod.Get, "/api/settings"))
             {
                 authedReq.Headers.Host = "gateway.example.test";
                 authedReq.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.10");
-                authedReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+                authedReq.Headers.TryAddWithoutValidation("Cookie", cookiePair);
                 var authedResp = await client.SendAsync(authedReq);
                 Assert.Equal(HttpStatusCode.OK, authedResp.StatusCode);
             }

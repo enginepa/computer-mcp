@@ -174,12 +174,30 @@ public sealed class Phase2GatewayTests : IDisposable
             string freshRefresh = refreshJson["refresh_token"]!.GetValue<string>();
             Assert.NotEqual(accessToken, freshAccess);
 
-            // Verify oauth-state.json stores only SHA-256 hashes, never plaintext tokens
-            string stateFile = File.ReadAllText(Path.Combine(dataDir, "oauth-state.json"), Encoding.UTF8);
-            Assert.DoesNotContain(accessToken, stateFile);
-            Assert.DoesNotContain(refreshToken, stateFile);
-            Assert.DoesNotContain(freshAccess, stateFile);
-            Assert.DoesNotContain(freshRefresh, stateFile);
+            // Verify SQLite computermcp.db stores only SHA-256 hashes, never plaintext tokens or auth codes
+            string dbPath = Path.Combine(dataDir, "computermcp.db");
+            Assert.True(File.Exists(dbPath));
+            using (var checkConn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath};Mode=ReadOnly;Pooling=false"))
+            {
+                checkConn.Open();
+                using var cmd = checkConn.CreateCommand();
+                cmd.CommandText = "SELECT access_token_hash, refresh_token_hash FROM oauth_tokens;";
+                using var reader = cmd.ExecuteReader();
+                var dumped = new StringBuilder();
+                while (reader.Read())
+                {
+                    dumped.AppendLine(reader.GetString(0));
+                    dumped.AppendLine(reader.GetString(1));
+                }
+                string dump = dumped.ToString();
+                Assert.Contains(OAuthStore.HashToken(freshAccess), dump);
+                Assert.Contains(OAuthStore.HashToken(freshRefresh), dump);
+                Assert.DoesNotContain(accessToken, dump);
+                Assert.DoesNotContain(refreshToken, dump);
+                Assert.DoesNotContain(freshAccess, dump);
+                Assert.DoesNotContain(freshRefresh, dump);
+                Assert.DoesNotContain(code, dump);
+            }
 
             // 8. Authenticated /health, /state, and MCP POST /computer
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", freshAccess);

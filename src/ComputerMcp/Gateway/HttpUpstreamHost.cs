@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -21,10 +25,25 @@ public interface IMcpUpstream : IDisposable
 public sealed class HttpUpstreamHost : IMcpUpstream
 {
     private const int MaxResponseChars = 24_000;
+    public const int MaxRawResponseBytes = 4 * 1024 * 1024; // 4 MB hard cap
+    public const int DefaultTimeoutSeconds = 60;
+    public const int MaxTimeoutSeconds = 120;
+    private const int MaxSessionIdLength = 256;
+
+    private static readonly HashSet<string> BlockedMetadataHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "metadata.google.internal",
+        "metadata.goog",
+        "fd00:ec2::254",
+    };
 
     private readonly ExternalRouteConfig _config;
     private readonly AuditLogger _auditLogger;
     private readonly HttpClient _http;
+    private readonly TimeSpan _requestTimeout;
+    private readonly int _maxRawResponseBytes;
     private readonly object _tokenLock = new();
 
     private string? _cachedToken;
@@ -39,21 +58,94 @@ public sealed class HttpUpstreamHost : IMcpUpstream
     public DateTimeOffset? LastActivityUtc { get; private set; }
     public string? LastError => _lastError;
 
-    public HttpUpstreamHost(ExternalRouteConfig config, AuditLogger auditLogger)
+    public HttpUpstreamHost(
+        ExternalRouteConfig config,
+        AuditLogger auditLogger,
+        HttpMessageHandler? handler = null,
+        TimeSpan? timeout = null,
+        int maxRawResponseBytes = MaxRawResponseBytes)
     {
         _config = config;
         _auditLogger = auditLogger;
-        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true)
+        double clampedSec = Math.Clamp((timeout ?? TimeSpan.FromSeconds(DefaultTimeoutSeconds)).TotalSeconds, 1, MaxTimeoutSeconds);
+        _requestTimeout = TimeSpan.FromSeconds(clampedSec);
+        _maxRawResponseBytes = Math.Clamp(maxRawResponseBytes, 1024, MaxRawResponseBytes);
+
+        HttpMessageHandler effectiveHandler = handler ?? new HttpClientHandler
         {
-            Timeout = TimeSpan.FromSeconds(120),
+            AllowAutoRedirect = false,
+            UseCookies = false,
         };
+        _http = new HttpClient(effectiveHandler, disposeHandler: handler is null)
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+    }
+
+    public static bool TryValidateUpstreamUrl(string? rawUrl, out Uri? uri, out string? error)
+    {
+        uri = null;
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            error = "Upstream URL is empty.";
+            return false;
+        }
+        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out Uri? parsed))
+        {
+            error = $"Invalid upstream URL: '{rawUrl}'.";
+            return false;
+        }
+        if (!parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !parsed.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Disallowed upstream URL scheme '{parsed.Scheme}' (only http/https allowed).";
+            return false;
+        }
+        if (!string.IsNullOrEmpty(parsed.UserInfo))
+        {
+            error = "Upstream URL must not embed credentials (user:pass@host).";
+            return false;
+        }
+
+        string host = parsed.Host.Trim('[', ']');
+        if (BlockedMetadataHosts.Contains(host))
+        {
+            error = $"Blocked cloud metadata upstream host '{host}' (SSRF protection).";
+            return false;
+        }
+
+        if (IPAddress.TryParse(host, out IPAddress? ip))
+        {
+            byte[] bytes = ip.GetAddressBytes();
+            // Block IPv4 link-local metadata range 169.254.0.0/16
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && bytes[0] == 169 && bytes[1] == 254)
+            {
+                error = $"Blocked link-local metadata IP '{ip}' (SSRF protection).";
+                return false;
+            }
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                byte[] mapped = ip.MapToIPv4().GetAddressBytes();
+                if (mapped[0] == 169 && mapped[1] == 254)
+                {
+                    error = $"Blocked link-local metadata IP '{ip}' (SSRF protection).";
+                    return false;
+                }
+            }
+        }
+
+        uri = parsed;
+        error = null;
+        return true;
     }
 
     public async Task<JsonObject?> ForwardAsync(JsonObject message, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(_config.Url))
+        if (!TryValidateUpstreamUrl(_config.Url, out Uri? upstreamUri, out string? urlError))
         {
-            return BuildError(message["id"], -32603, $"HTTP upstream '{Id}' has no url configured.");
+            State = UpstreamState.Offline;
+            _lastError = urlError;
+            return BuildError(message["id"], -32603, $"HTTP upstream '{Id}' rejected: {urlError}");
         }
 
         string method = message["method"]?.GetValue<string>() ?? string.Empty;
@@ -70,7 +162,9 @@ public sealed class HttpUpstreamHost : IMcpUpstream
         try
         {
             State = State == UpstreamState.Connected ? UpstreamState.Connected : UpstreamState.Starting;
-            using var req = new HttpRequestMessage(HttpMethod.Post, _config.Url);
+
+            // Construct a clean request — never forward gateway Authorization, Cookie, or proxy headers.
+            using var req = new HttpRequestMessage(HttpMethod.Post, upstreamUri);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
 
@@ -86,19 +180,49 @@ public sealed class HttpUpstreamHost : IMcpUpstream
 
             req.Content = new StringContent(message.ToJsonString(), Encoding.UTF8, "application/json");
 
-            using var resp = await _http.SendAsync(req, ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(_requestTimeout);
+
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+
+            // Explicitly reject redirects so credentials are never leaked to redirect targets.
+            int statusCode = (int)resp.StatusCode;
+            if (statusCode is >= 300 and < 400)
+            {
+                string errText = $"Upstream HTTP redirect ({statusCode}) rejected to prevent SSRF/header leakage.";
+                State = UpstreamState.Offline;
+                _lastError = errText;
+                if (!string.IsNullOrEmpty(toolName))
+                {
+                    _auditLogger.LogDone(toolName, ok: false, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: errText, arguments: toolArgs);
+                }
+                return hasId ? BuildError(message["id"], -32603, errText) : null;
+            }
+
             if (resp.Headers.TryGetValues("Mcp-Session-Id", out var sessVals))
             {
-                string? sid = sessVals.FirstOrDefault();
+                string? sid = SanitizeSessionId(sessVals.FirstOrDefault());
                 if (!string.IsNullOrWhiteSpace(sid)) _upstreamSessionId = sid;
             }
 
-            string raw = await resp.Content.ReadAsStringAsync(ct);
+            if (resp.Content.Headers.ContentLength is long contentLen && contentLen > _maxRawResponseBytes)
+            {
+                string errText = $"Upstream response exceeded size cap ({contentLen} > {_maxRawResponseBytes} bytes).";
+                State = UpstreamState.Offline;
+                _lastError = errText;
+                if (!string.IsNullOrEmpty(toolName))
+                {
+                    _auditLogger.LogDone(toolName, ok: false, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: errText, arguments: toolArgs);
+                }
+                return hasId ? BuildError(message["id"], -32603, errText) : null;
+            }
+
+            string raw = await ReadBodyCappedAsync(resp.Content, _maxRawResponseBytes, timeoutCts.Token);
             LastActivityUtc = DateTimeOffset.UtcNow;
 
             if (!resp.IsSuccessStatusCode)
             {
-                string errText = $"Upstream HTTP {(int)resp.StatusCode}: {Truncate(raw, 400)}";
+                string errText = $"Upstream HTTP {statusCode}: {Truncate(raw, 400)}";
                 State = UpstreamState.Offline;
                 _lastError = errText;
                 if (!string.IsNullOrEmpty(toolName))
@@ -147,6 +271,35 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             }
             return hasId ? BuildError(message["id"], -32603, $"HTTP upstream '{Id}' error: {ex.Message}") : null;
         }
+    }
+
+    private static async Task<string> ReadBodyCappedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(ct);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, ct);
+            if (read <= 0) break;
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidOperationException($"Upstream response exceeded size cap ({maxBytes} bytes).");
+            }
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private static string? SanitizeSessionId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        if (trimmed.Length > MaxSessionIdLength) return null;
+        if (trimmed.Any(c => c < 0x20 || c == 0x7F)) return null;
+        return trimmed;
     }
 
     private string? ResolveBearerToken()

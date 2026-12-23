@@ -25,7 +25,6 @@ public sealed class GuiServer
 
     private static readonly HashSet<string> MutatingTools = new(StringComparer.Ordinal)
     {
-        "mouse_move",
         "mouse_click",
         "mouse_drag",
         "mouse_scroll",
@@ -34,7 +33,6 @@ public sealed class GuiServer
         "click_element",
         "type_into_element",
         "focus_window",
-        "wait_ms",
         "run_steps",
     };
 
@@ -303,11 +301,9 @@ public sealed class GuiServer
 
             object resultPayload = name switch
             {
-                "get_screen_info" => TextResult(ScreenCapture.GetScreenInfo()),
                 "get_screen_snapshot" => HandleScreenSnapshot(args),
                 "take_screenshot" => HandleScreenshot(args, out captureMode),
                 "find_icon" => HandleFindIcon(args),
-                "mouse_move" => HandleMouseMove(args),
                 "mouse_click" => HandleMouseClick(args),
                 "mouse_drag" => HandleMouseDrag(args),
                 "mouse_scroll" => HandleMouseScroll(args),
@@ -325,12 +321,6 @@ public sealed class GuiServer
                 "focus_window" => TextResult(WindowTools.FocusWindow(
                     GetLongNullable(args, "hwnd"),
                     GetString(args, "titleContains"))),
-                "get_ui_elements" => TextResult(WindowTools.GetUiElements(
-                    GetLongNullable(args, "hwnd"),
-                    GetString(args, "titleContains"),
-                    GetInt(args, "maxDepth", 4),
-                    GetInt(args, "maxNodes", 120))),
-                "wait_ms" => HandleWait(args),
                 "wait_for_ui" => HandleWaitForUi(args),
                 "run_steps" => HandleRunSteps(args),
                 "annotate_screen" => HandleAnnotateScreen(args),
@@ -368,7 +358,6 @@ public sealed class GuiServer
         string? tier = tool switch
         {
             "get_screen_snapshot" => snap?.Tier,
-            "get_ui_elements" => "L1_UIA",
             "find_icon" => "L2_5_ICON",
             "take_screenshot" => "L3_VISION",
             _ => null,
@@ -1431,15 +1420,6 @@ public sealed class GuiServer
             requiredHwnd.Value);
     }
 
-    private object HandleMouseMove(JsonObject args)
-    {
-        EnsureRequiredForeground(args);
-        int x = RequireInt(args, "x");
-        int y = RequireInt(args, "y");
-        NativeInput.MoveMouse(x, y);
-        return TextResult(new { movedTo = new { x, y } });
-    }
-
     private object HandleMouseClick(JsonObject args)
     {
         bool force = GetBool(args, "force", false);
@@ -2229,13 +2209,6 @@ public sealed class GuiServer
     [
         new
         {
-            name = "get_screen_info",
-            description = "Screen bounds & cursor (px).",
-            annotations = Annot(true, false, true),
-            inputSchema = new { type = "object", properties = new { } }
-        },
-        new
-        {
             name = "get_screen_snapshot",
             description = "UIA+OCR text snapshot (short IDs, 0 img tok).",
             annotations = Annot(true, false, true),
@@ -2343,23 +2316,6 @@ public sealed class GuiServer
                     maxResults = new { type = "integer" },
                     scales = new { type = "array", items = new { type = "number" } },
                     allowInverted = new { type = "boolean" }
-                }
-            }
-        },
-        new
-        {
-            name = "mouse_move",
-            description = "Move cursor (x,y).",
-            annotations = Annot(false, false, true),
-            inputSchema = new
-            {
-                type = "object",
-                required = new[] { "x", "y" },
-                properties = new
-                {
-                    x = new { type = "integer" },
-                    y = new { type = "integer" },
-                    requireForegroundHwnd = new { type = new[] { "integer", "string" } }
                 }
             }
         },
@@ -2539,38 +2495,6 @@ public sealed class GuiServer
                 {
                     hwnd = new { type = "integer" },
                     titleContains = new { type = "string" }
-                }
-            }
-        },
-        new
-        {
-            name = "get_ui_elements",
-            description = "UIA tree.",
-            annotations = Annot(true, false, true),
-            inputSchema = new
-            {
-                type = "object",
-                properties = new
-                {
-                    hwnd = new { type = "integer" },
-                    titleContains = new { type = "string" },
-                    maxDepth = new { type = "integer" },
-                    maxNodes = new { type = "integer" }
-                }
-            }
-        },
-        new
-        {
-            name = "wait_ms",
-            description = "Sleep 10-30000ms.",
-            annotations = Annot(true, false, true),
-            inputSchema = new
-            {
-                type = "object",
-                required = new[] { "milliseconds" },
-                properties = new
-                {
-                    milliseconds = new { type = "integer" }
                 }
             }
         },

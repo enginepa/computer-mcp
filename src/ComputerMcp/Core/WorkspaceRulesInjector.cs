@@ -19,16 +19,39 @@ public sealed class WorkspaceRulesInjector
         _maxBytes = Math.Max(2048, maxBytes);
     }
 
+    public static bool IsWorkspaceTrusted(string? targetPath, IEnumerable<string>? trustedWorkspaceRoots)
+    {
+        if (trustedWorkspaceRoots is null) return true;
+        List<string> roots = trustedWorkspaceRoots
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => r.Trim())
+            .ToList();
+        if (roots.Count == 0) return true;
+        if (string.IsNullOrWhiteSpace(targetPath)) return false;
+
+        foreach (string root in roots)
+        {
+            if (SafetyGuard.IsSameOrSubPath(targetPath, root))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public string? CollectNewRulesForPath(
         string sessionId,
         string? targetPath,
         IEnumerable<string>? excludeRulePaths = null,
-        IEnumerable<string>? globalRuleFilenames = null)
+        IEnumerable<string>? globalRuleFilenames = null,
+        IEnumerable<string>? trustedWorkspaceRoots = null)
     {
         if (string.IsNullOrWhiteSpace(targetPath)) return null;
 
         string? startDir = ResolveDirectory(targetPath);
         if (string.IsNullOrEmpty(startDir)) return null;
+
+        bool isTrusted = IsWorkspaceTrusted(startDir, trustedWorkspaceRoots);
 
         HashSet<string>? excluded = null;
         if (excludeRulePaths is not null)
@@ -49,7 +72,7 @@ public sealed class WorkspaceRulesInjector
         object sessionLock = _sessionLocks.GetOrAdd(sessionId, _ => new object());
         lock (sessionLock)
         {
-            return CollectNewRulesLocked(startDir, seen, excluded, globalRuleFilenames);
+            return CollectNewRulesLocked(startDir, seen, excluded, globalRuleFilenames, isTrusted);
         }
     }
 
@@ -57,7 +80,8 @@ public sealed class WorkspaceRulesInjector
         string startDir,
         ConcurrentDictionary<string, string> seen,
         HashSet<string>? excluded,
-        IEnumerable<string>? globalRuleFilenames)
+        IEnumerable<string>? globalRuleFilenames,
+        bool isWorkspaceTrusted)
     {
         var sb = new StringBuilder();
         // Reserve a dedicated budget slice for global GEMINI.md so oversized untrusted workspace rules can never starve global rules.
@@ -66,18 +90,22 @@ public sealed class WorkspaceRulesInjector
 
         // Priority order (nearest to farthest) so project-level rules are never truncated by global rules:
         // 1. Current project & ancestor AGENTS.md / GEMINI.md / .agents/rules/*.md (closest directory first)
-        var chainNearestFirst = BuildDirectoryChainNearestFirst(startDir);
-        foreach (string dir in chainNearestFirst)
+        //    Skipped completely when TrustedWorkspaceRoots is configured and this directory is untrusted.
+        var chainNearestFirst = isWorkspaceTrusted ? BuildDirectoryChainNearestFirst(startDir) : [];
+        if (isWorkspaceTrusted)
         {
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref projectRemaining, excluded);
-            TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref projectRemaining, excluded);
-
-            string rulesDir = Path.Combine(dir, ".agents", "rules");
-            if (Directory.Exists(rulesDir))
+            foreach (string dir in chainNearestFirst)
             {
-                foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref projectRemaining, excluded);
+                TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref projectRemaining, excluded);
+
+                string rulesDir = Path.Combine(dir, ".agents", "rules");
+                if (Directory.Exists(rulesDir))
                 {
-                    TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref projectRemaining, excluded);
+                    foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                    {
+                        TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref projectRemaining, excluded);
+                    }
                 }
             }
         }

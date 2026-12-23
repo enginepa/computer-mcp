@@ -52,33 +52,42 @@ public sealed class AuditLogger
     private readonly string? _logPath;
     private readonly string _serverId;
     private readonly string _origin;
+    private readonly StateStore? _stateStore;
 
-    public AuditLogger(string? logPath = null, string serverId = "computer-mcp", string origin = "local")
+    public AuditLogger(string? logPath = null, string serverId = "computer-mcp", string origin = "local", StateStore? stateStore = null)
     {
         _logPath = string.IsNullOrWhiteSpace(logPath)
             ? Environment.GetEnvironmentVariable("COMPUTER_MCP_AUDIT_LOG")
             : logPath;
         _serverId = serverId;
         _origin = origin;
+        _stateStore = stateStore;
     }
 
     public string? LogPath => _logPath;
 
     public void LogStart(string tool, JsonObject? arguments, string? tier = null, string? originOverride = null)
     {
+        string ts = DateTimeOffset.UtcNow.ToString("O");
+        string effectiveOrigin = originOverride ?? _origin;
+        var sanitized = SanitizeArgs(arguments);
         WriteRecord(new
         {
-            ts = DateTimeOffset.UtcNow.ToString("O"),
+            ts,
             level = "info",
             component = "mcp",
             @event = "tool_call",
             phase = "start",
-            origin = originOverride ?? _origin,
+            origin = effectiveOrigin,
             server = _serverId,
             tool,
             tier,
-            arguments = SanitizeArgs(arguments),
+            arguments = sanitized,
         });
+        PersistAuditEvent(new AuditEventDbRow(
+            ts, "info", "mcp", "tool_call", "start", effectiveOrigin, _serverId,
+            tool, tier, null, null, null, null, null, null, null,
+            JsonSerializer.Serialize(sanitized, JsonOpts)));
     }
 
     public void LogDone(
@@ -94,14 +103,20 @@ public sealed class AuditLogger
         int? estOutTokens = null,
         int? estImgTokens = null)
     {
+        string ts = DateTimeOffset.UtcNow.ToString("O");
+        string level = ok ? "info" : "error";
+        string phase = ok ? "done" : "error";
+        string effectiveOrigin = originOverride ?? _origin;
+        string? cleanErr = error is null ? null : TruncateString(RedactSensitiveText(error), 400);
+        var sanitized = SanitizeArgs(arguments);
         WriteRecord(new
         {
-            ts = DateTimeOffset.UtcNow.ToString("O"),
-            level = ok ? "info" : "error",
+            ts,
+            level,
             component = "mcp",
             @event = "tool_call",
-            phase = ok ? "done" : "error",
-            origin = originOverride ?? _origin,
+            phase,
+            origin = effectiveOrigin,
             server = _serverId,
             tool,
             tier,
@@ -111,9 +126,26 @@ public sealed class AuditLogger
             estInTokens,
             estOutTokens,
             estImgTokens,
-            error = error is null ? null : TruncateString(RedactSensitiveText(error), 400),
-            arguments = SanitizeArgs(arguments),
+            error = cleanErr,
+            arguments = sanitized,
         });
+        PersistAuditEvent(new AuditEventDbRow(
+            ts, level, "mcp", "tool_call", phase, effectiveOrigin, _serverId,
+            tool, tier, captureMode, elapsedMs, ok, estInTokens, estOutTokens, estImgTokens,
+            cleanErr, JsonSerializer.Serialize(sanitized, JsonOpts)));
+    }
+
+    private void PersistAuditEvent(AuditEventDbRow row)
+    {
+        if (_stateStore is null) return;
+        try
+        {
+            _stateStore.InsertAuditEvent(row);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[AuditLogger] Failed to write SQLite audit event: {ex.Message}");
+        }
     }
 
     public static Dictionary<string, object?> SanitizeArgs(JsonObject? args)

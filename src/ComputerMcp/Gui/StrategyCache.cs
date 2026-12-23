@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using ComputerMcp.Core;
 
 namespace ComputerMcp.Gui;
 
@@ -92,15 +93,26 @@ public sealed class StrategyCache
     };
 
     private readonly string? _persistPath;
+    private readonly StateStore? _stateStore;
     private readonly object _fileGate = new();
     private readonly ConcurrentDictionary<string, WindowStrategyProfile> _profiles = new(StringComparer.OrdinalIgnoreCase);
 
-    public StrategyCache(string? persistPath = null)
+    public StrategyCache(string? persistPath = null, StateStore? stateStore = null)
     {
-        _persistPath = string.IsNullOrWhiteSpace(persistPath)
-            ? Environment.GetEnvironmentVariable("COMPUTER_MCP_STRATEGY_CACHE")
-            : persistPath;
-        TryLoadFromDisk();
+        _stateStore = stateStore;
+        _persistPath = stateStore is not null
+            ? null
+            : (string.IsNullOrWhiteSpace(persistPath)
+                ? Environment.GetEnvironmentVariable("COMPUTER_MCP_STRATEGY_CACHE")
+                : persistPath);
+        if (_stateStore is not null)
+        {
+            TryLoadFromStateStore();
+        }
+        else
+        {
+            TryLoadFromDisk();
+        }
     }
 
     public static string BuildKey(string? processName, string? windowClass) =>
@@ -599,10 +611,18 @@ public sealed class StrategyCache
     public bool ResetEntry(string key)
     {
         if (string.IsNullOrWhiteSpace(key)) return false;
-        bool removed = _profiles.TryRemove(key.Trim(), out _);
+        string k = key.Trim();
+        bool removed = _profiles.TryRemove(k, out _);
         if (removed)
         {
-            TrySaveToDisk();
+            if (_stateStore is not null)
+            {
+                try { _stateStore.DeleteStrategyProfile(k); } catch { }
+            }
+            else
+            {
+                TrySaveToDisk();
+            }
         }
         return removed;
     }
@@ -672,6 +692,10 @@ public sealed class StrategyCache
     {
         int removed = _profiles.Count;
         _profiles.Clear();
+        if (_stateStore is not null)
+        {
+            try { _stateStore.ClearStrategyProfiles(); } catch { }
+        }
         if (!string.IsNullOrWhiteSpace(_persistPath))
         {
             try
@@ -687,6 +711,63 @@ public sealed class StrategyCache
             }
         }
         return removed;
+    }
+
+    private void TryLoadFromStateStore()
+    {
+        try
+        {
+            foreach (var row in _stateStore!.LoadStrategyProfiles())
+            {
+                Dictionary<string, TierStats> tiers;
+                Dictionary<string, TierStats> methods;
+                try { tiers = JsonSerializer.Deserialize<Dictionary<string, TierStats>>(row.TiersJson) ?? new(StringComparer.OrdinalIgnoreCase); }
+                catch { tiers = new(StringComparer.OrdinalIgnoreCase); }
+                try { methods = JsonSerializer.Deserialize<Dictionary<string, TierStats>>(row.MethodsJson) ?? new(StringComparer.OrdinalIgnoreCase); }
+                catch { methods = new(StringComparer.OrdinalIgnoreCase); }
+
+                _profiles[row.Key] = new WindowStrategyProfile
+                {
+                    ProcessName = row.ProcessName,
+                    WindowClass = row.WindowClass,
+                    ControlType = row.ControlType,
+                    RecommendedHoldMs = row.RecommendedHoldMs,
+                    LockedMethod = row.LockedMethod,
+                    Tiers = new Dictionary<string, TierStats>(tiers, StringComparer.OrdinalIgnoreCase),
+                    Methods = new Dictionary<string, TierStats>(methods, StringComparer.OrdinalIgnoreCase),
+                    UpdatedAtUtc = row.UpdatedAtUtc,
+                };
+            }
+        }
+        catch { }
+    }
+
+    private void TrySaveToStateStore()
+    {
+        if (_stateStore is null) return;
+        try
+        {
+            foreach (var kv in _profiles)
+            {
+                var p = kv.Value;
+                StrategyProfileDbRow row;
+                lock (p)
+                {
+                    row = new StrategyProfileDbRow(
+                        kv.Key,
+                        p.ProcessName,
+                        p.WindowClass,
+                        p.ControlType,
+                        p.RecommendedHoldMs,
+                        p.LockedMethod,
+                        JsonSerializer.Serialize(p.Tiers, JsonOpts),
+                        JsonSerializer.Serialize(p.Methods, JsonOpts),
+                        p.UpdatedAtUtc);
+                }
+                _stateStore.UpsertStrategyProfile(row);
+            }
+        }
+        catch { }
     }
 
     private void TryLoadFromDisk()
@@ -710,6 +791,11 @@ public sealed class StrategyCache
 
     private void TrySaveToDisk()
     {
+        if (_stateStore is not null)
+        {
+            TrySaveToStateStore();
+            return;
+        }
         if (string.IsNullOrWhiteSpace(_persistPath)) return;
         try
         {

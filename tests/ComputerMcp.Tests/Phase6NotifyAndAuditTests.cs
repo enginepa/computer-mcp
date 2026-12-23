@@ -618,7 +618,24 @@ public sealed class Phase6NotifyAndAuditTests : IDisposable
             Assert.Single(sentHttp);
             Assert.Contains("\"tag\":\"v1.3\"", sentHttp[0].Body);
 
-            // 9. Public Host + Bearer + targeted channelId dispatches only mcp-out
+            // 9. Strict Auth Separation: data-plane Bearer token rejected (401); admin session cookie succeeds
+            using (var bearerReq = new HttpRequestMessage(HttpMethod.Post, "/api/notify")
+            {
+                Content = new StringContent("{\"title\":\"Hook\",\"text\":\"done\",\"channelId\":\"mcp-out\"}", Encoding.UTF8, "application/json"),
+            })
+            {
+                bearerReq.Headers.Host = "gateway.example.test";
+                bearerReq.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.10");
+                bearerReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+                var bearerResp = await client.SendAsync(bearerReq);
+                Assert.Equal(HttpStatusCode.Unauthorized, bearerResp.StatusCode);
+            }
+
+            var setupResp = await client.PostAsync("/api/admin/auth/setup",
+                new StringContent("{\"username\":\"admin\",\"password\":\"NotifyAdmin!234\"}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, setupResp.StatusCode);
+            string adminCookiePair = setupResp.Headers.GetValues("Set-Cookie").First().Split(';')[0];
+
             sentToasts.Clear();
             sentHttp.Clear();
             using (var authedReq = new HttpRequestMessage(HttpMethod.Post, "/api/notify")
@@ -628,7 +645,7 @@ public sealed class Phase6NotifyAndAuditTests : IDisposable
             {
                 authedReq.Headers.Host = "gateway.example.test";
                 authedReq.Headers.TryAddWithoutValidation("X-Forwarded-For", "203.0.113.10");
-                authedReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+                authedReq.Headers.TryAddWithoutValidation("Cookie", adminCookiePair);
                 var resp = await client.SendAsync(authedReq);
                 Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             }

@@ -23,14 +23,6 @@ public sealed class McpServer
         "2024-11-05",
     };
 
-    private static readonly HashSet<string> DroppedLegacyGuiTools = new(StringComparer.Ordinal)
-    {
-        "get_ui_elements",
-        "mouse_move",
-        "get_screen_info",
-        "wait_ms",
-    };
-
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -181,7 +173,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.6.1" },
+                    serverInfo = new { name = "computer-mcp", version = "1.7.0" },
                     instructions = $"Prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) -> L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard). Workspace rules auto-inject once per dir. {envSummary}",
                 }) : null;
             }
@@ -387,7 +379,8 @@ public sealed class McpServer
                     sessionId,
                     contextPath,
                     excludeRulePaths,
-                    _settings.GlobalRuleFilenames);
+                    _settings.GlobalRuleFilenames,
+                    _settings.TrustedWorkspaceRoots);
             }
 
             object payload = name switch
@@ -1241,7 +1234,7 @@ public sealed class McpServer
             foreach (JsonNode? t in guiTools)
             {
                 string? tName = t?["name"]?.GetValue<string>();
-                if (string.IsNullOrWhiteSpace(tName) || DroppedLegacyGuiTools.Contains(tName)) continue;
+                if (string.IsNullOrWhiteSpace(tName)) continue;
                 all.Add(t!.DeepClone());
             }
         }
@@ -1258,7 +1251,7 @@ public sealed class McpServer
             foreach (JsonNode? t in arr)
             {
                 string? name = t?["name"]?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(name) && !DroppedLegacyGuiTools.Contains(name)) set.Add(name);
+                if (!string.IsNullOrWhiteSpace(name)) set.Add(name);
             }
         }
         return set;

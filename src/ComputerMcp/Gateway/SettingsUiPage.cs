@@ -277,21 +277,60 @@ internal static class SettingsUiPage
             .method-chip.locked { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
             .method-chip.demoted { border-color: rgba(248,81,73,.5); color: #fca5a5; background: rgba(248,81,73,.1); }
             .kv-table-scroll { overflow: auto; }
+            .auth-overlay {
+              position: fixed; inset: 0; z-index: 100;
+              background: rgba(8, 12, 18, 0.92);
+              backdrop-filter: blur(8px);
+              display: flex; align-items: center; justify-content: center;
+              padding: 20px;
+            }
+            .auth-card {
+              width: 100%; max-width: 400px;
+              background: var(--panel); border: 1px solid var(--border-hi);
+              border-radius: 14px; padding: 24px;
+              box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+            }
+            .auth-card h2 { margin: 0 0 6px; font-size: 18px; }
+            .auth-card .sub { margin-bottom: 16px; color: var(--muted); font-size: 12px; }
+            .auth-err { color: var(--bad); font-size: 12px; margin-top: 8px; min-height: 16px; }
           </style>
         </head>
         <body>
+          <div id="authOverlay" class="auth-overlay hide">
+            <div class="auth-card">
+              <h2 id="authTitle">ComputerMcp 登录</h2>
+              <div id="authSub" class="sub">请输入管理员账号与密码以访问控制台。</div>
+              <form id="authForm" onsubmit="submitAuthForm(event)" style="display:grid;gap:10px">
+                <div class="field">
+                  <label for="authUser">用户名</label>
+                  <input id="authUser" type="text" autocomplete="username" value="admin" required />
+                </div>
+                <div class="field">
+                  <label for="authPass">密码</label>
+                  <input id="authPass" type="password" autocomplete="current-password" placeholder="至少 8 位" required />
+                </div>
+                <div id="authConfirmWrap" class="field hide">
+                  <label for="authPassConfirm">确认密码</label>
+                  <input id="authPassConfirm" type="password" autocomplete="new-password" placeholder="再次输入密码" />
+                </div>
+                <button id="authSubmitBtn" type="submit" class="btn primary" style="margin-top:4px;justify-content:center">登录</button>
+              </form>
+              <div id="authErr" class="auth-err"></div>
+            </div>
+          </div>
           <header>
             <div class="brand">
               <span id="hdrDot" class="brand-dot"></span>
               <h1>
                 <span data-i18n="title">ComputerMcp 控制台</span>
-                <span id="hdrVersion" class="badge">v1.6.0</span>
+                <span id="hdrVersion" class="badge">v1.7.0</span>
                 <span id="hdrIl" class="badge">IL</span>
                 <span id="hdrState" class="badge ok" data-i18n="stateRunning">运行中</span>
               </h1>
             </div>
             <div class="actions">
               <button id="btnLang" class="btn small" onclick="toggleLang()">EN</button>
+              <button id="btnLogout" class="btn small hide" onclick="doLogout()" data-i18n="btnLogout">退出登录</button>
               <button id="btnPause" class="btn warn" onclick="togglePause()" data-i18n="btnPause">暂停执行</button>
               <button class="btn" onclick="refreshAll()" data-i18n="btnRefresh">刷新状态</button>
             </div>
@@ -456,6 +495,19 @@ internal static class SettingsUiPage
                     <button class="btn small" onclick="closeNewGroupForm()" data-i18n="btnCancel">取消</button>
                   </div>
                 </div>
+                <div class="actions" style="margin-bottom:10px">
+                  <button class="btn small" onclick="exportGroupsJson()">导出分组 JSON</button>
+                  <button class="btn small" onclick="toggleGroupsImportBox()">导入分组 JSON</button>
+                </div>
+                <div id="groupsImportBox" class="subbox hide" style="margin-bottom:12px">
+                  <h3>导入端点分组 JSON</h3>
+                  <textarea id="groupsImportText" placeholder='[{"path":"/code","name":"代码端","enabled":true,"enabledModules":["file","search","shell"]}]'></textarea>
+                  <div class="actions" style="margin-top:8px">
+                    <label class="check-pill"><input id="groupsImportReplace" type="checkbox" /><span>覆盖现有全部分组（默认合并）</span></label>
+                    <button class="btn primary small" onclick="importGroupsJson()">执行导入</button>
+                    <button class="btn small" onclick="toggleGroupsImportBox()">取消</button>
+                  </div>
+                </div>
                 <div id="groupsList" class="group-grid"></div>
               </section>
             </div>
@@ -470,7 +522,18 @@ internal static class SettingsUiPage
                   </div>
                   <div class="actions">
                     <button class="btn" onclick="openNewPoolForm()" data-i18n="btnNewPool">+ 新建模型池</button>
+                    <button class="btn small" onclick="exportPoolsJson()">导出 JSON</button>
+                    <button class="btn small" onclick="togglePoolsImportBox()">导入 JSON</button>
                     <button class="btn primary" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存模型策略</button>
+                  </div>
+                </div>
+                <div id="poolsImportBox" class="subbox hide" style="margin-bottom:12px">
+                  <h3>导入模型池 JSON</h3>
+                  <textarea id="poolsImportText" placeholder='[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]'></textarea>
+                  <div class="actions" style="margin-top:8px">
+                    <label class="check-pill"><input id="poolsImportReplace" type="checkbox" /><span>覆盖现有全部模型池（默认合并）</span></label>
+                    <button class="btn primary small" onclick="importPoolsJson()">执行导入</button>
+                    <button class="btn small" onclick="togglePoolsImportBox()">取消</button>
                   </div>
                 </div>
                 <div id="newPoolBox" class="subbox hide" style="margin-bottom:12px">
@@ -657,6 +720,39 @@ internal static class SettingsUiPage
                 </div>
                 <div id="authNetInfo" class="kv-list"></div>
               </section>
+
+              <section class="card">
+                <div class="card-head">
+                  <div>
+                    <h2>控制台安全与工作区信任</h2>
+                    <div class="sub">控制面与数据面 Token 严格隔离；非回环访问始终需要管理员会话。</div>
+                  </div>
+                  <button class="btn primary small" onclick="saveSecuritySettings()">保存安全设置</button>
+                </div>
+                <div class="grid-2">
+                  <div class="subbox">
+                    <h3>访问控制与工作区白名单</h3>
+                    <div class="switch-row">
+                      <label for="optRequireLoginOnLoopback">回环地址（127.0.0.1 / ::1）也强制登录</label>
+                      <input id="optRequireLoginOnLoopback" type="checkbox" />
+                    </div>
+                    <div class="field" style="margin-top:8px">
+                      <label for="optTrustedWorkspaceRoots">可信工作区根目录白名单（每行一个；非空时未信任目录跳过本地规则注入）</label>
+                      <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. D:\Project"></textarea>
+                    </div>
+                  </div>
+                  <div class="subbox">
+                    <h3>修改管理员密码</h3>
+                    <div style="display:grid;gap:8px">
+                      <div class="field"><label for="pwCurrent">当前密码</label><input id="pwCurrent" type="password" autocomplete="current-password" /></div>
+                      <div class="field"><label for="pwNew">新密码（至少 8 位）</label><input id="pwNew" type="password" autocomplete="new-password" /></div>
+                      <div class="actions">
+                        <button class="btn small" onclick="changeAdminPassword()">更新密码</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
           </main>
 
@@ -666,7 +762,7 @@ internal static class SettingsUiPage
             const I18N = {
               zh: {
                 title: 'ComputerMcp 控制台', stateRunning: '运行中', statePaused: '已暂停',
-                btnPause: '暂停执行', btnResume: '恢复执行', btnRefresh: '刷新状态',
+                btnPause: '暂停执行', btnResume: '恢复执行', btnRefresh: '刷新状态', btnLogout: '退出登录',
                 tabOverview: '概览', tabGroups: '分组', tabModels: '模型', tabStrategy: '决策', tabSettings: '设置',
                 secApprovalsTitle: '待审批', secApprovalsSub: '高危操作带外人工确认队列（批准后单次有效，标明派单来源）',
                 thApprovalId: 'ID', thSource: '来源', thRisk: '风险标签', thTool: '工具', thTarget: '目标预览', thExpires: '过期时间', thActions: '操作',
@@ -712,7 +808,7 @@ internal static class SettingsUiPage
               },
               en: {
                 title: 'ComputerMcp Console', stateRunning: 'Running', statePaused: 'Paused',
-                btnPause: 'Pause', btnResume: 'Resume', btnRefresh: 'Refresh',
+                btnPause: 'Pause', btnResume: 'Resume', btnRefresh: 'Refresh', btnLogout: 'Logout',
                 tabOverview: 'Overview', tabGroups: 'Groups', tabModels: 'Models', tabStrategy: 'Strategy', tabSettings: 'Settings',
                 secApprovalsTitle: 'Approvals', secApprovalsSub: 'Out-of-band human approval queue with caller attribution (single-use)',
                 thApprovalId: 'ID', thSource: 'Source', thRisk: 'Risk', thTool: 'Tool', thTarget: 'Target Preview', thExpires: 'Expires', thActions: 'Actions',
@@ -791,14 +887,142 @@ internal static class SettingsUiPage
             }
             async function api(path, opts = {}) {
               const res = await fetch(path, {
+                credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
                 ...opts
               });
+              if (res.status === 401 && !path.startsWith('/api/admin/auth/')) {
+                await checkAdminAuth(true);
+                throw new Error('401 admin_auth_required');
+              }
               if (!res.ok) {
                 const txt = await res.text();
                 throw new Error(`${res.status} ${txt || res.statusText}`);
               }
               return res.json();
+            }
+
+            let curAuthStatus = null;
+            let authMode = 'login';
+            async function checkAdminAuth(forceShow = false) {
+              try {
+                const res = await fetch('/api/admin/auth/status', { credentials: 'same-origin' });
+                if (!res.ok) return false;
+                curAuthStatus = await res.json();
+                const btnLogout = document.getElementById('btnLogout');
+                if (btnLogout) btnLogout.classList.toggle('hide', !curAuthStatus.authenticated);
+                const needAuth = (!curAuthStatus.authenticated && (curAuthStatus.authRequired || forceShow));
+                const overlay = document.getElementById('authOverlay');
+                if (!needAuth) {
+                  overlay.classList.add('hide');
+                  return true;
+                }
+                authMode = curAuthStatus.initialized ? 'login' : 'setup';
+                document.getElementById('authTitle').textContent = authMode === 'setup' ? '初始化管理员账号' : 'ComputerMcp 管理员登录';
+                document.getElementById('authSub').textContent = authMode === 'setup'
+                  ? '首次使用请创建单管理员密码（PBKDF2-SHA256 哈希存储）。'
+                  : '请输入管理员账号与密码以访问控制台（与 MCP Bearer Token 严格隔离）。';
+                document.getElementById('authConfirmWrap').classList.toggle('hide', authMode !== 'setup');
+                document.getElementById('authSubmitBtn').textContent = authMode === 'setup' ? '创建并进入' : '登录';
+                document.getElementById('authErr').textContent = '';
+                overlay.classList.remove('hide');
+                return false;
+              } catch {
+                return false;
+              }
+            }
+            async function submitAuthForm(ev) {
+              ev.preventDefault();
+              const username = document.getElementById('authUser').value.trim();
+              const password = document.getElementById('authPass').value;
+              const errEl = document.getElementById('authErr');
+              errEl.textContent = '';
+              if (authMode === 'setup') {
+                const confirmPw = document.getElementById('authPassConfirm').value;
+                if (password !== confirmPw) { errEl.textContent = '两次输入的密码不一致'; return; }
+              }
+              const endpoint = authMode === 'setup' ? '/api/admin/auth/setup' : '/api/admin/auth/login';
+              try {
+                const res = await fetch(endpoint, {
+                  method: 'POST',
+                  credentials: 'same-origin',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ username, password })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) { errEl.textContent = data.error || `请求失败 (${res.status})`; return; }
+                document.getElementById('authPass').value = '';
+                document.getElementById('authPassConfirm').value = '';
+                document.getElementById('authOverlay').classList.add('hide');
+                await refreshAll();
+              } catch (e) {
+                errEl.textContent = e.message;
+              }
+            }
+            async function doLogout() {
+              try {
+                await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'same-origin' });
+              } catch {}
+              await checkAdminAuth(true);
+            }
+            async function saveSecuritySettings() {
+              const roots = document.getElementById('optTrustedWorkspaceRoots').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+              await quickPatch({
+                requireLoginOnLoopback: document.getElementById('optRequireLoginOnLoopback').checked,
+                trustedWorkspaceRoots: roots
+              });
+            }
+            async function changeAdminPassword() {
+              const currentPassword = document.getElementById('pwCurrent').value;
+              const newPassword = document.getElementById('pwNew').value;
+              if (!currentPassword || !newPassword) { toast('请填写当前密码和新密码'); return; }
+              try {
+                await api('/api/admin/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) });
+                document.getElementById('pwCurrent').value = '';
+                document.getElementById('pwNew').value = '';
+                toast('管理员密码已更新，其他会话已失效');
+                await checkAdminAuth();
+              } catch (e) { toast('更新密码失败: ' + e.message); }
+            }
+            function toggleGroupsImportBox() { document.getElementById('groupsImportBox').classList.toggle('hide'); }
+            async function exportGroupsJson() {
+              try {
+                const data = await api('/api/groups/export');
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'endpoint-groups.json'; a.click(); URL.revokeObjectURL(a.href);
+                toast('已导出 endpoint-groups.json');
+              } catch (e) { toast('导出失败: ' + e.message); }
+            }
+            async function importGroupsJson() {
+              try {
+                const raw = document.getElementById('groupsImportText').value.trim();
+                const parsed = JSON.parse(raw);
+                const replace = document.getElementById('groupsImportReplace').checked;
+                const res = await api('/api/groups/import', { method: 'POST', body: JSON.stringify({ groups: parsed, replace }) });
+                toast(`已导入 ${res.imported ?? 0} 个分组`);
+                toggleGroupsImportBox();
+                await loadGroups();
+              } catch (e) { toast('导入失败: ' + e.message); }
+            }
+            function togglePoolsImportBox() { document.getElementById('poolsImportBox').classList.toggle('hide'); }
+            async function exportPoolsJson() {
+              try {
+                const data = await api('/api/workers/pools/export');
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'model-pools.json'; a.click(); URL.revokeObjectURL(a.href);
+                toast('已导出 model-pools.json');
+              } catch (e) { toast('导出失败: ' + e.message); }
+            }
+            async function importPoolsJson() {
+              try {
+                const raw = document.getElementById('poolsImportText').value.trim();
+                const parsed = JSON.parse(raw);
+                const replace = document.getElementById('poolsImportReplace').checked;
+                const res = await api('/api/workers/pools/import', { method: 'POST', body: JSON.stringify({ pools: parsed, replace }) });
+                toast(`已导入 ${res.imported ?? 0} 个模型池`);
+                togglePoolsImportBox();
+                await loadWorkerOverview();
+              } catch (e) { toast('导入失败: ' + e.message); }
             }
             async function copyText(text) {
               try {
@@ -905,7 +1129,7 @@ internal static class SettingsUiPage
                 const totals = tok.totals || {};
                 const schema = tok.schemaOverhead || {};
 
-                document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.6.0');
+                document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.7.0');
                 const il = document.getElementById('hdrIl');
                 il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
                 il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');
@@ -1604,6 +1828,10 @@ internal static class SettingsUiPage
               document.getElementById('optWorkerTimeout').value = curSettings.defaultWorkerTimeoutMs ?? 12000;
               document.getElementById('optGlobalRuleFiles').value = (curSettings.globalRuleFilenames || ['GEMINI.md', 'AGENTS.md']).join(', ');
               document.getElementById('optProtectedDirs').value = (curSettings.protectedDirectories || []).join('\n');
+              const rlEl = document.getElementById('optRequireLoginOnLoopback');
+              if (rlEl) rlEl.checked = !!curSettings.requireLoginOnLoopback;
+              const twEl = document.getElementById('optTrustedWorkspaceRoots');
+              if (twEl) twEl.value = (curSettings.trustedWorkspaceRoots || []).join('\n');
 
               const notif = curSettings.notifications || {};
               document.getElementById('optNotifyEnabled').checked = notif.enabled !== false;
@@ -1648,6 +1876,8 @@ internal static class SettingsUiPage
             }
 
             async function refreshAll() {
+              const ok = await checkAdminAuth();
+              if (!ok) return;
               try {
                 const [settings, env] = await Promise.all([api('/api/settings'), api('/api/env')]);
                 curSettings = settings;
@@ -1660,7 +1890,7 @@ internal static class SettingsUiPage
 
             applyI18n();
             refreshAll();
-            setInterval(() => { loadOverview(); loadApprovals(); loadAuditRecent(); }, 5000);
+            setInterval(() => { if (!document.getElementById('authOverlay').classList.contains('hide')) return; loadOverview(); loadApprovals(); loadAuditRecent(); }, 5000);
           </script>
         </body>
         </html>
