@@ -314,6 +314,7 @@ internal static class SettingsUiPage
                   <input id="authPassConfirm" type="password" autocomplete="new-password" placeholder="再次输入密码" />
                 </div>
                 <button id="authSubmitBtn" type="submit" class="btn primary" style="margin-top:4px;justify-content:center">登录</button>
+                <button id="authSkipBtn" type="button" class="btn small hide" style="justify-content:center" onclick="skipAuthOverlay()">暂不设置，先进入控制台</button>
               </form>
               <div id="authErr" class="auth-err"></div>
             </div>
@@ -330,6 +331,7 @@ internal static class SettingsUiPage
             </div>
             <div class="actions">
               <button id="btnLang" class="btn small" onclick="toggleLang()">EN</button>
+              <button id="btnAdminAuth" class="btn primary small hide" onclick="checkAdminAuth(true)">初始化管理员</button>
               <button id="btnLogout" class="btn small hide" onclick="doLogout()" data-i18n="btnLogout">退出登录</button>
               <button id="btnPause" class="btn warn" onclick="togglePause()" data-i18n="btnPause">暂停执行</button>
               <button class="btn" onclick="refreshAll()" data-i18n="btnRefresh">刷新状态</button>
@@ -742,8 +744,14 @@ internal static class SettingsUiPage
                     </div>
                   </div>
                   <div class="subbox">
-                    <h3>修改管理员密码</h3>
-                    <div style="display:grid;gap:8px">
+                    <h3 id="adminAccountHeading">管理员账号</h3>
+                    <div id="adminSetupBox" class="hide" style="display:grid;gap:10px">
+                      <div style="color:var(--muted);font-size:12px">尚未初始化单管理员账号。当前仅限本机回环免登；如需外网管理或开启回环登录，请先创建管理员密码。</div>
+                      <div class="actions">
+                        <button class="btn primary small" onclick="checkAdminAuth(true)">初始化管理员账号</button>
+                      </div>
+                    </div>
+                    <div id="adminPasswordBox" style="display:grid;gap:8px">
                       <div class="field"><label for="pwCurrent">当前密码</label><input id="pwCurrent" type="password" autocomplete="current-password" /></div>
                       <div class="field"><label for="pwNew">新密码（至少 8 位）</label><input id="pwNew" type="password" autocomplete="new-password" /></div>
                       <div class="actions">
@@ -911,7 +919,20 @@ internal static class SettingsUiPage
                 curAuthStatus = await res.json();
                 const btnLogout = document.getElementById('btnLogout');
                 if (btnLogout) btnLogout.classList.toggle('hide', !curAuthStatus.authenticated);
-                const needAuth = (!curAuthStatus.authenticated && (curAuthStatus.authRequired || forceShow));
+                const btnAdminAuth = document.getElementById('btnAdminAuth');
+                if (btnAdminAuth) {
+                  const showHeaderAuth = !curAuthStatus.authenticated;
+                  btnAdminAuth.classList.toggle('hide', !showHeaderAuth);
+                  btnAdminAuth.textContent = curAuthStatus.initialized ? '管理员登录' : '初始化管理员';
+                }
+                const setupBox = document.getElementById('adminSetupBox');
+                const pwBox = document.getElementById('adminPasswordBox');
+                if (setupBox && pwBox) {
+                  setupBox.classList.toggle('hide', !!curAuthStatus.initialized);
+                  pwBox.classList.toggle('hide', !curAuthStatus.initialized);
+                }
+                const autoPromptSetup = !curAuthStatus.initialized && !sessionStorage.getItem('cmcp_skip_setup');
+                const needAuth = (!curAuthStatus.authenticated && (curAuthStatus.authRequired || forceShow || autoPromptSetup));
                 const overlay = document.getElementById('authOverlay');
                 if (!needAuth) {
                   overlay.classList.add('hide');
@@ -924,6 +945,11 @@ internal static class SettingsUiPage
                   : '请输入管理员账号与密码以访问控制台（与 MCP Bearer Token 严格隔离）。';
                 document.getElementById('authConfirmWrap').classList.toggle('hide', authMode !== 'setup');
                 document.getElementById('authSubmitBtn').textContent = authMode === 'setup' ? '创建并进入' : '登录';
+                const skipBtn = document.getElementById('authSkipBtn');
+                if (skipBtn) {
+                  skipBtn.classList.toggle('hide', !!curAuthStatus.authRequired);
+                  skipBtn.textContent = authMode === 'setup' ? '暂不设置，先进入控制台' : '取消';
+                }
                 document.getElementById('authErr').textContent = '';
                 overlay.classList.remove('hide');
                 return false;
@@ -958,6 +984,12 @@ internal static class SettingsUiPage
               } catch (e) {
                 errEl.textContent = e.message;
               }
+            }
+            function skipAuthOverlay() {
+              if (!curAuthStatus || curAuthStatus.authRequired) return;
+              if (!curAuthStatus.initialized) sessionStorage.setItem('cmcp_skip_setup', '1');
+              document.getElementById('authOverlay').classList.add('hide');
+              refreshAll();
             }
             async function doLogout() {
               try {
