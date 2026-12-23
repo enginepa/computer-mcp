@@ -344,4 +344,41 @@ public sealed class Phase12GatewayApiTests : IDisposable
             await app.DisposeAsync();
         }
     }
+
+    [Fact]
+    public async Task JobsUiAndApi_ReturnsListPageAndNotFoundForUnknownJob()
+    {
+        var (host, baseUrl, _, _) = CreateHost();
+        var app = host.BuildWebApplication();
+        await app.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri(baseUrl) };
+
+            using var pageResp = await http.GetAsync("/ui/jobs");
+            Assert.Equal(HttpStatusCode.OK, pageResp.StatusCode);
+            string html = await pageResp.Content.ReadAsStringAsync();
+            Assert.Contains("/api/jobs", html);
+            Assert.Contains("jobsBody", html);
+
+            using var listResp = await http.GetAsync("/api/jobs");
+            Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
+            JsonObject? listJson = JsonNode.Parse(await listResp.Content.ReadAsStringAsync())?.AsObject();
+            Assert.NotNull(listJson);
+            Assert.NotNull(listJson!["jobs"]);
+
+            using var detailResp = await http.GetAsync("/api/jobs/job-does-not-exist");
+            Assert.Equal(HttpStatusCode.NotFound, detailResp.StatusCode);
+
+            using var killReq = new HttpRequestMessage(HttpMethod.Post, "/api/jobs/job-does-not-exist/kill");
+            killReq.Headers.TryAddWithoutValidation("Origin", baseUrl);
+            using var killResp = await http.SendAsync(killReq);
+            Assert.Equal(HttpStatusCode.NotFound, killResp.StatusCode);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
 }

@@ -1846,6 +1846,65 @@ public sealed class McpGatewayHost
             return Results.Json(ReadRecentAuditSummary(limit));
         });
 
+        // --- Phase 12: Background Jobs API & Page (/api/jobs, /ui/jobs) ---
+        app.MapGet("/api/jobs", (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Json(_jobManager.ListJobs());
+        });
+
+        app.MapGet("/api/jobs/{jobId}", (HttpContext ctx, string jobId) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            int tailLines = 120;
+            if (int.TryParse(ctx.Request.Query["tailLines"].FirstOrDefault(), out int parsedTail))
+            {
+                tailLines = Math.Clamp(parsedTail, 10, 500);
+            }
+            try
+            {
+                object status = _jobManager.GetJobStatus(jobId, tailLines);
+                string json = JsonSerializer.Serialize(status);
+                if (json.Contains("\"status\":\"not_found\"", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Results.Json(status, statusCode: StatusCodes.Status404NotFound);
+                }
+                return Results.Content(json, "application/json; charset=utf-8");
+            }
+            catch (Exception ex) when (ex is KeyNotFoundException or ArgumentException)
+            {
+                return Results.NotFound(new { error = ex.Message, jobId, status = "not_found" });
+            }
+        });
+
+        app.MapPost("/api/jobs/{jobId}/kill", (HttpContext ctx, string jobId) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            try
+            {
+                object result = _jobManager.KillJob(jobId);
+                string json = JsonSerializer.Serialize(result);
+                if (json.Contains("\"status\":\"not_found\"", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Results.Json(result, statusCode: StatusCodes.Status404NotFound);
+                }
+                return Results.Content(json, "application/json; charset=utf-8");
+            }
+            catch (Exception ex) when (ex is KeyNotFoundException or ArgumentException)
+            {
+                return Results.NotFound(new { error = ex.Message, jobId, status = "not_found" });
+            }
+        });
+
+        app.MapGet("/ui/jobs", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Content(RenderJobsHtml(), "text/html; charset=utf-8");
+        });
+
         // --- Phase 12: Log Tail & Icon Library API (/api/logs, /api/icons) ---
         app.MapGet("/api/logs", (HttpContext ctx) =>
         {
@@ -2072,6 +2131,197 @@ public sealed class McpGatewayHost
             return Results.Content(RenderApprovalHtml(title, body, null, null, ok ? (approve ? ApprovalStatus.Approved : ApprovalStatus.Denied) : null), "text/html; charset=utf-8");
         });
     }
+
+    private static string RenderJobsHtml() => """
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>任务</title>
+  <style>
+    :root { --bg:#0f1115; --card:#171a21; --border:#2a2f3a; --text:#e6e9ef; --muted:#9aa3b2; --accent:#4c8dff; --ok:#2ea043; --err:#e5534b; --warn:#d29922; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--card); }
+    header h1 { margin:0; font-size:16px; }
+    .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .btn { padding:6px 12px; border-radius:7px; border:1px solid var(--border); background:#222630; color:var(--text); cursor:pointer; text-decoration:none; font-size:13px; }
+    .btn:hover { background:#2b303c; }
+    .btn.danger { background:#3c1f22; border-color:#6b2d34; color:#ff9ea3; }
+    .btn.danger:hover { background:#51272b; }
+    main { max-width:1180px; margin:18px auto; padding:0 16px; display:grid; gap:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+    .card-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+    .muted { color:var(--muted); font-size:12px; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:#222630; }
+    .badge.ok { color:#7ee787; border-color:rgba(46,160,67,.45); background:rgba(46,160,67,.12); }
+    .badge.err { color:#ffa198; border-color:rgba(229,83,75,.45); background:rgba(229,83,75,.12); }
+    .badge.run { color:#e3b341; border-color:rgba(210,153,34,.45); background:rgba(210,153,34,.12); }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+    th { color:var(--muted); font-weight:500; }
+    tr.selected { background:rgba(76,141,255,.1); }
+    tr:hover { background:rgba(255,255,255,.03); cursor:pointer; }
+    .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+    pre { margin:6px 0 0; padding:10px; background:#0b0d11; border:1px solid var(--border); border-radius:8px; max-height:280px; overflow:auto; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+    .hide { display:none; }
+    .warn-box { padding:8px 10px; border-radius:8px; background:rgba(229,83,75,.12); border:1px solid rgba(229,83,75,.4); color:#ffa198; margin-bottom:10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="actions">
+      <a class="btn" href="/ui" id="backLink">返回控制台</a>
+      <h1 id="pageTitle">任务</h1>
+      <span id="jobCount" class="badge">0</span>
+    </div>
+    <div class="actions">
+      <label class="muted"><input id="autoRefresh" type="checkbox" checked /> <span id="lblAuto">自动刷新</span></label>
+      <button class="btn" id="btnRefresh" onclick="loadJobs()">刷新</button>
+      <button class="btn" id="btnLang" onclick="toggleLang()">EN</button>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <div id="errBox" class="warn-box hide"></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th id="thId">ID</th>
+              <th id="thStatus">状态</th>
+              <th id="thLabel">命令</th>
+              <th id="thCwd">目录</th>
+              <th id="thStarted">开始时间</th>
+              <th id="thAct">操作</th>
+            </tr>
+          </thead>
+          <tbody id="jobsBody"><tr><td colspan="6" class="muted" id="emptyCell">暂无任务</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="detailCard" class="card hide">
+      <div class="card-head">
+        <div>
+          <strong class="mono" id="detId"></strong>
+          <span id="detStatus" class="badge" style="margin-left:8px"></span>
+        </div>
+        <button id="detKill" class="btn danger hide" onclick="killJob(selectedId)">终止</button>
+      </div>
+      <div class="muted" id="lblOut">stdout</div>
+      <pre id="detStdout"></pre>
+      <div class="muted" style="margin-top:10px" id="lblErr">stderr</div>
+      <pre id="detStderr"></pre>
+    </section>
+  </main>
+  <script>
+    const T = {
+      zh: { back:'返回控制台', title:'任务', auto:'自动刷新', refresh:'刷新', id:'ID', status:'状态', label:'命令', cwd:'目录', started:'开始时间', act:'操作', empty:'暂无任务', kill:'终止', view:'详情', confirmKill:'确认终止任务 ', lang:'EN' },
+      en: { back:'Console', title:'Jobs', auto:'Auto refresh', refresh:'Refresh', id:'ID', status:'Status', label:'Command', cwd:'Directory', started:'Started', act:'Actions', empty:'No jobs', kill:'Kill', view:'View', confirmKill:'Kill job ', lang:'中文' }
+    };
+    let lang = localStorage.getItem('cmcp_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+    if (!T[lang]) lang = 'zh';
+    let selectedId = null;
+    let jobs = [];
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    function tr(k) { return T[lang][k] || k; }
+    function applyLang() {
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+      document.title = tr('title');
+      document.getElementById('backLink').textContent = tr('back');
+      document.getElementById('pageTitle').textContent = tr('title');
+      document.getElementById('lblAuto').textContent = tr('auto');
+      document.getElementById('btnRefresh').textContent = tr('refresh');
+      document.getElementById('btnLang').textContent = tr('lang');
+      document.getElementById('thId').textContent = tr('id');
+      document.getElementById('thStatus').textContent = tr('status');
+      document.getElementById('thLabel').textContent = tr('label');
+      document.getElementById('thCwd').textContent = tr('cwd');
+      document.getElementById('thStarted').textContent = tr('started');
+      document.getElementById('thAct').textContent = tr('act');
+      document.getElementById('detKill').textContent = tr('kill');
+      renderJobs();
+    }
+    function toggleLang() {
+      lang = lang === 'zh' ? 'en' : 'zh';
+      localStorage.setItem('cmcp_lang', lang);
+      applyLang();
+    }
+    function badgeCls(st) {
+      if (st === 'running') return 'badge run';
+      if (st === 'completed') return 'badge ok';
+      return 'badge err';
+    }
+    async function loadJobs() {
+      const err = document.getElementById('errBox');
+      err.classList.add('hide');
+      try {
+        const res = await fetch('/api/jobs', { credentials:'same-origin' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+        document.getElementById('jobCount').textContent = String(jobs.length);
+        renderJobs();
+        if (selectedId) await loadDetail(selectedId);
+      } catch (e) {
+        err.textContent = String(e?.message || e);
+        err.classList.remove('hide');
+      }
+    }
+    function renderJobs() {
+      const body = document.getElementById('jobsBody');
+      if (!jobs.length) {
+        body.innerHTML = `<tr><td colspan="6" class="muted">${esc(tr('empty'))}</td></tr>`;
+        return;
+      }
+      body.innerHTML = jobs.map(j => {
+        const active = j.status === 'running';
+        const ts = String(j.startedAt || '').replace('T', ' ').slice(0, 19);
+        const sel = j.jobId === selectedId ? ' class="selected"' : '';
+        return `<tr${sel} onclick="selectJob('${esc(j.jobId)}')">
+          <td class="mono">${esc(j.jobId)}</td>
+          <td><span class="${badgeCls(j.status)}">${esc(j.status)}</span></td>
+          <td class="mono">${esc(j.label || '')}</td>
+          <td class="mono muted">${esc(j.cwd || '')}</td>
+          <td class="mono muted">${esc(ts)}</td>
+          <td onclick="event.stopPropagation()">
+            ${active ? `<button class="btn danger" onclick="killJob('${esc(j.jobId)}')">${esc(tr('kill'))}</button>` : `<button class="btn" onclick="selectJob('${esc(j.jobId)}')">${esc(tr('view'))}</button>`}
+          </td>
+        </tr>`;
+      }).join('');
+    }
+    async function selectJob(id) {
+      selectedId = id;
+      renderJobs();
+      await loadDetail(id);
+    }
+    async function loadDetail(id) {
+      const card = document.getElementById('detailCard');
+      const res = await fetch('/api/jobs/' + encodeURIComponent(id) + '?tailLines=200', { credentials:'same-origin' });
+      if (!res.ok) return;
+      const d = await res.json();
+      card.classList.remove('hide');
+      document.getElementById('detId').textContent = d.jobId || id;
+      const st = document.getElementById('detStatus');
+      st.textContent = d.status || '';
+      st.className = badgeCls(d.status);
+      document.getElementById('detKill').classList.toggle('hide', d.status !== 'running');
+      document.getElementById('detStdout').textContent = d.stdoutTail || '';
+      document.getElementById('detStderr').textContent = d.stderrTail || '';
+    }
+    async function killJob(id) {
+      if (!id || !confirm(tr('confirmKill') + id + '?')) return;
+      const res = await fetch('/api/jobs/' + encodeURIComponent(id) + '/kill', { method:'POST', credentials:'same-origin' });
+      if (res.ok) await loadJobs();
+    }
+    setInterval(() => { if (document.getElementById('autoRefresh').checked) loadJobs(); }, 3000);
+    applyLang();
+    loadJobs();
+  </script>
+</body>
+</html>
+""";
 
     private static string RenderApprovalHtml(string heading, string detail, string? id, string? sig, ApprovalStatus? status)
     {
