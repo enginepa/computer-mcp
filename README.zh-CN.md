@@ -21,7 +21,7 @@ ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时�
 ### 安全边界与规划
 
 - **当前定位**：ComputerMcp 提供的是**应用层防误操作与常规越权防护栏**，而非操作系统或容器级强隔离沙箱。当前高危确认采用绑定会话与目录的带内 `confirmToken`。
-- **后续规划**：带外 `/ui` 交互式人工审批、控制面与数据面鉴权拆分，以及面向本地编码 CLI 的多 Profile 路由，例如纯桌面 `/gui` 子集。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+- **后续规划**：控制面与数据面鉴权拆分、工作区信任白名单，以及薄跨平台后端接口（`IGuiBackend` / `IWorkerAdapter`）。带外 `/ui/approve` 与动态多分组路由（`/computer`、`/gui` 与自定义 `/<slug>`）已于 `v1.6.0` 正式落地。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 核心能力
 
@@ -30,7 +30,7 @@ ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时�
 | **L1 · CLI、文件与派单** | 10 + 2 | 同步优先 `run_cmd`，默认 UTF-8 Git Bash、超时自动转后台并由 `job_ctl` 交互管理；支持多编码与 >4 MB / 64 位 >2 GB 流式读取及 NTFS 共享重试的 `read_file`；支持多块替换、失配 15 行上下文提示与落盘前 `verifyCmd` 校验的原子 `edit_file`；`write_file`、`list_dir`、`fs_ops`；原生 `rg`/`fd` 封装 `grep_code` 批量 `patterns[]` 与 `find_files` `includeIgnored`；多通道 `dispatch_worker` 及网关桥接 `upstream_tools`、`upstream_call`。 |
 | **L2–L4 · Windows GUI** | 15 | 融合 `UIAutomation + WinRT OCR`、包围盒去重、`rootWebAreaOnly` 与 `diffFromLast` 增量模式的 `get_screen_snapshot`；支持 1–25 步批量预校验执行与 `wait_for_ui` 的 `run_steps`；默认无焦点优先的 `click_element` 与 `type_into_element`；多尺度灰度模板匹配 `find_icon`；支持按窗口防遮挡 `PrintWindow` 与局部 1:1 物理像素裁剪的 `take_screenshot` 并附带 `captureSource` 与体积元数据；`list_windows`、`focus_window`、`annotate_screen` 及 Win32 `SendInput` 兜底。 |
 | **非 CDP 浏览器桥接** | 扩展 | 位于 `extensions/browser-bridge/server/index.mjs` 的 Manifest V3 扩展与本地 stdio MCP 服务，零 CDP 与 `chrome.debugger` 依赖，支持本地 Token 鉴权、AI 标签组隔离、可选只读模式、重复列表聚类、反蜜罐过滤与 DOM 差分。 |
-| **单端口统一网关** | `--gateway` | 内置 OAuth 2.1、PKCE `S256`、RFC 7591 DCR、RFC 9728 受保护资源元数据、CSRF 防护、`Host` DNS 重绑定守卫、暴力破解锁定与 SHA-256 持久化令牌。同端口暴露进程内 `/computer` 与隔离的外部 `stdio`/`http` 上游路由、Token 统计 `GET /metrics/tokens`、多渠道完成通知 `POST /api/notify`、Windows 原生托盘图标与本地中英双语控制面板 `GET /ui`。 |
+| **单端口统一网关** | `--gateway` | 内置 OAuth 2.1、PKCE `S256`、RFC 7591 DCR、RFC 9728 受保护资源元数据、CSRF 防护、`Host` DNS 重绑定守卫、暴力破解锁定与 SHA-256 持久化令牌。同端口暴露动态端点分组（`/computer`、`/gui` 与自定义 `/<slug>`，支持按分组控制工具子集、安全护栏开关与可用模型池）及隔离的外部 `stdio`/`http` 上游路由、Token 统计 `GET /metrics/tokens`、带调用方来源归属的完成与审批通知、Windows 原生托盘图标与本地 5 页签中英双语控制面板 `GET /ui`。 |
 
 ## 快速开始
 

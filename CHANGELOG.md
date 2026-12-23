@@ -2,6 +2,19 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.6.0] - 2026-12-23
+
+### Added
+- **5-Tab Bilingual `/ui` Console (`SettingsUiPage`)**: Redesigned the loopback-protected `/ui` control plane (zero external CDN dependencies) into five tabs: **Overview**, **Groups**, **Models**, **Decisions**, and **Settings**, with live token telemetry, endpoint URL copy, recent audit/block summaries (`GET /api/audit/recent`), and configurable global rule filenames.
+- **Dynamic Endpoint Groups (`EndpointGroupConfig`, `/api/groups`, `/{slug}`)**: Create, edit, and delete dynamic MCP endpoint profiles (built-in `/computer` full access and `/gui` GUI-only with rule injection disabled) with instant hot routing, per-group module/tool filtering (`ERR_TOOL_DISABLED_IN_GROUP`), per-group workspace rule injection toggle, per-group safety guardrail toggle (for agent engines with native hooks, while always retaining hard power-control blocking and secret redaction), and per-group allowed model pools (`ERR_WORKER_POOL_NOT_ALLOWED_IN_GROUP`).
+- **Custom Named Model Pools (`/api/workers/pools`)**: Upgraded fixed `coding`/`deep`/`free` routing tiers into freely creatable, editable, and reorderable named model pools integrated with endpoint group access policies.
+- **StrategyCache v2 Execution-Method Decision Tree & Manual Pinning (`/api/strategy`)**: Extended `StrategyCache` to `(processName, windowClass, controlType)` triples tracking UIA Invoke/Value, background message, physical click, and OCR fallback outcomes with deterministic local-rect and control-state feedback, 5s implicit-retry negative feedback, 2-failure forced fallback, and `/api/strategy` pin/reset/export/import APIs.
+- **Caller Attribution in Notifications (`CallerAttribution`, `JobNotifier`, `ApprovalQueue`)**: Captured MCP `initialize` `clientInfo.name`/version and endpoint group path per session and threaded caller metadata (client, endpoint group, worker channel/pool, binding alias, and redacted task preview) into job completion and approval notifications.
+- **High-Throughput L1 & GUI Primitives (Zero New Top-Level Tools)**:
+  - `edit_file`: Added two-phase memory-validated multi-file `files[]` atomic writes and `verifyCmd` 10s synchronous short-wait with seamless background `verifyJobId` handoff (no silent rollback after async handoff).
+  - `grep_code`: Added optional `contextLines` (`0..10`) across both `rg -C` and the built-in fallback scanner.
+  - `run_steps`: Added top-level/step-level `expectedWindow` foreground focus-drift guard, semantic `click_target` unique-match resolution (`ERR_AMBIGUOUS_TARGET` with candidate list), and lightweight `failureSnapshot` diffs attached on step failure.
+
 ## [1.5.0] - 2026-12-22
 
 ### Added
