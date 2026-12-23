@@ -573,10 +573,6 @@ public sealed class McpGatewayHost
             Interlocked.Increment(ref _totalRequests);
             PruneSessions();
 
-            string sessionId = ResolveSessionId(ctx);
-            _sessions[sessionId] = DateTimeOffset.UtcNow;
-            ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
-
             JsonObject? msg;
             try
             {
@@ -594,6 +590,11 @@ public sealed class McpGatewayHost
                 ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                 return;
             }
+
+            string? rpcMethod = msg["method"]?.GetValue<string>();
+            string sessionId = ResolveSessionId(ctx, rpcMethod);
+            _sessions[sessionId] = DateTimeOffset.UtcNow;
+            ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
 
             LogSessionProbeIfEnabled(ctx, group.Path, sessionId, msg);
 
@@ -704,10 +705,6 @@ public sealed class McpGatewayHost
             Interlocked.Increment(ref _totalRequests);
             PruneSessions();
 
-            string sessionId = ResolveSessionId(ctx);
-            _sessions[sessionId] = DateTimeOffset.UtcNow;
-            ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
-
             JsonObject? msg;
             try
             {
@@ -725,6 +722,11 @@ public sealed class McpGatewayHost
                 ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                 return;
             }
+
+            string? rpcMethod = msg["method"]?.GetValue<string>();
+            string sessionId = ResolveSessionId(ctx, rpcMethod);
+            _sessions[sessionId] = DateTimeOffset.UtcNow;
+            ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
 
             if (isInProcessComputer)
             {
@@ -797,15 +799,33 @@ public sealed class McpGatewayHost
         });
     }
 
-    private string ResolveSessionId(HttpContext ctx)
+    private static bool IsValidSessionId(string id)
+    {
+        if (string.IsNullOrEmpty(id) || id.Length > 128) return false;
+        foreach (char c in id)
+        {
+            if (char.IsControl(c) || char.IsWhiteSpace(c)) return false;
+        }
+        return true;
+    }
+
+    private string ResolveSessionId(HttpContext ctx, string? rpcMethod = null)
     {
         string explicitId = ctx.Request.Headers["Mcp-Session-Id"].FirstOrDefault()?.Trim() ?? string.Empty;
-        if (!string.IsNullOrWhiteSpace(explicitId))
+        if (IsValidSessionId(explicitId))
         {
             return explicitId;
         }
 
-        // Stateless HTTP MCP clients (e.g. Gemini Web) may omit Mcp-Session-Id across calls;
+        // Every fresh MCP initialize handshake without an explicit Mcp-Session-Id receives
+        // a distinct random session ID so concurrent conversations sharing one OAuth token
+        // stay isolated (verified: Gemini Web & Antigravity echo Mcp-Session-Id on later calls).
+        if (string.Equals(rpcMethod, "initialize", StringComparison.Ordinal))
+        {
+            return "sess_" + Guid.NewGuid().ToString("N")[..16];
+        }
+
+        // Fallback for truly stateless non-initialize requests that omit Mcp-Session-Id:
         // derive a stable per-token session key so workspace rule deduplication stays effective.
         string authHeader = ctx.Request.Headers.Authorization.FirstOrDefault() ?? string.Empty;
         if (!string.IsNullOrWhiteSpace(authHeader))

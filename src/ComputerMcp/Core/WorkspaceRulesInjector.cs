@@ -157,9 +157,12 @@ public sealed class WorkspaceRulesInjector
             if (Directory.Exists(globalSkills)) skillRoots.Add(globalSkills);
         }
 
-        foreach (string skillRoot in skillRoots.Distinct(StringComparer.OrdinalIgnoreCase))
+        var seenCanonicalRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string skillRoot in skillRoots)
         {
-            TryAppendSkillsIndex(sb, seen, skillRoot, ref remaining);
+            string canonical = CanonicalizeDirectoryPath(skillRoot);
+            if (!seenCanonicalRoots.Add(canonical)) continue;
+            TryAppendSkillsIndex(sb, seen, skillRoot, canonical, ref remaining);
         }
 
         return sb.Length > 0 ? sb.ToString().TrimEnd() : null;
@@ -327,10 +330,26 @@ public sealed class WorkspaceRulesInjector
         }
     }
 
+    private static string CanonicalizeDirectoryPath(string dir)
+    {
+        string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        try
+        {
+            FileSystemInfo? target = new DirectoryInfo(full).ResolveLinkTarget(returnFinalTarget: true);
+            if (target is not null && !string.IsNullOrWhiteSpace(target.FullName))
+            {
+                return Path.GetFullPath(target.FullName).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+        }
+        catch { }
+        return full;
+    }
+
     private static void TryAppendSkillsIndex(
         StringBuilder sb,
         ConcurrentDictionary<string, string> seen,
         string skillRoot,
+        string canonicalSkillRoot,
         ref int remaining)
     {
         if (remaining <= 128 || !Directory.Exists(skillRoot)) return;
@@ -351,7 +370,7 @@ public sealed class WorkspaceRulesInjector
             if (entries.Count == 0) return;
 
             string body = string.Join('\n', entries);
-            string key = $"skills-index:{Path.GetFullPath(skillRoot)}";
+            string key = $"skills-index:{canonicalSkillRoot}";
             string fingerprint = ComputeShortHash(body);
             if (!TryClaimVersion(seen, key, fingerprint)) return;
 

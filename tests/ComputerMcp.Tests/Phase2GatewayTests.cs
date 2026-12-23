@@ -662,4 +662,120 @@ public sealed class Phase2GatewayTests : IDisposable
             await gwApp.StopAsync();
         }
     }
+
+    [Fact]
+    public async Task Gateway_Initialize_IssuesDistinctRandomSessions_IsolatingRuleInjection()
+    {
+        string projDir = Path.Combine(_tempDir, "init-session-iso");
+        Directory.CreateDirectory(projDir);
+        File.WriteAllText(Path.Combine(projDir, "AGENTS.md"), "# Init Isolation\nINIT_ISO_MARKER_42\n");
+        string sampleFile = Path.Combine(projDir, "hello.txt");
+        File.WriteAllText(sampleFile, "hi");
+
+        int gatewayPort = GetFreePort();
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{gatewayPort}",
+            ExternalUrl = $"http://127.0.0.1:{gatewayPort}",
+            DataDir = Path.Combine(_tempDir, "data-init-iso"),
+            AuditLogPath = Path.Combine(_tempDir, "audit-init-iso.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes = [],
+        };
+
+        const string staticToken = "gw-init-iso-token";
+        var host = new McpGatewayHost(cfg, password: "pw", staticBearerToken: staticToken);
+        var gwApp = host.BuildWebApplication();
+        await gwApp.StartAsync();
+
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{gatewayPort}") };
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", staticToken);
+
+            var initBody = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 1,
+                ["method"] = "initialize",
+                ["params"] = new JsonObject { ["protocolVersion"] = "2025-11-25" },
+            };
+
+            var init1 = await client.PostAsync("/computer", new StringContent(initBody.ToJsonString(), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, init1.StatusCode);
+            string sid1 = init1.Headers.GetValues("Mcp-Session-Id").First();
+            Assert.StartsWith("sess_", sid1);
+
+            var init2 = await client.PostAsync("/computer", new StringContent(initBody.ToJsonString(), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, init2.StatusCode);
+            string sid2 = init2.Headers.GetValues("Mcp-Session-Id").First();
+            Assert.StartsWith("sess_", sid2);
+            Assert.NotEqual(sid1, sid2);
+
+            async Task<string> ReadWithSession(string sid, int reqId)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "/computer");
+                req.Headers.Add("Mcp-Session-Id", sid);
+                req.Content = new StringContent(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = reqId,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = "read_file",
+                        ["arguments"] = new JsonObject { ["path"] = sampleFile },
+                    },
+                }.ToJsonString(), Encoding.UTF8, "application/json");
+                var resp = await client.SendAsync(req);
+                Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+                return await resp.Content.ReadAsStringAsync();
+            }
+
+            // Session 1 gets rules on first read, deduplicated on second read
+            Assert.Contains("INIT_ISO_MARKER_42", await ReadWithSession(sid1, 2));
+            Assert.DoesNotContain("INIT_ISO_MARKER_42", await ReadWithSession(sid1, 3));
+
+            // Session 2 (sharing the same Bearer token) still gets rules on its own first read
+            Assert.Contains("INIT_ISO_MARKER_42", await ReadWithSession(sid2, 4));
+            Assert.DoesNotContain("INIT_ISO_MARKER_42", await ReadWithSession(sid2, 5));
+        }
+        finally
+        {
+            await gwApp.StopAsync();
+        }
+    }
+
+    [Fact]
+    public void WorkspaceRulesInjector_DeduplicatesJunctionSkillRoots()
+    {
+        string rootDir = Path.Combine(_tempDir, "junction-skills-root");
+        string realSkills = Path.Combine(rootDir, ".agents", "skills");
+        string skillDir = Path.Combine(realSkills, "demo-skill");
+        Directory.CreateDirectory(skillDir);
+        File.WriteAllText(Path.Combine(skillDir, "SKILL.md"), "---\nname: demo-skill\ndescription: \"Demo junction dedup skill\"\n---\n");
+
+        string childDir = Path.Combine(rootDir, "sub");
+        string childAgents = Path.Combine(childDir, ".agents");
+        Directory.CreateDirectory(childAgents);
+        string junctionSkills = Path.Combine(childAgents, "skills");
+
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionSkills}\" \"{realSkills}\"")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        proc.WaitForExit(5000);
+        Assert.Equal(0, proc.ExitCode);
+
+        var injector = new ComputerMcp.Core.WorkspaceRulesInjector();
+        string? injected = injector.CollectNewRulesForPath("sess_junction_test", childDir, globalRuleFilenames: []);
+        Assert.NotNull(injected);
+
+        int count = System.Text.RegularExpressions.Regex.Matches(injected!, "demo-skill: Demo junction dedup skill").Count;
+        Assert.Equal(1, count);
+    }
 }
