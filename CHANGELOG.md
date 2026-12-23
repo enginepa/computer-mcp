@@ -2,6 +2,14 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.6.1] - 2026-12-23
+
+### Added
+- **Per-Client Sync Timeout Overrides (`ClientTimeoutOverrides`)**: Automatically caps effective `run_cmd` and `dispatch_worker` synchronous wait timeouts based on MCP handshake `clientInfo.name` (e.g., `lumenflow` -> `8000ms` / `6000ms`) when no smaller explicit timeout is supplied.
+- **Non-Blocking Out-of-Band Approval Continuation (`awaiting_approval`)**: Caps synchronous wait on approval-gated calls to a short threshold, returning structured `awaiting_approval` metadata (`approvalId`, signed `approveUrl`, `expiresAt`) and supporting single-use continuation via `confirmToken="approval:<id>"`.
+- **Expired-ID Inline Diffs (`click_element` / `type_into_element`)**: Attaches lightweight foreground `failureSnapshot` diffs when targeting stale or missing element IDs, avoiding redundant snapshot round trips.
+- **Atomic Clipboard Paste Mode (`type_text`)**: Added optional `pasteMode` (`"typing" | "clipboard" | "auto"`) with non-text clipboard preservation (never overwrites images/file drop lists) and delayed plain-text restoration in `finally`, plus multi-monitor negative-coordinate and mixed-DPI regression tests.
+
 ## [1.6.0] - 2026-12-23
 
 ### Added
