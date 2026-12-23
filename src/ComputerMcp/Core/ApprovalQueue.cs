@@ -60,7 +60,9 @@ public sealed record ApprovalCheckResult(
     string? Code = null,
     string? Reason = null,
     string? ApprovalId = null,
-    string? Status = null);
+    string? Status = null,
+    string? ApproveUrl = null,
+    DateTimeOffset? ExpiresAtUtc = null);
 
 /// <summary>
 /// Out-of-band human approval queue for high-risk actions.
@@ -69,25 +71,45 @@ public sealed record ApprovalCheckResult(
 /// </summary>
 public sealed class ApprovalQueue
 {
+    public const string TokenPrefix = "approval:";
+    public const int DefaultWaitTimeoutMs = 8_000;
     public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
-    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(8);
+    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromMilliseconds(DefaultWaitTimeoutMs);
     private const int MaxRetainedRecords = 100;
 
     private readonly byte[] _hmacKey;
     private readonly TimeSpan _ttl;
     private readonly TimeSpan _waitTimeout;
+    private readonly Func<ApprovalRecord, string> _approveUrlBuilder;
     private readonly ConcurrentDictionary<string, ApprovalRecord> _records = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ApprovalStatus>> _waiters = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
     public event Action<ApprovalRecord>? OnCreated;
 
-    public ApprovalQueue(TimeSpan? ttl = null, TimeSpan? waitTimeout = null)
+    public ApprovalQueue(
+        TimeSpan? ttl = null,
+        TimeSpan? waitTimeout = null,
+        Func<ApprovalRecord, string>? approveUrlBuilder = null)
     {
         _hmacKey = RandomNumberGenerator.GetBytes(32);
         _ttl = ttl ?? DefaultTtl;
         _waitTimeout = waitTimeout ?? DefaultWaitTimeout;
+        _approveUrlBuilder = approveUrlBuilder ?? (r => $"/ui/approve/{r.Id}?sig={r.Signature}");
     }
+
+    public static string NormalizeApprovalId(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return string.Empty;
+        string trimmed = token.Trim();
+        if (trimmed.StartsWith(TokenPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed[TokenPrefix.Length..].Trim();
+        }
+        return trimmed;
+    }
+
+    public string BuildApproveUrl(ApprovalRecord record) => _approveUrlBuilder(record);
 
     public static string BuildFingerprint(string sessionId, string? cwd, string tool, string target)
     {
@@ -115,7 +137,8 @@ public sealed class ApprovalQueue
         string sessionId,
         string? cwd,
         CancellationToken ct = default,
-        CallerAttribution? attribution = null)
+        CallerAttribution? attribution = null,
+        TimeSpan? waitTimeoutOverride = null)
     {
         PruneExpired();
         string fingerprint = BuildFingerprint(sessionId, cwd, tool, target);
@@ -123,8 +146,8 @@ public sealed class ApprovalQueue
         // 1. Existing approvalId provided: verify binding and consume once if Approved
         if (!string.IsNullOrWhiteSpace(approvalId))
         {
-            string id = approvalId.Trim();
-            if (!_records.TryGetValue(id, out ApprovalRecord? existing))
+            string id = NormalizeApprovalId(approvalId);
+            if (id.Length == 0 || !_records.TryGetValue(id, out ApprovalRecord? existing))
             {
                 return new ApprovalCheckResult(false, "ERR_APPROVAL_NOT_FOUND", $"审批单 {id} 不存在或已过期。", id, "not_found");
             }
@@ -158,7 +181,7 @@ public sealed class ApprovalQueue
                 }
             }
 
-            return await WaitForDecisionAsync(existing, ct);
+            return await WaitForDecisionAsync(existing, ct, waitTimeoutOverride);
         }
 
         // 2. No approvalId: deduplicate active pending record for same fingerprint, or create new
@@ -202,15 +225,28 @@ public sealed class ApprovalQueue
             try { OnCreated?.Invoke(record); } catch { /* notification errors never break approval gate */ }
         }
 
-        return await WaitForDecisionAsync(record, ct);
+        return await WaitForDecisionAsync(record, ct, waitTimeoutOverride);
     }
 
-    private async Task<ApprovalCheckResult> WaitForDecisionAsync(ApprovalRecord record, CancellationToken ct)
+    private async Task<ApprovalCheckResult> WaitForDecisionAsync(
+        ApprovalRecord record,
+        CancellationToken ct,
+        TimeSpan? waitTimeoutOverride = null)
     {
-        if (_waitTimeout > TimeSpan.Zero && _waiters.TryGetValue(record.Id, out var tcs))
+        TimeSpan effectiveWait = _waitTimeout;
+        if (waitTimeoutOverride.HasValue && waitTimeoutOverride.Value < effectiveWait)
+        {
+            effectiveWait = waitTimeoutOverride.Value;
+        }
+        if (effectiveWait < TimeSpan.Zero)
+        {
+            effectiveWait = TimeSpan.Zero;
+        }
+
+        if (effectiveWait > TimeSpan.Zero && _waiters.TryGetValue(record.Id, out var tcs))
         {
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linkedCts.CancelAfter(_waitTimeout);
+            linkedCts.CancelAfter(effectiveWait);
             try
             {
                 await tcs.Task.WaitAsync(linkedCts.Token);
@@ -242,12 +278,15 @@ public sealed class ApprovalQueue
                 return new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {record.Id} 已超时失效，请重新发起。", record.Id, "expired");
             }
 
+            string approveUrl = BuildApproveUrl(record);
             return new ApprovalCheckResult(
                 false,
                 "ERR_APPROVAL_REQUIRED",
-                $"[需要人工带外审批] {record.RiskLabel}。已生成审批单 {record.Id} 并推送通知，请用户在 /ui 或审批链接中点击允许/拒绝；获批后携带 confirmToken=\"{record.Id}\" 重试原请求（5 分钟内单次有效，AI 无法自行放行）。",
+                $"[需要人工带外审批] {record.RiskLabel}。已生成审批单 {record.Id} 并推送通知，请在 /ui/approve 或审批链接中点击允许/拒绝；获批后携带 confirmToken=\"approval:{record.Id}\" 重试原请求（5 分钟内单次有效，AI 无法自行放行）。",
                 record.Id,
-                "awaiting_approval");
+                "awaiting_approval",
+                approveUrl,
+                record.ExpiresAtUtc);
         }
     }
 

@@ -424,6 +424,18 @@ public sealed class WorkerPolicySettings
     }
 }
 
+public sealed class ClientTimeoutOverride
+{
+    public int? RunCmdTimeoutMs { get; set; }
+    public int? WorkerTimeoutMs { get; set; }
+
+    public ClientTimeoutOverride Clone() => new()
+    {
+        RunCmdTimeoutMs = RunCmdTimeoutMs,
+        WorkerTimeoutMs = WorkerTimeoutMs,
+    };
+}
+
 public sealed class RuntimeSettingsData
 {
     public string DefaultShell { get; set; } = "bash";
@@ -436,6 +448,7 @@ public sealed class RuntimeSettingsData
     public int DefaultClickHoldMs { get; set; } = 35;
     public int DefaultRunCmdTimeoutMs { get; set; } = 15_000;
     public int DefaultWorkerTimeoutMs { get; set; } = 12_000;
+    public Dictionary<string, ClientTimeoutOverride> ClientTimeoutOverrides { get; set; } = CreateDefaultClientTimeoutOverrides();
     public List<string> GlobalRuleFilenames { get; set; } = ["GEMINI.md", "AGENTS.md"];
     public bool Paused { get; set; } = false;
     public NotificationSettings Notifications { get; set; } = new();
@@ -443,6 +456,16 @@ public sealed class RuntimeSettingsData
     public WorkerPolicySettings WorkerPolicy { get; set; } = new();
     public List<EndpointGroupConfig> EndpointGroups { get; set; } = EndpointGroupConfig.CreateDefaultGroups();
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+
+    public static Dictionary<string, ClientTimeoutOverride> CreateDefaultClientTimeoutOverrides() =>
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["lumenflow"] = new ClientTimeoutOverride
+            {
+                RunCmdTimeoutMs = 8_000,
+                WorkerTimeoutMs = 6_000,
+            },
+        };
 
     public RuntimeSettingsData Clone() => new()
     {
@@ -456,6 +479,11 @@ public sealed class RuntimeSettingsData
         DefaultClickHoldMs = DefaultClickHoldMs,
         DefaultRunCmdTimeoutMs = DefaultRunCmdTimeoutMs,
         DefaultWorkerTimeoutMs = DefaultWorkerTimeoutMs,
+        ClientTimeoutOverrides = ClientTimeoutOverrides is null
+            ? CreateDefaultClientTimeoutOverrides()
+            : ClientTimeoutOverrides
+                .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+                .ToDictionary(kv => kv.Key.Trim(), kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase),
         GlobalRuleFilenames = new List<string>(GlobalRuleFilenames ?? ["GEMINI.md", "AGENTS.md"]),
         Paused = Paused,
         Notifications = (Notifications ?? new NotificationSettings()).Clone(),
@@ -480,6 +508,7 @@ public sealed class RuntimeSettingsPatch
     public int? DefaultClickHoldMs { get; set; }
     public int? DefaultRunCmdTimeoutMs { get; set; }
     public int? DefaultWorkerTimeoutMs { get; set; }
+    public Dictionary<string, ClientTimeoutOverride>? ClientTimeoutOverrides { get; set; }
     public List<string>? GlobalRuleFilenames { get; set; }
     public bool? Paused { get; set; }
     public NotificationSettings? Notifications { get; set; }
@@ -592,6 +621,42 @@ public sealed class RuntimeSettings
         get { lock (_gate) return _data.DefaultWorkerTimeoutMs; }
     }
 
+    public IReadOnlyDictionary<string, ClientTimeoutOverride> ClientTimeoutOverrides
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return NormalizeClientTimeoutOverrides(_data.ClientTimeoutOverrides);
+            }
+        }
+    }
+
+    public ClientTimeoutOverride? MatchClientTimeoutOverride(string? clientName)
+    {
+        if (string.IsNullOrWhiteSpace(clientName)) return null;
+        string needle = clientName.Trim();
+        lock (_gate)
+        {
+            if (_data.ClientTimeoutOverrides is null || _data.ClientTimeoutOverrides.Count == 0)
+                return null;
+
+            ClientTimeoutOverride? best = null;
+            int bestLen = -1;
+            foreach (var kv in _data.ClientTimeoutOverrides)
+            {
+                string pattern = kv.Key?.Trim() ?? string.Empty;
+                if (pattern.Length == 0 || kv.Value is null) continue;
+                if (needle.Contains(pattern, StringComparison.OrdinalIgnoreCase) && pattern.Length > bestLen)
+                {
+                    best = kv.Value;
+                    bestLen = pattern.Length;
+                }
+            }
+            return best?.Clone();
+        }
+    }
+
     public IReadOnlyList<string> GlobalRuleFilenames
     {
         get { lock (_gate) return _data.GlobalRuleFilenames.ToArray(); }
@@ -689,6 +754,11 @@ public sealed class RuntimeSettings
             if (patch.DefaultWorkerTimeoutMs.HasValue)
             {
                 next.DefaultWorkerTimeoutMs = Math.Clamp(patch.DefaultWorkerTimeoutMs.Value, 1_000, 300_000);
+            }
+
+            if (patch.ClientTimeoutOverrides is not null)
+            {
+                next.ClientTimeoutOverrides = NormalizeClientTimeoutOverrides(patch.ClientTimeoutOverrides);
             }
 
             if (patch.GlobalRuleFilenames is not null)
@@ -790,6 +860,9 @@ public sealed class RuntimeSettings
             DefaultClickHoldMs = Math.Clamp(data.DefaultClickHoldMs, 0, 500),
             DefaultRunCmdTimeoutMs = data.DefaultRunCmdTimeoutMs <= 0 ? 15_000 : Math.Clamp(data.DefaultRunCmdTimeoutMs, 1_000, 300_000),
             DefaultWorkerTimeoutMs = data.DefaultWorkerTimeoutMs <= 0 ? 12_000 : Math.Clamp(data.DefaultWorkerTimeoutMs, 1_000, 300_000),
+            ClientTimeoutOverrides = data.ClientTimeoutOverrides is null
+                ? RuntimeSettingsData.CreateDefaultClientTimeoutOverrides()
+                : NormalizeClientTimeoutOverrides(data.ClientTimeoutOverrides),
             GlobalRuleFilenames = data.GlobalRuleFilenames is null
                 ? ["GEMINI.md", "AGENTS.md"]
                 : NormalizeGlobalRuleFilenames(data.GlobalRuleFilenames),
@@ -800,6 +873,31 @@ public sealed class RuntimeSettings
             EndpointGroups = NormalizeEndpointGroups(data.EndpointGroups, validateStrict: false),
             UpdatedAtUtc = data.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : data.UpdatedAtUtc,
         };
+    }
+
+    private static Dictionary<string, ClientTimeoutOverride> NormalizeClientTimeoutOverrides(
+        IDictionary<string, ClientTimeoutOverride>? raw)
+    {
+        var result = new Dictionary<string, ClientTimeoutOverride>(StringComparer.OrdinalIgnoreCase);
+        if (raw is null) return result;
+        foreach (var kv in raw)
+        {
+            string key = (kv.Key ?? string.Empty).Trim();
+            if (key.Length == 0 || kv.Value is null) continue;
+            int? runCmdMs = kv.Value.RunCmdTimeoutMs.HasValue
+                ? Math.Clamp(kv.Value.RunCmdTimeoutMs.Value, 1_000, 300_000)
+                : null;
+            int? workerMs = kv.Value.WorkerTimeoutMs.HasValue
+                ? Math.Clamp(kv.Value.WorkerTimeoutMs.Value, 1_000, 300_000)
+                : null;
+            if (!runCmdMs.HasValue && !workerMs.HasValue) continue;
+            result[key] = new ClientTimeoutOverride
+            {
+                RunCmdTimeoutMs = runCmdMs,
+                WorkerTimeoutMs = workerMs,
+            };
+        }
+        return result;
     }
 
     private static List<string> NormalizeGlobalRuleFilenames(IEnumerable<string>? raw)

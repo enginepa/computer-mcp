@@ -116,6 +116,8 @@ public sealed class GuiServer
     private readonly Action<bool> _ensureUserIdle;
     private readonly Action _pulseOverlay;
     private readonly Action _markAgentInput;
+    private readonly IClipboardAccessor? _clipboardAccessor;
+    private readonly int _postPasteDelayMs;
     private readonly bool _isMockedInput;
     private readonly object _attemptLock = new();
     private ActionAttemptRecord? _lastActionAttempt;
@@ -141,9 +143,11 @@ public sealed class GuiServer
         Action<bool>? ensureUserIdle = null,
         Action? pulseOverlay = null,
         Action? markAgentInput = null,
-        Func<long, ForegroundWindowSummary>? getWindowSummary = null)
+        Func<long, ForegroundWindowSummary>? getWindowSummary = null,
+        IClipboardAccessor? clipboardAccessor = null,
+        int postPasteDelayMs = NativeInput.DefaultPostPasteDelayMs)
     {
-        bool isMockedInput = clickMouse is not null || typeText is not null || typeTextWithMode is not null || pressHotkey is not null;
+        bool isMockedInput = clickMouse is not null || typeText is not null || typeTextWithMode is not null || pressHotkey is not null || clipboardAccessor is not null;
         _isMockedInput = isMockedInput;
         _snapshotEngine = snapshotEngine ?? throw new ArgumentNullException(nameof(snapshotEngine));
         _auditLogger = auditLogger ?? new AuditLogger();
@@ -183,6 +187,8 @@ public sealed class GuiServer
         _ensureUserIdle = ensureUserIdle ?? (isMockedInput ? static _ => { } : force => UserInputWatchdog.EnsureUserIdle(force));
         _pulseOverlay = pulseOverlay ?? (isMockedInput ? static () => { } : () => EdgeGlowOverlay.Pulse());
         _markAgentInput = markAgentInput ?? (isMockedInput ? static () => { } : UserInputWatchdog.MarkAgentInput);
+        _clipboardAccessor = clipboardAccessor;
+        _postPasteDelayMs = Math.Clamp(postPasteDelayMs, 0, 2000);
     }
 
     internal SnapshotEngine SnapshotEngine => _snapshotEngine;
@@ -674,7 +680,27 @@ public sealed class GuiServer
         });
     }
 
-    private object HandleClickElement(JsonObject args)
+    private (SnapshotElement Element, SnapshotSession Session) ResolveElementWithFailureSnapshot(
+        string elementId,
+        string? snapshotId,
+        bool attachFailureSnapshot)
+    {
+        try
+        {
+            SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
+            SnapshotSession session = RequireSession();
+            return (element, session);
+        }
+        catch (SnapshotException ex) when (
+            attachFailureSnapshot &&
+            ex.Code is SnapshotErrorCodes.ElementNotFound or SnapshotErrorCodes.StaleSnapshot)
+        {
+            object failureSnapshot = BuildFailureSnapshot();
+            throw new SnapshotException(ex.Code, ex.Message, ex.Hwnd, ex.ProcessName, ex.Candidates, failureSnapshot);
+        }
+    }
+
+    private object HandleClickElement(JsonObject args, bool attachFailureSnapshot = true)
     {
         string elementId = RequireElementId(args);
         string? snapshotId = GetString(args, "snapshotId");
@@ -687,8 +713,7 @@ public sealed class GuiServer
         int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
         int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
 
-        SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
-        SnapshotSession session = RequireSession();
+        var (element, session) = ResolveElementWithFailureSnapshot(elementId, snapshotId, attachFailureSnapshot);
         ForegroundWindowSummary winSummary = SafeGetWindowSummary(session.Hwnd);
         bool hasWinKey = !string.IsNullOrWhiteSpace(winSummary.ProcessName) || !string.IsNullOrWhiteSpace(winSummary.WindowClass);
         string targetKey = $"el:{element.Id}";
@@ -1141,7 +1166,7 @@ public sealed class GuiServer
         };
     }
 
-    private object HandleTypeIntoElement(JsonObject args)
+    private object HandleTypeIntoElement(JsonObject args, bool attachFailureSnapshot = true)
     {
         string elementId = RequireElementId(args);
         string? snapshotId = GetString(args, "snapshotId");
@@ -1155,8 +1180,7 @@ public sealed class GuiServer
         string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
         int settleMs = GetInt(args, "settleMs", 60);
 
-        SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
-        SnapshotSession session = RequireSession();
+        var (element, session) = ResolveElementWithFailureSnapshot(elementId, snapshotId, attachFailureSnapshot);
         ForegroundWindowSummary winSummary = SafeGetWindowSummary(session.Hwnd);
         bool hasWinKey = !string.IsNullOrWhiteSpace(winSummary.ProcessName) || !string.IsNullOrWhiteSpace(winSummary.WindowClass);
         string targetKey = $"type:{element.Id}";
@@ -1348,14 +1372,28 @@ public sealed class GuiServer
 
     private static object ErrorResult(SnapshotException ex)
     {
-        var payload = new
-        {
-            error = true,
-            code = ex.Code,
-            message = ex.Message,
-            hwnd = ex.Hwnd,
-            processName = ex.ProcessName,
-        };
+        object payload = ex.FailureSnapshot is not null
+            ? new
+            {
+                error = true,
+                code = ex.Code,
+                message = ex.Message,
+                hwnd = ex.Hwnd,
+                processName = ex.ProcessName,
+                failureSnapshot = ex.FailureSnapshot,
+            }
+            : new
+            {
+                error = true,
+                code = ex.Code,
+                message = ex.Message,
+                hwnd = ex.Hwnd,
+                processName = ex.ProcessName,
+            };
+
+        string contentText = ex.FailureSnapshot is not null
+            ? JsonSerializer.Serialize(payload, JsonOpts)
+            : ex.Message;
 
         return new
         {
@@ -1365,7 +1403,7 @@ public sealed class GuiServer
             processName = ex.ProcessName,
             content = new object[]
             {
-                new { type = "text", text = ex.Message }
+                new { type = "text", text = contentText }
             },
             structuredContent = payload,
         };
@@ -1481,10 +1519,42 @@ public sealed class GuiServer
         string text = args["text"]?.GetValue<string>() ?? throw new ArgumentException("缺少 text 参数");
         int delayMs = GetInt(args, "delayMs", 4);
         string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
+        string? rawPasteMode = GetString(args, "pasteMode");
+        string pasteMode = NativeInput.NormalizePasteMode(rawPasteMode);
         int settleMs = GetInt(args, "settleMs", 60);
+
+        bool useClipboard = pasteMode switch
+        {
+            "clipboard" => true,
+            "auto" => NativeInput.ShouldAutoPaste(text),
+            _ => string.Equals(mode, "clipboard", StringComparison.Ordinal),
+        };
+
+        if (useClipboard && (rawPasteMode is not null || _clipboardAccessor is not null))
+        {
+            NativeInput.TypeTextResult res = NativeInput.PasteTextAtomically(
+                text,
+                _clipboardAccessor ?? NativeInput.DefaultClipboard,
+                () => _pressHotkey(["ctrl", "v"]),
+                t => _typeText(t, delayMs),
+                _sleepMs,
+                _postPasteDelayMs,
+                settleMs,
+                runOnSta: _clipboardAccessor is null);
+            _markAgentInput();
+            return TextResult(new
+            {
+                typedLength = text.Length,
+                mode = res.EffectiveMode,
+                pasteMode,
+                usedClipboard = res.UsedClipboard,
+                clipboardPreserved = res.ClipboardPreserved,
+            });
+        }
+
         _typeTextWithMode(text, mode, delayMs, settleMs);
         _markAgentInput();
-        return TextResult(new { typedLength = text.Length, mode });
+        return TextResult(new { typedLength = text.Length, mode, pasteMode });
     }
 
     private object HandleKeyPress(JsonObject args)
@@ -1953,9 +2023,9 @@ public sealed class GuiServer
         "focus_window" => TextResult(WindowTools.FocusWindow(
             GetLongNullable(stepArgs, "hwnd"),
             GetString(stepArgs, "titleContains"))),
-        "click_element" => HandleClickElement(stepArgs),
+        "click_element" => HandleClickElement(stepArgs, attachFailureSnapshot: false),
         "click_target" => HandleClickTarget(stepArgs),
-        "type_into_element" => HandleTypeIntoElement(stepArgs),
+        "type_into_element" => HandleTypeIntoElement(stepArgs, attachFailureSnapshot: false),
         "mouse_click" => HandleMouseClick(stepArgs),
         "mouse_drag" => HandleMouseDrag(stepArgs),
         "mouse_scroll" => HandleMouseScroll(stepArgs),
@@ -2368,6 +2438,7 @@ public sealed class GuiServer
                 {
                     text = new { type = "string" },
                     mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" } },
+                    pasteMode = new { type = "string", @enum = new[] { "typing", "clipboard", "auto" } },
                     delayMs = new { type = "integer" },
                     settleMs = new { type = "integer" },
                     requireForegroundHwnd = new { type = new[] { "integer", "string" } }

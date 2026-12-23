@@ -85,7 +85,8 @@ public sealed class McpGatewayHost
             httpHandler: notifyHttpHandler);
         _jobManager.OnJobCompleted += info => _jobNotifier.NotifyJobCompletedFireAndForget(info);
 
-        _approvalQueue = new ApprovalQueue();
+        _approvalQueue = new ApprovalQueue(
+            approveUrlBuilder: req => $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}");
         _approvalQueue.OnCreated += req =>
         {
             string link = $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}";

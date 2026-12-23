@@ -5,8 +5,64 @@ using System.Runtime.InteropServices;
 
 namespace ComputerMcp.Gui;
 
+public interface IClipboardAccessor
+{
+    bool HasNonTextData();
+    bool ContainsText();
+    string? GetText();
+    void SetText(string text);
+    void Clear();
+}
+
 public static class NativeInput
 {
+    public sealed record TypeTextResult(
+        string EffectiveMode,
+        bool UsedClipboard,
+        bool ClipboardPreserved);
+
+    public const int AutoPasteLengthThreshold = 80;
+    public const int DefaultPostPasteDelayMs = 150;
+
+    internal static readonly IClipboardAccessor DefaultClipboard = new WinFormsClipboardAccessor();
+
+    private sealed class WinFormsClipboardAccessor : IClipboardAccessor
+    {
+        public bool HasNonTextData()
+        {
+            if (System.Windows.Forms.Clipboard.ContainsImage()) return true;
+            if (System.Windows.Forms.Clipboard.ContainsFileDropList()) return true;
+            if (System.Windows.Forms.Clipboard.ContainsAudio()) return true;
+            var data = System.Windows.Forms.Clipboard.GetDataObject();
+            if (data is null) return false;
+            string[] formats = data.GetFormats(autoConvert: false);
+            if (formats.Length == 0) return false;
+            foreach (string fmt in formats)
+            {
+                if (!IsPlainTextFormat(fmt))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsPlainTextFormat(string format) =>
+            string.Equals(format, System.Windows.Forms.DataFormats.Text, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(format, System.Windows.Forms.DataFormats.UnicodeText, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(format, System.Windows.Forms.DataFormats.OemText, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(format, "Locale", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(format, "System.String", StringComparison.OrdinalIgnoreCase);
+
+        public bool ContainsText() => System.Windows.Forms.Clipboard.ContainsText();
+
+        public string? GetText() =>
+            System.Windows.Forms.Clipboard.ContainsText() ? System.Windows.Forms.Clipboard.GetText() : null;
+
+        public void SetText(string text) => SetClipboardTextWithRetry(text);
+
+        public void Clear() => System.Windows.Forms.Clipboard.Clear();
+    }
     private const int INPUT_MOUSE = 0;
     private const int INPUT_KEYBOARD = 1;
 
@@ -383,6 +439,27 @@ public static class NativeInput
             _ => throw new ArgumentException($"不支持的输入模式: {mode}（可选: unicode, scancode, clipboard）"),
         };
 
+    internal static string NormalizePasteMode(string? pasteMode) =>
+        (pasteMode ?? "typing").Trim().ToLowerInvariant() switch
+        {
+            "" or "typing" => "typing",
+            "clipboard" or "paste" => "clipboard",
+            "auto" => "auto",
+            _ => throw new ArgumentException($"不支持的 pasteMode: {pasteMode}（可选: typing, clipboard, auto）"),
+        };
+
+    internal static bool ShouldAutoPaste(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        if (text.Length >= AutoPasteLengthThreshold) return true;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (ch is '\n' or '\r' || ch > 0x7F) return true;
+        }
+        return false;
+    }
+
     public static void TypeScancodeText(string text, int delayMs = 8, int settleMs = 60)
     {
         int clampedSettle = settleMs > 0 ? Math.Clamp(settleMs, 20, 500) : 0;
@@ -425,43 +502,97 @@ public static class NativeInput
         });
     }
 
+    public static TypeTextResult PasteTextAtomically(
+        string text,
+        IClipboardAccessor clipboard,
+        Action pasteHotkey,
+        Action<string> fallbackUnicodeType,
+        Action<int>? sleepMs = null,
+        int postPasteDelayMs = DefaultPostPasteDelayMs,
+        int settleMs = 60,
+        bool runOnSta = false)
+    {
+        Action<int> sleep = sleepMs ?? Thread.Sleep;
+        Action<Action> marshal = runOnSta ? RunOnStaThread : static a => a();
+        int clampedSettle = Math.Clamp(settleMs, 0, 500);
+        int clampedPostPaste = Math.Clamp(postPasteDelayMs, 0, 2000);
+
+        bool hasNonText = false;
+        bool hadText = false;
+        string? originalText = null;
+
+        marshal(() =>
+        {
+            if (clipboard.HasNonTextData())
+            {
+                hasNonText = true;
+                return;
+            }
+            if (clipboard.ContainsText())
+            {
+                hadText = true;
+                originalText = clipboard.GetText();
+            }
+        });
+
+        if (hasNonText)
+        {
+            fallbackUnicodeType(text);
+            return new TypeTextResult("unicode_fallback", UsedClipboard: false, ClipboardPreserved: true);
+        }
+
+        try
+        {
+            marshal(() => clipboard.SetText(text));
+            if (clampedSettle > 0) sleep(clampedSettle);
+            pasteHotkey();
+            if (clampedPostPaste > 0) sleep(clampedPostPaste);
+        }
+        finally
+        {
+            try
+            {
+                marshal(() =>
+                {
+                    if (hadText && originalText is not null)
+                    {
+                        clipboard.SetText(originalText);
+                    }
+                    else
+                    {
+                        clipboard.Clear();
+                    }
+                });
+            }
+            catch
+            {
+                // Best-effort clipboard restore
+            }
+        }
+
+        return new TypeTextResult("clipboard", UsedClipboard: true, ClipboardPreserved: true);
+    }
+
     public static void PasteTextViaClipboard(string text, int settleMs = 60)
     {
         int clampedSettle = Math.Clamp(settleMs, 20, 500);
         InputGuard.RunSerialized(() =>
         {
-            string? backup = null;
-            bool hadText = false;
             try
             {
-                RunOnStaThread(() =>
-                {
-                    if (System.Windows.Forms.Clipboard.ContainsText())
-                    {
-                        hadText = true;
-                        backup = System.Windows.Forms.Clipboard.GetText();
-                    }
-                    SetClipboardTextWithRetry(text);
-                });
-
-                Thread.Sleep(clampedSettle);
-                PressHotkeyCore([MapKey("ctrl"), MapKey("v")], useScancode: false);
-                Thread.Sleep(80);
+                PasteTextAtomically(
+                    text,
+                    DefaultClipboard,
+                    () => PressHotkeyCore([MapKey("ctrl"), MapKey("v")], useScancode: false),
+                    t => TypeUnicodeText(t, 4),
+                    Thread.Sleep,
+                    DefaultPostPasteDelayMs,
+                    clampedSettle,
+                    runOnSta: true);
             }
             finally
             {
                 InputGuard.ReleaseAllHeldInputs();
-                if (hadText && backup is not null)
-                {
-                    try
-                    {
-                        RunOnStaThread(() => SetClipboardTextWithRetry(backup));
-                    }
-                    catch
-                    {
-                        // Best-effort clipboard restore
-                    }
-                }
             }
         });
     }

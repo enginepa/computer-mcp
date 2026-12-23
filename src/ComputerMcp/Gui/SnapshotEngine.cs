@@ -30,19 +30,22 @@ public sealed class SnapshotException : Exception
     public long? Hwnd { get; }
     public string? ProcessName { get; }
     public IReadOnlyList<object>? Candidates { get; }
+    public object? FailureSnapshot { get; }
 
     public SnapshotException(
         string code,
         string message,
         long? hwnd = null,
         string? processName = null,
-        IReadOnlyList<object>? candidates = null)
+        IReadOnlyList<object>? candidates = null,
+        object? failureSnapshot = null)
         : base(message)
     {
         Code = code;
         Hwnd = hwnd;
         ProcessName = processName;
         Candidates = candidates;
+        FailureSnapshot = failureSnapshot;
     }
 }
 

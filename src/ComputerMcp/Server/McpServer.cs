@@ -415,6 +415,33 @@ public sealed class McpServer
             _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: execOk, tier, error: l1Err, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
             return l1Resp;
         }
+        catch (ApprovalPendingException aprEx)
+        {
+            sw.Stop();
+            ApprovalCheckResult apr = aprEx.Result;
+            var pendingPayload = new
+            {
+                status = "awaiting_approval",
+                code = apr.Code ?? "ERR_APPROVAL_REQUIRED",
+                approvalId = apr.ApprovalId,
+                approveUrl = apr.ApproveUrl,
+                expiresAt = apr.ExpiresAtUtc?.ToString("O"),
+                hint = $"Approve in /ui/approve then retry with confirmToken=\"approval:{apr.ApprovalId}\"",
+            };
+            JsonObject aprResp = Ok(idNode, new
+            {
+                isError = true,
+                content = new object[]
+                {
+                    new { type = "text", text = JsonSerializer.Serialize(pendingPayload, JsonOpts) }
+                },
+                structuredContent = pendingPayload,
+            });
+            var (aprOutTok, aprImgTok) = TokenEstimator.EstimateMcpResponseTokens(aprResp);
+            _tokenMetrics.RecordToolCall(routePath, name, sessionId, origin, sw.ElapsedMilliseconds, ok: false, estInTokens, aprOutTok, aprImgTok);
+            _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: false, tier, error: aprEx.Message, originOverride: origin, estInTokens: estInTokens, estOutTokens: aprOutTok, estImgTokens: aprImgTok);
+            return aprResp;
+        }
         catch (Exception ex)
         {
             sw.Stop();
@@ -583,10 +610,37 @@ public sealed class McpServer
         string? explicitShell = GetString(args, "shell");
         string shell = string.IsNullOrWhiteSpace(explicitShell) ? _settings.DefaultShell : explicitShell;
         int defaultTimeout = _settings.DefaultRunCmdTimeoutMs > 0 ? _settings.DefaultRunCmdTimeoutMs : ProcessJobManager.DefaultTimeoutMs;
-        int timeoutMs = GetInt(args, "timeoutMs", defaultTimeout);
+        int timeoutMs = ResolveEffectiveSyncTimeoutMs(args, sessionId, defaultTimeout, isWorker: false);
         bool background = GetBool(args, "background", false);
 
         return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution);
+    }
+
+    private sealed class ApprovalPendingException(ApprovalCheckResult result)
+        : UnauthorizedAccessException($"[{result.Code}] {result.Reason}")
+    {
+        public ApprovalCheckResult Result { get; } = result;
+    }
+
+    internal int ResolveEffectiveSyncTimeoutMs(JsonObject args, string sessionId, int defaultTimeoutMs, bool isWorker)
+    {
+        int explicitOrDefault = GetInt(args, "timeoutMs", defaultTimeoutMs);
+        ClientTimeoutOverride? ov = _settings.MatchClientTimeoutOverride(GetClientName(sessionId));
+        int? clientCap = isWorker ? ov?.WorkerTimeoutMs : ov?.RunCmdTimeoutMs;
+        if (clientCap.HasValue && clientCap.Value > 0)
+        {
+            return Math.Min(explicitOrDefault, clientCap.Value);
+        }
+        return explicitOrDefault;
+    }
+
+    private TimeSpan ResolveApprovalWaitTimeout(string sessionId)
+    {
+        ClientTimeoutOverride? ov = _settings.MatchClientTimeoutOverride(GetClientName(sessionId));
+        int capMs = ApprovalQueue.DefaultWaitTimeoutMs;
+        if (ov?.RunCmdTimeoutMs is int rc && rc > 0) capMs = Math.Min(capMs, rc);
+        if (ov?.WorkerTimeoutMs is int wk && wk > 0) capMs = Math.Min(capMs, wk);
+        return TimeSpan.FromMilliseconds(capMs);
     }
 
     private async Task EnsureHighRiskApprovedAsync(string tool, string targetOrCommand, string? confirmToken, string sessionId, string? cwd, CallerAttribution? attribution = null)
@@ -598,9 +652,21 @@ public sealed class McpServer
 
         if (_approvalQueue is not null)
         {
-            ApprovalCheckResult apr = await _approvalQueue.CheckOrEnqueueAsync(tool, targetOrCommand, riskLabel, confirmToken, sessionId, cwd, attribution: attribution);
+            ApprovalCheckResult apr = await _approvalQueue.CheckOrEnqueueAsync(
+                tool,
+                targetOrCommand,
+                riskLabel,
+                confirmToken,
+                sessionId,
+                cwd,
+                attribution: attribution,
+                waitTimeoutOverride: ResolveApprovalWaitTimeout(sessionId));
             if (!apr.Allowed)
             {
+                if (string.Equals(apr.Status, "awaiting_approval", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ApprovalPendingException(apr);
+                }
                 throw new UnauthorizedAccessException($"[{apr.Code}] {apr.Reason}");
             }
             return;
@@ -862,7 +928,7 @@ public sealed class McpServer
         string? resumeSessionId = GetString(args, "resumeSessionId");
         string? binding = GetString(args, "binding");
         int defaultWorkerTimeout = _settings.DefaultWorkerTimeoutMs > 0 ? _settings.DefaultWorkerTimeoutMs : WorkerTools.DefaultTimeoutMs;
-        int timeoutMs = GetInt(args, "timeoutMs", defaultWorkerTimeout);
+        int timeoutMs = ResolveEffectiveSyncTimeoutMs(args, sessionId, defaultWorkerTimeout, isWorker: true);
         bool background = GetBool(args, "background", false);
 
         return await WorkerTools.DispatchWorkerAsync(
