@@ -355,11 +355,16 @@ public sealed class Phase12GatewayApiTests : IDisposable
         {
             using var http = new HttpClient { BaseAddress = new Uri(baseUrl) };
 
-            using var pageResp = await http.GetAsync("/ui/jobs");
-            Assert.Equal(HttpStatusCode.OK, pageResp.StatusCode);
-            string html = await pageResp.Content.ReadAsStringAsync();
+            using var standaloneResp = await http.GetAsync("/ui/jobs");
+            Assert.Equal(HttpStatusCode.NotFound, standaloneResp.StatusCode);
+
+            using var uiResp = await http.GetAsync("/ui");
+            Assert.Equal(HttpStatusCode.OK, uiResp.StatusCode);
+            string html = await uiResp.Content.ReadAsStringAsync();
+            Assert.Contains("pane-jobs", html);
+            Assert.Contains("tabJobs", html);
             Assert.Contains("/api/jobs", html);
-            Assert.Contains("jobsBody", html);
+            Assert.Contains("/api/processes", html);
 
             using var listResp = await http.GetAsync("/api/jobs");
             Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
@@ -379,12 +384,21 @@ public sealed class Phase12GatewayApiTests : IDisposable
             Assert.Equal(HttpStatusCode.OK, procResp.StatusCode);
             JsonObject? procJson = JsonNode.Parse(await procResp.Content.ReadAsStringAsync())?.AsObject();
             Assert.NotNull(procJson);
-            Assert.True(procJson!["items"]?.AsArray().Count > 0);
+            JsonArray procItems = procJson!["items"]!.AsArray();
+            Assert.DoesNotContain(procItems, node => node?["pid"]?.GetValue<int>() == Environment.ProcessId);
 
             using var selfKillReq = new HttpRequestMessage(HttpMethod.Post, $"/api/processes/{Environment.ProcessId}/kill");
             selfKillReq.Headers.TryAddWithoutValidation("Origin", baseUrl);
             using var selfKillResp = await http.SendAsync(selfKillReq);
             Assert.Equal(HttpStatusCode.BadRequest, selfKillResp.StatusCode);
+
+            int nonChildPid = System.Diagnostics.Process.GetProcesses()
+                .First(p => p.Id > 4 && p.Id != Environment.ProcessId)
+                .Id;
+            using var nonChildKillReq = new HttpRequestMessage(HttpMethod.Post, $"/api/processes/{nonChildPid}/kill");
+            nonChildKillReq.Headers.TryAddWithoutValidation("Origin", baseUrl);
+            using var nonChildKillResp = await http.SendAsync(nonChildKillReq);
+            Assert.Equal(HttpStatusCode.Forbidden, nonChildKillResp.StatusCode);
         }
         finally
         {

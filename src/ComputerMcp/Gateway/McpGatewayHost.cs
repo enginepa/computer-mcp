@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -1846,7 +1847,7 @@ public sealed class McpGatewayHost
             return Results.Json(ReadRecentAuditSummary(limit));
         });
 
-        // --- Phase 12: Background Jobs API & Page (/api/jobs, /ui/jobs) ---
+        // --- Phase 12: Background Jobs & Spawned Processes API (/api/jobs, /api/processes) ---
         app.MapGet("/api/jobs", (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx)) return Results.Empty;
@@ -1899,12 +1900,6 @@ public sealed class McpGatewayHost
             }
         });
 
-        app.MapGet("/ui/jobs", (HttpContext ctx) =>
-        {
-            ctx.Response.Headers["Cache-Control"] = "no-store";
-            return Results.Content(RenderJobsHtml(), "text/html; charset=utf-8");
-        });
-
         app.MapGet("/api/processes", (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx)) return Results.Empty;
@@ -1919,53 +1914,53 @@ public sealed class McpGatewayHost
                 limit = Math.Clamp(parsedLimit, 1, 500);
             }
 
-            int selfPid = Environment.ProcessId;
-            var items = new List<object>();
-            foreach (System.Diagnostics.Process proc in System.Diagnostics.Process.GetProcesses())
+            HashSet<int> spawnedPids = GetSpawnedDescendantPids();
+            var items = new List<(bool HasWindow, double MemoryMb, object Payload)>();
+            foreach (int pid in spawnedPids)
             {
-                using (proc)
+                try
                 {
-                    try
+                    using System.Diagnostics.Process proc = System.Diagnostics.Process.GetProcessById(pid);
+                    string title = string.Empty;
+                    try { title = proc.MainWindowTitle ?? string.Empty; } catch { }
+                    bool hasWindow = !string.IsNullOrWhiteSpace(title);
+                    if (windowedOnly && !hasWindow) continue;
+
+                    string name = proc.ProcessName;
+                    if (!string.IsNullOrEmpty(q) &&
+                        !name.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                        !title.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                        !pid.ToString().Contains(q, StringComparison.Ordinal))
                     {
-                        string title = string.Empty;
-                        try { title = proc.MainWindowTitle ?? string.Empty; } catch { }
-                        if (windowedOnly && string.IsNullOrWhiteSpace(title)) continue;
-
-                        string name = proc.ProcessName;
-                        if (!string.IsNullOrEmpty(q) &&
-                            !name.Contains(q, StringComparison.OrdinalIgnoreCase) &&
-                            !title.Contains(q, StringComparison.OrdinalIgnoreCase) &&
-                            !proc.Id.ToString().Contains(q, StringComparison.Ordinal))
-                        {
-                            continue;
-                        }
-
-                        long memBytes = 0;
-                        try { memBytes = proc.WorkingSet64; } catch { }
-                        string? startedAt = null;
-                        try { startedAt = proc.StartTime.ToUniversalTime().ToString("o"); } catch { }
-
-                        items.Add(new
-                        {
-                            pid = proc.Id,
-                            name,
-                            windowTitle = title,
-                            memoryMb = Math.Round(memBytes / (1024.0 * 1024.0), 1),
-                            startedAt,
-                            isSelf = proc.Id == selfPid
-                        });
+                        continue;
                     }
-                    catch
+
+                    long memBytes = 0;
+                    try { memBytes = proc.WorkingSet64; } catch { }
+                    double memoryMb = Math.Round(memBytes / (1024.0 * 1024.0), 1);
+                    string? startedAt = null;
+                    try { startedAt = proc.StartTime.ToUniversalTime().ToString("o"); } catch { }
+
+                    items.Add((hasWindow, memoryMb, new
                     {
-                        // Ignore inaccessible / exited processes
-                    }
+                        pid,
+                        name,
+                        windowTitle = title,
+                        memoryMb,
+                        startedAt
+                    }));
+                }
+                catch
+                {
+                    // Ignore inaccessible / exited processes
                 }
             }
 
             var ordered = items
-                .OrderByDescending(x => !string.IsNullOrWhiteSpace((string?)x.GetType().GetProperty("windowTitle")?.GetValue(x)))
-                .ThenByDescending(x => (double)(x.GetType().GetProperty("memoryMb")?.GetValue(x) ?? 0.0))
+                .OrderByDescending(x => x.HasWindow)
+                .ThenByDescending(x => x.MemoryMb)
                 .Take(limit)
+                .Select(x => x.Payload)
                 .ToList();
 
             return Results.Json(new { count = ordered.Count, items = ordered });
@@ -1979,6 +1974,12 @@ public sealed class McpGatewayHost
             if (pid <= 4 || pid == Environment.ProcessId)
             {
                 return Results.BadRequest(new { ok = false, error = "Cannot terminate system or gateway process" });
+            }
+
+            HashSet<int> spawnedPids = GetSpawnedDescendantPids();
+            if (!spawnedPids.Contains(pid))
+            {
+                return Results.Json(new { ok = false, error = "Process was not launched by ComputerMcp", pid }, statusCode: StatusCodes.Status403Forbidden);
             }
 
             try
@@ -2225,327 +2226,103 @@ public sealed class McpGatewayHost
         });
     }
 
-    private static string RenderJobsHtml() => """
-<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>任务</title>
-  <style>
-    :root { --bg:#0f1115; --card:#171a21; --border:#2a2f3a; --text:#e6e9ef; --muted:#9aa3b2; --accent:#4c8dff; --ok:#2ea043; --err:#e5534b; --warn:#d29922; }
-    * { box-sizing: border-box; }
-    body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
-    header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--card); flex-wrap:wrap; }
-    header h1 { margin:0; font-size:16px; }
-    .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-    .btn { padding:6px 12px; border-radius:7px; border:1px solid var(--border); background:#222630; color:var(--text); cursor:pointer; text-decoration:none; font-size:13px; }
-    .btn:hover { background:#2b303c; }
-    .btn.active { border-color:var(--accent); background:rgba(76,141,255,.16); color:#fff; }
-    .btn.danger { background:#3c1f22; border-color:#6b2d34; color:#ff9ea3; }
-    .btn.danger:hover { background:#51272b; }
-    input[type=text] { padding:6px 10px; border-radius:7px; border:1px solid var(--border); background:#11141a; color:var(--text); font-size:13px; }
-    main { max-width:1180px; margin:18px auto; padding:0 16px; display:grid; gap:14px; }
-    .tabs { display:flex; gap:8px; align-items:center; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
-    .card-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; flex-wrap:wrap; }
-    .muted { color:var(--muted); font-size:12px; }
-    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:#222630; }
-    .badge.ok { color:#7ee787; border-color:rgba(46,160,67,.45); background:rgba(46,160,67,.12); }
-    .badge.err { color:#ffa198; border-color:rgba(229,83,75,.45); background:rgba(229,83,75,.12); }
-    .badge.run { color:#e3b341; border-color:rgba(210,153,34,.45); background:rgba(210,153,34,.12); }
-    table { width:100%; border-collapse:collapse; font-size:13px; }
-    th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
-    th { color:var(--muted); font-weight:500; }
-    tr.selected { background:rgba(76,141,255,.1); }
-    tr:hover { background:rgba(255,255,255,.03); }
-    tbody#jobsBody tr { cursor:pointer; }
-    .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
-    pre { margin:6px 0 0; padding:10px; background:#0b0d11; border:1px solid var(--border); border-radius:8px; max-height:280px; overflow:auto; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
-    .hide { display:none; }
-    .warn-box { padding:8px 10px; border-radius:8px; background:rgba(229,83,75,.12); border:1px solid rgba(229,83,75,.4); color:#ffa198; margin-bottom:10px; }
-  </style>
-</head>
-<body>
-  <header>
-    <div class="actions">
-      <a class="btn" href="/ui" id="backLink">返回控制台</a>
-      <h1 id="pageTitle">任务</h1>
-      <div class="tabs">
-        <button class="btn active" id="tabJobsBtn" onclick="setTab('jobs')"><span id="lblTabJobs">正在执行的任务</span> <span id="jobCount" class="badge">0</span></button>
-        <button class="btn" id="tabProcsBtn" onclick="setTab('procs')"><span id="lblTabProcs">打开的进程</span> <span id="procCount" class="badge">0</span></button>
-      </div>
-    </div>
-    <div class="actions">
-      <label class="muted"><input id="autoRefresh" type="checkbox" checked /> <span id="lblAuto">自动刷新</span></label>
-      <button class="btn" id="btnRefresh" onclick="refreshCurrent()">刷新</button>
-      <button class="btn" id="btnLang" onclick="toggleLang()">EN</button>
-    </div>
-  </header>
-  <main>
-    <div id="errBox" class="warn-box hide"></div>
+    private const uint Th32csSnapProcess = 0x00000002;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
 
-    <section id="paneJobs" class="card">
-      <div class="card-head">
-        <label class="muted"><input id="showHistory" type="checkbox" onchange="renderJobs()" /> <span id="lblHistory">显示已结束</span></label>
-      </div>
-      <div style="overflow-x:auto">
-        <table>
-          <thead>
-            <tr>
-              <th id="thId">ID</th>
-              <th id="thStatus">状态</th>
-              <th id="thLabel">命令</th>
-              <th id="thCwd">目录</th>
-              <th id="thStarted">开始时间</th>
-              <th id="thAct">操作</th>
-            </tr>
-          </thead>
-          <tbody id="jobsBody"><tr><td colspan="6" class="muted">暂无任务</td></tr></tbody>
-        </table>
-      </div>
-    </section>
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
 
-    <section id="detailCard" class="card hide">
-      <div class="card-head">
-        <div>
-          <strong class="mono" id="detId"></strong>
-          <span id="detStatus" class="badge" style="margin-left:8px"></span>
-        </div>
-        <button id="detKill" class="btn danger hide" onclick="killJob(selectedId)">终止</button>
-      </div>
-      <div class="muted">stdout</div>
-      <pre id="detStdout"></pre>
-      <div class="muted" style="margin-top:10px">stderr</div>
-      <pre id="detStderr"></pre>
-    </section>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
 
-    <section id="paneProcs" class="card hide">
-      <div class="card-head">
-        <div class="actions">
-          <input id="procQuery" type="text" placeholder="名称 / 标题 / PID" oninput="scheduleProcSearch()" />
-          <label class="muted"><input id="windowedOnly" type="checkbox" onchange="loadProcs()" /> <span id="lblWindowed">只看有窗口的</span></label>
-        </div>
-      </div>
-      <div style="overflow-x:auto">
-        <table>
-          <thead>
-            <tr>
-              <th>PID</th>
-              <th id="thProcName">进程</th>
-              <th id="thWinTitle">窗口标题</th>
-              <th id="thMem">内存</th>
-              <th id="thProcAct">操作</th>
-            </tr>
-          </thead>
-          <tbody id="procsBody"><tr><td colspan="5" class="muted">暂无进程</td></tr></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-  <script>
-    const T = {
-      zh: {
-        back:'返回控制台', title:'任务', tabJobs:'正在执行的任务', tabProcs:'打开的进程',
-        auto:'自动刷新', refresh:'刷新', history:'显示已结束', windowed:'只看有窗口的',
-        id:'ID', status:'状态', label:'命令', cwd:'目录', started:'开始时间', act:'操作',
-        procName:'进程', winTitle:'窗口标题', mem:'内存', phProc:'名称 / 标题 / PID',
-        emptyJobs:'暂无任务', emptyProcs:'暂无进程', kill:'终止', view:'详情', self:'自身',
-        confirmKillJob:'终止任务 ', confirmKillProc:'结束进程 ', lang:'EN'
-      },
-      en: {
-        back:'Console', title:'Jobs', tabJobs:'Running Jobs', tabProcs:'Open Processes',
-        auto:'Auto refresh', refresh:'Refresh', history:'Show finished', windowed:'Windowed only',
-        id:'ID', status:'Status', label:'Command', cwd:'Directory', started:'Started', act:'Actions',
-        procName:'Process', winTitle:'Window Title', mem:'Memory', phProc:'Name / Title / PID',
-        emptyJobs:'No jobs', emptyProcs:'No processes', kill:'Kill', view:'View', self:'Self',
-        confirmKillJob:'Kill job ', confirmKillProc:'Kill process ', lang:'中文'
-      }
-    };
-    let lang = localStorage.getItem('cmcp_lang') || ((navigator.language||'').toLowerCase().startsWith('zh') ? 'zh' : 'en');
-    if (!T[lang]) lang = 'zh';
-    let curTab = 'jobs';
-    let selectedId = null;
-    let jobs = [];
-    let procs = [];
-    let procTimer = null;
-    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    function tr(k) { return T[lang][k] || k; }
-    function applyLang() {
-      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
-      document.title = tr('title');
-      document.getElementById('backLink').textContent = tr('back');
-      document.getElementById('pageTitle').textContent = tr('title');
-      document.getElementById('lblTabJobs').textContent = tr('tabJobs');
-      document.getElementById('lblTabProcs').textContent = tr('tabProcs');
-      document.getElementById('lblAuto').textContent = tr('auto');
-      document.getElementById('btnRefresh').textContent = tr('refresh');
-      document.getElementById('btnLang').textContent = tr('lang');
-      document.getElementById('lblHistory').textContent = tr('history');
-      document.getElementById('lblWindowed').textContent = tr('windowed');
-      document.getElementById('procQuery').placeholder = tr('phProc');
-      document.getElementById('thId').textContent = tr('id');
-      document.getElementById('thStatus').textContent = tr('status');
-      document.getElementById('thLabel').textContent = tr('label');
-      document.getElementById('thCwd').textContent = tr('cwd');
-      document.getElementById('thStarted').textContent = tr('started');
-      document.getElementById('thAct').textContent = tr('act');
-      document.getElementById('thProcName').textContent = tr('procName');
-      document.getElementById('thWinTitle').textContent = tr('winTitle');
-      document.getElementById('thMem').textContent = tr('mem');
-      document.getElementById('thProcAct').textContent = tr('act');
-      document.getElementById('detKill').textContent = tr('kill');
-      renderJobs();
-      renderProcs();
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private HashSet<int> GetSpawnedDescendantPids()
+    {
+        int selfPid = Environment.ProcessId;
+        var childrenMap = new Dictionary<int, List<int>>();
+        IntPtr snap = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+        if (snap != InvalidHandleValue)
+        {
+            try
+            {
+                var entry = new ProcessEntry32W { dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>() };
+                if (Process32FirstW(snap, ref entry))
+                {
+                    do
+                    {
+                        int pid = unchecked((int)entry.th32ProcessID);
+                        int ppid = unchecked((int)entry.th32ParentProcessID);
+                        if (pid <= 4 || pid == ppid) continue;
+                        if (!childrenMap.TryGetValue(ppid, out List<int>? list))
+                        {
+                            list = [];
+                            childrenMap[ppid] = list;
+                        }
+                        list.Add(pid);
+                    } while (Process32NextW(snap, ref entry));
+                }
+            }
+            finally
+            {
+                CloseHandle(snap);
+            }
+        }
+
+        var result = new HashSet<int>();
+        var queue = new Queue<int>();
+        var visited = new HashSet<int> { selfPid };
+        queue.Enqueue(selfPid);
+
+        foreach (int trackedPid in _jobManager.GetTrackedActivePids())
+        {
+            if (trackedPid > 4 && trackedPid != selfPid)
+            {
+                result.Add(trackedPid);
+                if (visited.Add(trackedPid))
+                {
+                    queue.Enqueue(trackedPid);
+                }
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            int cur = queue.Dequeue();
+            if (!childrenMap.TryGetValue(cur, out List<int>? kids)) continue;
+            foreach (int kid in kids)
+            {
+                if (kid <= 4 || kid == selfPid) continue;
+                result.Add(kid);
+                if (visited.Add(kid))
+                {
+                    queue.Enqueue(kid);
+                }
+            }
+        }
+
+        return result;
     }
-    function toggleLang() {
-      lang = lang === 'zh' ? 'en' : 'zh';
-      localStorage.setItem('cmcp_lang', lang);
-      applyLang();
-    }
-    function setTab(tab) {
-      curTab = tab;
-      document.getElementById('tabJobsBtn').classList.toggle('active', tab === 'jobs');
-      document.getElementById('tabProcsBtn').classList.toggle('active', tab === 'procs');
-      document.getElementById('paneJobs').classList.toggle('hide', tab !== 'jobs');
-      document.getElementById('detailCard').classList.toggle('hide', tab !== 'jobs' || !selectedId);
-      document.getElementById('paneProcs').classList.toggle('hide', tab !== 'procs');
-      refreshCurrent();
-    }
-    function refreshCurrent() {
-      if (curTab === 'procs') return loadProcs();
-      return loadJobs();
-    }
-    function badgeCls(st) {
-      if (st === 'running') return 'badge run';
-      if (st === 'completed') return 'badge ok';
-      return 'badge err';
-    }
-    function showErr(msg) {
-      const err = document.getElementById('errBox');
-      if (!msg) { err.classList.add('hide'); err.textContent = ''; return; }
-      err.textContent = msg;
-      err.classList.remove('hide');
-    }
-    async function loadJobs() {
-      showErr('');
-      try {
-        const res = await fetch('/api/jobs', { credentials:'same-origin' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        jobs = Array.isArray(data?.jobs) ? data.jobs : [];
-        const runningCount = jobs.filter(j => j.status === 'running').length;
-        document.getElementById('jobCount').textContent = String(runningCount);
-        renderJobs();
-        if (selectedId && curTab === 'jobs') await loadDetail(selectedId);
-      } catch (e) {
-        showErr(String(e?.message || e));
-      }
-    }
-    function renderJobs() {
-      const body = document.getElementById('jobsBody');
-      const showHist = document.getElementById('showHistory').checked;
-      const list = showHist ? jobs : jobs.filter(j => j.status === 'running');
-      if (!list.length) {
-        body.innerHTML = `<tr><td colspan="6" class="muted">${esc(tr('emptyJobs'))}</td></tr>`;
-        return;
-      }
-      body.innerHTML = list.map(j => {
-        const active = j.status === 'running';
-        const ts = String(j.startedAt || '').replace('T', ' ').slice(0, 19);
-        const sel = j.jobId === selectedId ? ' class="selected"' : '';
-        return `<tr${sel} onclick="selectJob('${esc(j.jobId)}')">
-          <td class="mono">${esc(j.jobId)}</td>
-          <td><span class="${badgeCls(j.status)}">${esc(j.status)}</span></td>
-          <td class="mono">${esc(j.label || '')}</td>
-          <td class="mono muted">${esc(j.cwd || '')}</td>
-          <td class="mono muted">${esc(ts)}</td>
-          <td onclick="event.stopPropagation()">
-            ${active ? `<button class="btn danger" onclick="killJob('${esc(j.jobId)}')">${esc(tr('kill'))}</button>` : `<button class="btn" onclick="selectJob('${esc(j.jobId)}')">${esc(tr('view'))}</button>`}
-          </td>
-        </tr>`;
-      }).join('');
-    }
-    async function selectJob(id) {
-      selectedId = id;
-      renderJobs();
-      await loadDetail(id);
-    }
-    async function loadDetail(id) {
-      const card = document.getElementById('detailCard');
-      const res = await fetch('/api/jobs/' + encodeURIComponent(id) + '?tailLines=200', { credentials:'same-origin' });
-      if (!res.ok) return;
-      const d = await res.json();
-      if (curTab === 'jobs') card.classList.remove('hide');
-      document.getElementById('detId').textContent = d.jobId || id;
-      const st = document.getElementById('detStatus');
-      st.textContent = d.status || '';
-      st.className = badgeCls(d.status);
-      document.getElementById('detKill').classList.toggle('hide', d.status !== 'running');
-      document.getElementById('detStdout').textContent = d.stdoutTail || '';
-      document.getElementById('detStderr').textContent = d.stderrTail || '';
-    }
-    async function killJob(id) {
-      if (!id || !confirm(tr('confirmKillJob') + id + '?')) return;
-      const res = await fetch('/api/jobs/' + encodeURIComponent(id) + '/kill', { method:'POST', credentials:'same-origin' });
-      if (res.ok) await loadJobs();
-    }
-    function scheduleProcSearch() {
-      clearTimeout(procTimer);
-      procTimer = setTimeout(() => loadProcs(), 250);
-    }
-    async function loadProcs() {
-      showErr('');
-      const q = (document.getElementById('procQuery').value || '').trim();
-      const windowed = document.getElementById('windowedOnly').checked ? '1' : '0';
-      const url = `/api/processes?windowed=${windowed}&limit=200${q ? '&q=' + encodeURIComponent(q) : ''}`;
-      try {
-        const res = await fetch(url, { credentials:'same-origin' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        procs = Array.isArray(data?.items) ? data.items : [];
-        document.getElementById('procCount').textContent = String(procs.length);
-        renderProcs();
-      } catch (e) {
-        showErr(String(e?.message || e));
-      }
-    }
-    function renderProcs() {
-      const body = document.getElementById('procsBody');
-      if (!procs.length) {
-        body.innerHTML = `<tr><td colspan="5" class="muted">${esc(tr('emptyProcs'))}</td></tr>`;
-        return;
-      }
-      body.innerHTML = procs.map(p => {
-        const act = p.isSelf
-          ? `<span class="badge">${esc(tr('self'))}</span>`
-          : `<button class="btn danger" onclick="killProc(${Number(p.pid)}, '${esc(p.name)}')">${esc(tr('kill'))}</button>`;
-        return `<tr>
-          <td class="mono">${Number(p.pid)}</td>
-          <td class="mono">${esc(p.name || '')}</td>
-          <td>${esc(p.windowTitle || '')}</td>
-          <td class="mono muted">${esc(p.memoryMb)} MB</td>
-          <td>${act}</td>
-        </tr>`;
-      }).join('');
-    }
-    async function killProc(pid, name) {
-      if (!confirm(tr('confirmKillProc') + `${name} (${pid})?`)) return;
-      const res = await fetch('/api/processes/' + pid + '/kill', { method:'POST', credentials:'same-origin' });
-      if (res.ok) await loadProcs();
-      else {
-        const txt = await res.text();
-        showErr(`HTTP ${res.status}: ${txt}`);
-      }
-    }
-    setInterval(() => { if (document.getElementById('autoRefresh').checked) refreshCurrent(); }, 3000);
-    applyLang();
-    loadJobs();
-    loadProcs();
-  </script>
-</body>
-</html>
-""";
 
     private static string RenderApprovalHtml(string heading, string detail, string? id, string? sig, ApprovalStatus? status)
     {

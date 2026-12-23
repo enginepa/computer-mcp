@@ -414,7 +414,7 @@ internal static class SettingsUiPage
             <button class="tab-btn" data-tab="models" onclick="switchTab('models')" data-i18n="tabModels">模型</button>
             <button class="tab-btn" data-tab="strategy" onclick="switchTab('strategy')" data-i18n="tabStrategy">决策</button>
             <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')" data-i18n="tabLogs">日志</button>
-          <a class="tab-btn" href="/ui/jobs" style="text-decoration:none;display:inline-flex;align-items:center;" data-i18n="tabJobs">任务</a>
+            <button class="tab-btn" data-tab="jobs" onclick="switchTab('jobs')" data-i18n="tabJobs">任务</button>
             <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')" data-i18n="tabSettings">设置</button>
           </nav>
 
@@ -762,6 +762,95 @@ internal static class SettingsUiPage
               </section>
             </div>
 
+            <!-- ==================== TAB 6: 任务 ==================== -->
+            <div id="pane-jobs" class="tab-pane">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn small primary" id="jobsSubBtnJobs" onclick="switchJobsSub('jobs')"><span data-i18n="jobsSubRunning">正在执行的任务</span> <span id="jobsCountBadge" class="badge">0</span></button>
+                  <button class="btn small" id="jobsSubBtnProcs" onclick="switchJobsSub('procs')"><span data-i18n="jobsSubProcs">已拉起的进程</span> <span id="procsCountBadge" class="badge">0</span></button>
+                </div>
+                <div class="log-controls">
+                  <label class="check-pill"><input id="jobsAutoRefresh" type="checkbox" checked /><span data-i18n="lblAutoRefresh">自动刷新</span></label>
+                  <button class="btn small" onclick="refreshJobsPane()" data-i18n="btnRefresh">刷新</button>
+                </div>
+              </div>
+
+              <div id="jobsSubRunningPane">
+                <section class="card">
+                  <div class="card-head">
+                    <div>
+                      <h2 data-i18n="secJobsTitle">正在执行的任务</h2>
+                    </div>
+                  </div>
+                  <div id="jobsError" class="warn-box hide"></div>
+                  <div class="kv-table-scroll">
+                    <table id="jobsTable">
+                      <thead>
+                        <tr>
+                          <th data-i18n="thJobId">任务 ID</th>
+                          <th data-i18n="thJobCmd">命令</th>
+                          <th data-i18n="thStatus">状态</th>
+                          <th data-i18n="thJobCwd">目录</th>
+                          <th data-i18n="thTime">时间</th>
+                          <th data-i18n="thActions">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody id="jobsBody"><tr><td colspan="6" class="muted" data-i18n="noJobs">暂无任务</td></tr></tbody>
+                    </table>
+                  </div>
+                </section>
+                <section class="card hide" id="jobDetailCard" style="margin-top:12px;">
+                  <div class="card-head">
+                    <div>
+                      <h2><span id="jobDetailTitle"></span> <span id="jobDetailStatus" class="badge"></span></h2>
+                    </div>
+                    <button class="btn small" onclick="closeJobDetail()" data-i18n="btnClose">关闭</button>
+                  </div>
+                  <div class="grid-2">
+                    <div>
+                      <div class="muted" style="margin-bottom:6px;" data-i18n="lblStdout">标准输出</div>
+                      <pre id="jobStdout" class="log-viewer"></pre>
+                    </div>
+                    <div>
+                      <div class="muted" style="margin-bottom:6px;" data-i18n="lblStderr">标准错误</div>
+                      <pre id="jobStderr" class="log-viewer"></pre>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div id="jobsSubProcsPane" class="hide">
+                <section class="card">
+                  <div class="card-head">
+                    <div>
+                      <h2 data-i18n="secProcsTitle">已拉起的进程</h2>
+                      <div class="sub" data-i18n="secProcsSub">由网关或任务拉起的子进程</div>
+                    </div>
+                    <div class="log-controls">
+                      <input id="procsQuery" type="text" style="width:180px" placeholder="过滤进程或 PID..." data-i18n-placeholder="phProcsQuery" oninput="scheduleProcsSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadSpawnedProcs();}" />
+                      <label class="check-pill"><input id="procsWindowed" type="checkbox" onchange="loadSpawnedProcs()" /><span data-i18n="lblWindowedOnly">仅窗口</span></label>
+                    </div>
+                  </div>
+                  <div id="procsError" class="warn-box hide"></div>
+                  <div class="kv-table-scroll">
+                    <table id="procsTable">
+                      <thead>
+                        <tr>
+                          <th>PID</th>
+                          <th data-i18n="thProcName">进程</th>
+                          <th data-i18n="thProcTitle">窗口标题</th>
+                          <th data-i18n="thProcMem">内存</th>
+                          <th data-i18n="thProcStarted">启动时间</th>
+                          <th data-i18n="thActions">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody id="procsBody"><tr><td colspan="6" class="muted" data-i18n="noProcs">暂无子进程</td></tr></tbody>
+                    </table>
+                  </div>
+                </section>
+              </div>
+            </div>
+
             <!-- ==================== TAB 5: 设置 ==================== -->
             <div id="pane-settings" class="tab-pane">
               <section class="card">
@@ -953,6 +1042,17 @@ internal static class SettingsUiPage
                 updatedAt: '更新于 ', workerPolicySaved: '模型策略与模型池已保存',
                 modelsRefreshed: '模型列表已刷新', modelsRefreshPartial: '部分模型刷新失败: ',
                 tabLogs: '日志', tabJobs: '任务',
+                jobsSubRunning: '正在执行的任务', jobsSubProcs: '已拉起的进程',
+                secJobsTitle: '正在执行的任务', secProcsTitle: '已拉起的进程', secProcsSub: '由网关或任务拉起的子进程',
+                thJobId: '任务 ID', thJobCmd: '命令', thJobCwd: '目录',
+                thProcName: '进程', thProcTitle: '窗口标题', thProcMem: '内存', thProcStarted: '启动时间',
+                noJobs: '暂无任务', noProcs: '暂无子进程',
+                lblWindowedOnly: '仅窗口', lblStdout: '标准输出', lblStderr: '标准错误',
+                phProcsQuery: '过滤进程或 PID...',
+                btnView: '查看', btnKill: '终止', btnEndProc: '结束', btnClose: '关闭',
+                jobStatusRunning: '运行中', jobStatusCompleted: '已完成', jobStatusFailed: '失败', jobStatusKilled: '已终止',
+                jobKillConfirm: '终止该任务？', procKillConfirm: '结束该进程及其子进程？',
+                jobsLoadFailed: '加载任务失败: ', procsLoadFailed: '加载进程失败: ',
                 adminSetupHint: '创建本地管理员账号，密码至少 8 位。',
                 authSubLogin: '输入管理员账号和密码。',
                 authTitleLogin: '管理员登录',
@@ -1042,6 +1142,17 @@ internal static class SettingsUiPage
                 updatedAt: 'Updated ', workerPolicySaved: 'Model policy and pools saved',
                 modelsRefreshed: 'Models refreshed', modelsRefreshPartial: 'Partial refresh errors: ',
                 tabLogs: 'Logs', tabJobs: 'Jobs',
+                jobsSubRunning: 'Running Jobs', jobsSubProcs: 'Spawned Processes',
+                secJobsTitle: 'Running Jobs', secProcsTitle: 'Spawned Processes', secProcsSub: 'Child processes launched by this gateway',
+                thJobId: 'Job ID', thJobCmd: 'Command', thJobCwd: 'Directory',
+                thProcName: 'Process', thProcTitle: 'Window Title', thProcMem: 'Memory', thProcStarted: 'Started',
+                noJobs: 'No jobs', noProcs: 'No spawned processes',
+                lblWindowedOnly: 'Windowed only', lblStdout: 'Stdout', lblStderr: 'Stderr',
+                phProcsQuery: 'Filter process or PID...',
+                btnView: 'View', btnKill: 'Kill', btnEndProc: 'End', btnClose: 'Close',
+                jobStatusRunning: 'Running', jobStatusCompleted: 'Completed', jobStatusFailed: 'Failed', jobStatusKilled: 'Killed',
+                jobKillConfirm: 'Terminate this job?', procKillConfirm: 'End this process tree?',
+                jobsLoadFailed: 'Failed to load jobs: ', procsLoadFailed: 'Failed to load processes: ',
                 adminSetupHint: 'Create a local admin account (password >= 8 chars). You can require login on loopback later in Settings.',
                 authSubLogin: 'Sign in with your administrator credentials to access the control plane.',
                 authTitleLogin: 'Admin Login',
@@ -1320,6 +1431,8 @@ internal static class SettingsUiPage
               renderStrategyTable();
               renderIcons();
               if (curLogsData) renderLogs(curLogsData);
+              renderJobs();
+              renderSpawnedProcs();
             }
             function switchTab(name) {
               curTab = name;
@@ -1329,6 +1442,7 @@ internal static class SettingsUiPage
               if (name === 'models') loadWorkerOverview();
               if (name === 'strategy') { loadStrategy(); loadIcons(); }
               if (name === 'logs') loadLogs();
+              if (name === 'jobs') refreshJobsPane();
               if (name === 'overview') { loadOverview(); loadAuditRecent(); loadApprovals(); }
             }
 
@@ -2313,6 +2427,182 @@ internal static class SettingsUiPage
                 }
               }
             });
+
+            // -------- Jobs & Spawned Processes Tab --------
+            let curJobsSub = 'jobs';
+            let curJobsList = [];
+            let curProcsList = [];
+            let selectedJobId = null;
+            let procsSearchTimer = null;
+
+            function switchJobsSub(sub) {
+              curJobsSub = sub;
+              document.getElementById('jobsSubBtnJobs')?.classList.toggle('primary', sub === 'jobs');
+              document.getElementById('jobsSubBtnProcs')?.classList.toggle('primary', sub === 'procs');
+              document.getElementById('jobsSubRunningPane')?.classList.toggle('hide', sub !== 'jobs');
+              document.getElementById('jobsSubProcsPane')?.classList.toggle('hide', sub !== 'procs');
+              if (sub === 'jobs') loadJobs();
+              else loadSpawnedProcs();
+            }
+            function refreshJobsPane() {
+              loadJobs();
+              loadSpawnedProcs();
+            }
+            function scheduleProcsSearch() {
+              clearTimeout(procsSearchTimer);
+              procsSearchTimer = setTimeout(() => { loadSpawnedProcs(); }, 250);
+            }
+            function jobStatusText(st) {
+              const s = String(st || '').toLowerCase();
+              if (s === 'running') return t('jobStatusRunning');
+              if (s === 'completed') return t('jobStatusCompleted');
+              if (s === 'failed') return t('jobStatusFailed');
+              if (s === 'killed') return t('jobStatusKilled');
+              return s || '-';
+            }
+            function jobStatusClass(st) {
+              const s = String(st || '').toLowerCase();
+              if (s === 'running') return 'warn';
+              if (s === 'completed') return 'ok';
+              if (s === 'failed' || s === 'killed') return 'err';
+              return '';
+            }
+            async function loadJobs() {
+              const errEl = document.getElementById('jobsError');
+              try {
+                const res = await fetch('/api/jobs', { credentials: 'same-origin' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                curJobsList = Array.isArray(data?.jobs) ? data.jobs : [];
+                if (errEl) { errEl.classList.add('hide'); errEl.textContent = ''; }
+                renderJobs();
+                if (selectedJobId && curTab === 'jobs' && curJobsSub === 'jobs') {
+                  await loadJobDetail(selectedJobId);
+                }
+              } catch (e) {
+                if (errEl) { errEl.textContent = t('jobsLoadFailed') + e.message; errEl.classList.remove('hide'); }
+              }
+            }
+            function renderJobs() {
+              const badge = document.getElementById('jobsCountBadge');
+              const running = curJobsList.filter(j => String(j.status || '').toLowerCase() === 'running').length;
+              if (badge) {
+                badge.textContent = running;
+                badge.className = 'badge ' + (running > 0 ? 'warn' : '');
+              }
+              const tbody = document.getElementById('jobsBody');
+              if (!tbody) return;
+              if (!curJobsList.length) {
+                tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('noJobs'))}</td></tr>`;
+                return;
+              }
+              tbody.innerHTML = curJobsList.map(j => {
+                const st = String(j.status || '').toLowerCase();
+                const started = j.startedAt ? String(j.startedAt).replace('T', ' ').slice(0, 19) : '-';
+                const killBtn = st === 'running'
+                  ? `<button class="btn small danger" onclick="killJob('${esc(j.jobId)}')">${esc(t('btnKill'))}</button>`
+                  : '';
+                return `<tr>
+                  <td class="mono">${esc(j.jobId)}</td>
+                  <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.label || '')}">${esc(j.label || '-')}</td>
+                  <td><span class="badge ${jobStatusClass(st)}">${esc(jobStatusText(st))}</span></td>
+                  <td class="mono" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.cwd || '')}">${esc(j.cwd || '-')}</td>
+                  <td class="mono">${esc(started)}</td>
+                  <td style="white-space:nowrap;display:flex;gap:6px;">
+                    <button class="btn small" onclick="loadJobDetail('${esc(j.jobId)}')">${esc(t('btnView'))}</button>
+                    ${killBtn}
+                  </td>
+                </tr>`;
+              }).join('');
+            }
+            async function loadJobDetail(jobId) {
+              selectedJobId = jobId;
+              const card = document.getElementById('jobDetailCard');
+              try {
+                const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '?tailLines=200', { credentials: 'same-origin' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const d = await res.json();
+                document.getElementById('jobDetailTitle').textContent = `${d.jobId || jobId} — ${d.label || ''}`;
+                const sb = document.getElementById('jobDetailStatus');
+                sb.textContent = jobStatusText(d.status);
+                sb.className = 'badge ' + jobStatusClass(d.status);
+                document.getElementById('jobStdout').textContent = d.stdoutTail || '';
+                document.getElementById('jobStderr').textContent = d.stderrTail || '';
+                if (card) card.classList.remove('hide');
+              } catch (e) {
+                const errEl = document.getElementById('jobsError');
+                if (errEl) { errEl.textContent = t('jobsLoadFailed') + e.message; errEl.classList.remove('hide'); }
+              }
+            }
+            function closeJobDetail() {
+              selectedJobId = null;
+              document.getElementById('jobDetailCard')?.classList.add('hide');
+            }
+            async function killJob(jobId) {
+              if (!confirm(t('jobKillConfirm'))) return;
+              try {
+                const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '/kill', { method: 'POST', credentials: 'same-origin' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                await loadJobs();
+              } catch (e) {
+                const errEl = document.getElementById('jobsError');
+                if (errEl) { errEl.textContent = t('jobsLoadFailed') + e.message; errEl.classList.remove('hide'); }
+              }
+            }
+            async function loadSpawnedProcs() {
+              const errEl = document.getElementById('procsError');
+              const q = (document.getElementById('procsQuery')?.value || '').trim();
+              const windowed = document.getElementById('procsWindowed')?.checked ? '1' : '0';
+              const url = `/api/processes?windowed=${windowed}&limit=200${q ? '&q=' + encodeURIComponent(q) : ''}`;
+              try {
+                const res = await fetch(url, { credentials: 'same-origin' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                curProcsList = Array.isArray(data?.items) ? data.items : [];
+                if (errEl) { errEl.classList.add('hide'); errEl.textContent = ''; }
+                renderSpawnedProcs();
+              } catch (e) {
+                if (errEl) { errEl.textContent = t('procsLoadFailed') + e.message; errEl.classList.remove('hide'); }
+              }
+            }
+            function renderSpawnedProcs() {
+              const badge = document.getElementById('procsCountBadge');
+              if (badge) badge.textContent = curProcsList.length;
+              const tbody = document.getElementById('procsBody');
+              if (!tbody) return;
+              if (!curProcsList.length) {
+                tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('noProcs'))}</td></tr>`;
+                return;
+              }
+              tbody.innerHTML = curProcsList.map(p => {
+                const started = p.startedAt ? String(p.startedAt).replace('T', ' ').slice(0, 19) : '-';
+                return `<tr>
+                  <td class="mono">${esc(p.pid)}</td>
+                  <td class="mono">${esc(p.name || '-')}</td>
+                  <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(p.windowTitle || '')}">${esc(p.windowTitle || '-')}</td>
+                  <td class="mono">${esc(p.memoryMb)} MB</td>
+                  <td class="mono">${esc(started)}</td>
+                  <td><button class="btn small danger" onclick="killSpawnedProc(${Number(p.pid)})">${esc(t('btnEndProc'))}</button></td>
+                </tr>`;
+              }).join('');
+            }
+            async function killSpawnedProc(pid) {
+              if (!confirm(t('procKillConfirm'))) return;
+              try {
+                const res = await fetch('/api/processes/' + pid + '/kill', { method: 'POST', credentials: 'same-origin' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                await loadSpawnedProcs();
+              } catch (e) {
+                const errEl = document.getElementById('procsError');
+                if (errEl) { errEl.textContent = t('procsLoadFailed') + e.message; errEl.classList.remove('hide'); }
+              }
+            }
+            setInterval(() => {
+              if (curTab === 'jobs' && document.getElementById('jobsAutoRefresh')?.checked) {
+                if (curJobsSub === 'jobs') loadJobs();
+                else loadSpawnedProcs();
+              }
+            }, 3000);
           </script>
         </body>
         </html>

@@ -372,6 +372,28 @@ public sealed class ProcessJobManager
         };
     }
 
+    public int[] GetTrackedActivePids()
+    {
+        var pids = new HashSet<int>();
+        foreach (var job in _jobs.Values)
+        {
+            if (job.Status != JobStatus.Running) continue;
+            try
+            {
+                if (!job.Process.HasExited)
+                {
+                    int pid = job.Process.Id;
+                    if (pid > 4) pids.Add(pid);
+                }
+            }
+            catch
+            {
+                // Best-effort; process may have exited or been disposed
+            }
+        }
+        return [.. pids];
+    }
+
     public async Task<object> SendInputAsync(
         string jobId,
         string input,
