@@ -24,6 +24,7 @@ public sealed record OcrRecognitionResult(string Status, IReadOnlyList<OcrTextIt
 internal interface IOcrProvider
 {
     OcrRecognitionResult Recognize(Rectangle screenBounds);
+    OcrRecognitionResult Recognize(Rectangle screenBounds, nint windowHandle) => Recognize(screenBounds);
 }
 
 /// <summary>
@@ -38,7 +39,9 @@ public sealed class OcrProvider : IOcrProvider
     public const string StatusSkipped = "skipped";
     public const string StatusFailed = "failed";
 
-    public OcrRecognitionResult Recognize(Rectangle screenBounds)
+    public OcrRecognitionResult Recognize(Rectangle screenBounds) => Recognize(screenBounds, 0);
+
+    public OcrRecognitionResult Recognize(Rectangle screenBounds, nint windowHandle)
     {
         if (screenBounds.Width <= 0 || screenBounds.Height <= 0)
         {
@@ -62,7 +65,7 @@ public sealed class OcrProvider : IOcrProvider
 
         try
         {
-            using Bitmap rawBitmap = CaptureRegion(screenBounds);
+            using Bitmap rawBitmap = CaptureRegion(screenBounds, windowHandle, out int originX, out int originY);
             double avgLuminance = ComputeAverageLuminance(rawBitmap);
             Bitmap? invertedBitmap = avgLuminance < 105.0 ? InvertBitmap(rawBitmap) : null;
             try
@@ -74,14 +77,14 @@ public sealed class OcrProvider : IOcrProvider
                 {
                     Bitmap ocrTarget = scaledBitmap ?? working;
                     using SoftwareBitmap softwareBitmap = ToSoftwareBitmap(ocrTarget);
-                    IReadOnlyList<OcrTextItem> primaryItems = RecognizeSoftwareBitmap(engine, softwareBitmap, screenBounds.X, screenBounds.Y, upscale);
+                    IReadOnlyList<OcrTextItem> primaryItems = RecognizeSoftwareBitmap(engine, softwareBitmap, originX, originY, upscale);
 
                     if (upscale > 1.0)
                     {
                         OcrEngine? enEngine = TryCreateEnglishComplementEngine(engine);
                         if (enEngine is not null)
                         {
-                            IReadOnlyList<OcrTextItem> enItems = RecognizeSoftwareBitmap(enEngine, softwareBitmap, screenBounds.X, screenBounds.Y, upscale);
+                            IReadOnlyList<OcrTextItem> enItems = RecognizeSoftwareBitmap(enEngine, softwareBitmap, originX, originY, upscale);
                             primaryItems = MergeDualLanguageItems(primaryItems, enItems);
                         }
                     }
@@ -358,8 +361,82 @@ public sealed class OcrProvider : IOcrProvider
         }
     }
 
-    private static Bitmap CaptureRegion(Rectangle bounds)
+    internal static Rectangle ClampCropBounds(
+        Rectangle requestedScreenBounds,
+        int windowOriginX,
+        int windowOriginY,
+        int windowWidth,
+        int windowHeight)
     {
+        if (requestedScreenBounds.Width <= 0 ||
+            requestedScreenBounds.Height <= 0 ||
+            windowWidth <= 0 ||
+            windowHeight <= 0)
+        {
+            return Rectangle.Empty;
+        }
+
+        int relLeft = requestedScreenBounds.Left - windowOriginX;
+        int relTop = requestedScreenBounds.Top - windowOriginY;
+        int relRight = requestedScreenBounds.Right - windowOriginX;
+        int relBottom = requestedScreenBounds.Bottom - windowOriginY;
+
+        int clampedLeft = Math.Clamp(relLeft, 0, windowWidth);
+        int clampedTop = Math.Clamp(relTop, 0, windowHeight);
+        int clampedRight = Math.Clamp(relRight, 0, windowWidth);
+        int clampedBottom = Math.Clamp(relBottom, 0, windowHeight);
+
+        int width = clampedRight - clampedLeft;
+        int height = clampedBottom - clampedTop;
+        return width > 0 && height > 0
+            ? new Rectangle(clampedLeft, clampedTop, width, height)
+            : Rectangle.Empty;
+    }
+
+    private static Bitmap CaptureRegion(Rectangle bounds, nint windowHandle, out int originX, out int originY)
+    {
+        originX = bounds.X;
+        originY = bounds.Y;
+
+        if (windowHandle != 0 && Win32Native.GetWindowRect(windowHandle, out Win32Native.RECT winRect))
+        {
+            int winW = winRect.Right - winRect.Left;
+            int winH = winRect.Bottom - winRect.Top;
+            Rectangle relativeCrop = ClampCropBounds(bounds, winRect.Left, winRect.Top, winW, winH);
+            if (relativeCrop.Width > 0 && relativeCrop.Height > 0)
+            {
+                var clampedScreenBounds = new Rectangle(
+                    winRect.Left + relativeCrop.X,
+                    winRect.Top + relativeCrop.Y,
+                    relativeCrop.Width,
+                    relativeCrop.Height);
+
+                var offscreenBmp = new Bitmap(clampedScreenBounds.Width, clampedScreenBounds.Height, PixelFormat.Format32bppArgb);
+                try
+                {
+                    bool ok;
+                    using (Graphics graphics = Graphics.FromImage(offscreenBmp))
+                    {
+                        ok = ScreenCapture.TryCaptureWindowOffscreen(windowHandle, clampedScreenBounds, graphics, out _);
+                    }
+
+                    if (ok)
+                    {
+                        originX = clampedScreenBounds.X;
+                        originY = clampedScreenBounds.Y;
+                        return offscreenBmp;
+                    }
+
+                    offscreenBmp.Dispose();
+                }
+                catch
+                {
+                    offscreenBmp.Dispose();
+                    // Fall back to desktop capture below.
+                }
+            }
+        }
+
         var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
         try
         {

@@ -4,8 +4,8 @@
 namespace ComputerMcp.Gateway;
 
 /// <summary>
-/// Embedded zero-CDN dark product-grade 5-tab management &amp; telemetry console served at GET /ui.
-/// Tabs: 概览 (overview) / 分组 (groups) / 模型 (models) / 决策 (strategy) / 设置 (settings).
+/// Embedded zero-CDN dark product-grade 6-tab management &amp; telemetry console served at GET /ui.
+/// Tabs: 概览 (overview) / 分组 (groups) / 模型 (models) / 决策 (strategy) / 日志 (logs) / 设置 (settings).
 /// </summary>
 internal static class SettingsUiPage
 {
@@ -181,9 +181,17 @@ internal static class SettingsUiPage
             }
             .switch-row:last-child { border-bottom: none; }
             .switch-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); flex-shrink: 0; }
-            input[type="number"], input[type="text"], select, textarea {
+            input[type="number"], input[type="text"], input[type="password"], select, textarea {
               background: var(--bg); color: var(--text); border: 1px solid var(--border);
               border-radius: 6px; padding: 5px 8px; font-family: var(--mono); font-size: 12px;
+            }
+            input[type="file"] {
+              background: var(--bg); color: var(--muted); border: 1px solid var(--border);
+              border-radius: 6px; padding: 4px 8px; font-size: 12px; max-width: 100%;
+            }
+            input[type="file"]::file-selector-button {
+              background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+              border-radius: 4px; padding: 2px 8px; margin-right: 8px; cursor: pointer; font-size: 11px;
             }
             input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
             textarea { width: 100%; min-height: 70px; resize: vertical; }
@@ -293,28 +301,87 @@ internal static class SettingsUiPage
             .auth-card h2 { margin: 0 0 6px; font-size: 18px; }
             .auth-card .sub { margin-bottom: 16px; color: var(--muted); font-size: 12px; }
             .auth-err { color: var(--bad); font-size: 12px; margin-top: 8px; min-height: 16px; }
+            .log-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+            .log-viewer {
+              margin: 0;
+              background: var(--bg);
+              border: 1px solid var(--border);
+              border-radius: 8px;
+              padding: 10px 12px;
+              font-family: var(--mono);
+              font-size: 11px;
+              line-height: 1.5;
+              max-height: 520px;
+              overflow: auto;
+              white-space: pre-wrap;
+              word-break: break-word;
+              color: var(--text);
+            }
+            .log-line { padding: 1px 0; border-bottom: 1px solid rgba(42,52,65,.35); }
+            .log-line:last-child { border-bottom: none; }
+            .log-line.err { color: #fca5a5; }
+            .log-line.warn { color: #f6d57a; }
+            .log-err-text { color: #fca5a5; font-size: 11px; margin-top: 2px; word-break: break-word; }
+            .icon-upload-form {
+              display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap;
+              background: var(--panel-2); border: 1px solid var(--border);
+              border-radius: 8px; padding: 10px 12px; margin-bottom: 12px;
+            }
+            .icon-grid {
+              display: grid;
+              grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+              gap: 10px;
+            }
+            .icon-card {
+              background: var(--panel-2);
+              border: 1px solid var(--border);
+              border-radius: 8px;
+              padding: 10px;
+              display: grid;
+              gap: 6px;
+              justify-items: center;
+              text-align: center;
+            }
+            .icon-preview {
+              width: 64px; height: 64px;
+              border-radius: 6px;
+              border: 1px solid var(--border);
+              display: flex; align-items: center; justify-content: center;
+              background-color: #1c2430;
+              background-image:
+                linear-gradient(45deg, #273242 25%, transparent 25%),
+                linear-gradient(-45deg, #273242 25%, transparent 25%),
+                linear-gradient(45deg, transparent 75%, #273242 75%),
+                linear-gradient(-45deg, transparent 75%, #273242 75%);
+              background-size: 12px 12px;
+              background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+              overflow: hidden;
+            }
+            .icon-preview img { max-width: 56px; max-height: 56px; object-fit: contain; }
+            .icon-name { font-family: var(--mono); font-size: 11px; word-break: break-all; color: var(--text); }
+            .icon-meta { display: flex; align-items: center; justify-content: center; gap: 4px; flex-wrap: wrap; }
           </style>
         </head>
         <body>
           <div id="authOverlay" class="auth-overlay hide">
             <div class="auth-card">
-              <h2 id="authTitle">ComputerMcp 登录</h2>
-              <div id="authSub" class="sub">请输入管理员账号与密码以访问控制台。</div>
+              <h2 id="authTitle" data-i18n="authTitleLogin">ComputerMcp 管理员登录</h2>
+              <div id="authSub" class="sub" data-i18n="authSubLogin">请输入管理员账号与密码以访问控制台。</div>
               <form id="authForm" onsubmit="submitAuthForm(event)" style="display:grid;gap:10px">
                 <div class="field">
-                  <label for="authUser">用户名</label>
+                  <label for="authUser" data-i18n="lblUsername">用户名</label>
                   <input id="authUser" type="text" autocomplete="username" value="admin" required />
                 </div>
                 <div class="field">
-                  <label for="authPass">密码</label>
-                  <input id="authPass" type="password" autocomplete="current-password" placeholder="至少 8 位" required />
+                  <label for="authPass" data-i18n="lblPassword">密码</label>
+                  <input id="authPass" type="password" autocomplete="current-password" placeholder="至少 8 位" data-i18n-placeholder="phPasswordMin" required />
                 </div>
                 <div id="authConfirmWrap" class="field hide">
-                  <label for="authPassConfirm">确认密码</label>
-                  <input id="authPassConfirm" type="password" autocomplete="new-password" placeholder="再次输入密码" />
+                  <label for="authPassConfirm" data-i18n="lblPasswordConfirm">确认密码</label>
+                  <input id="authPassConfirm" type="password" autocomplete="new-password" placeholder="再次输入密码" data-i18n-placeholder="phPasswordConfirm" />
                 </div>
-                <button id="authSubmitBtn" type="submit" class="btn primary" style="margin-top:4px;justify-content:center">登录</button>
-                <button id="authSkipBtn" type="button" class="btn small hide" style="justify-content:center" onclick="skipAuthOverlay()">暂不设置，先进入控制台</button>
+                <button id="authSubmitBtn" type="submit" class="btn primary" style="margin-top:4px;justify-content:center" data-i18n="btnLogin">登录</button>
+                <button id="authSkipBtn" type="button" class="btn small hide" style="justify-content:center" onclick="skipAuthOverlay()" data-i18n="btnSkipSetup">暂不设置，先进入控制台</button>
               </form>
               <div id="authErr" class="auth-err"></div>
             </div>
@@ -331,7 +398,7 @@ internal static class SettingsUiPage
             </div>
             <div class="actions">
               <button id="btnLang" class="btn small" onclick="toggleLang()">EN</button>
-              <button id="btnAdminAuth" class="btn primary small hide" onclick="checkAdminAuth(true)">初始化管理员</button>
+              <button id="btnAdminAuth" class="btn primary small hide" onclick="checkAdminAuth(true)" data-i18n="btnInitAdminShort">初始化管理员</button>
               <button id="btnLogout" class="btn small hide" onclick="doLogout()" data-i18n="btnLogout">退出登录</button>
               <button id="btnPause" class="btn warn" onclick="togglePause()" data-i18n="btnPause">暂停执行</button>
               <button class="btn" onclick="refreshAll()" data-i18n="btnRefresh">刷新状态</button>
@@ -346,6 +413,7 @@ internal static class SettingsUiPage
             <button class="tab-btn" data-tab="groups" onclick="switchTab('groups')" data-i18n="tabGroups">分组</button>
             <button class="tab-btn" data-tab="models" onclick="switchTab('models')" data-i18n="tabModels">模型</button>
             <button class="tab-btn" data-tab="strategy" onclick="switchTab('strategy')" data-i18n="tabStrategy">决策</button>
+            <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')" data-i18n="tabLogs">日志</button>
             <button class="tab-btn" data-tab="settings" onclick="switchTab('settings')" data-i18n="tabSettings">设置</button>
           </nav>
 
@@ -481,33 +549,33 @@ internal static class SettingsUiPage
                 <div id="newGroupBox" class="subbox hide" style="margin-bottom:14px">
                   <h3 data-i18n="hdrCreateGroup">创建新分组</h3>
                   <div class="field-grid">
-                    <div class="field"><label data-i18n="lblGroupPath">路径（/slug）</label><input id="newGrpPath" type="text" placeholder="/code" /></div>
-                    <div class="field"><label data-i18n="lblGroupName">显示名称</label><input id="newGrpName" type="text" placeholder="代码研发端" /></div>
+                    <div class="field"><label data-i18n="lblGroupPath">路径（/slug）</label><input id="newGrpPath" type="text" placeholder="/code" data-i18n-placeholder="phGroupPath" /></div>
+                    <div class="field"><label data-i18n="lblGroupName">显示名称</label><input id="newGrpName" type="text" placeholder="代码研发端" data-i18n-placeholder="phGroupName" /></div>
                     <div class="field"><label data-i18n="lblGroupQuick">快速预设</label>
                       <select id="newGrpPreset" onchange="applyNewGroupPreset()">
-                        <option value="full">全能力 (L1-L4)</option>
-                        <option value="code">纯编码 (file/search/shell/worker)</option>
-                        <option value="gui">纯 GUI (gui)</option>
-                        <option value="readonly">只读调研 (file/search)</option>
+                        <option value="full" data-i18n="presetFull">全能力 (L1-L4)</option>
+                        <option value="code" data-i18n="presetCode">纯编码 (file/search/shell/worker)</option>
+                        <option value="gui" data-i18n="presetGui">纯 GUI (gui)</option>
+                        <option value="readonly" data-i18n="presetReadonly">只读调研 (file/search)</option>
                       </select>
                     </div>
                   </div>
                   <div class="actions" style="margin-top:10px">
-                    <button class="btn primary small" onclick="createGroup()" data-i18n="btnCreate">创建并编辑</button>
+                    <button class="btn primary small" onclick="createGroup()" data-i18n="btnCreateAndEdit">创建并编辑</button>
                     <button class="btn small" onclick="closeNewGroupForm()" data-i18n="btnCancel">取消</button>
                   </div>
                 </div>
                 <div class="actions" style="margin-bottom:10px">
-                  <button class="btn small" onclick="exportGroupsJson()">导出分组 JSON</button>
-                  <button class="btn small" onclick="toggleGroupsImportBox()">导入分组 JSON</button>
+                  <button class="btn small" onclick="exportGroupsJson()" data-i18n="btnExportGroups">导出分组 JSON</button>
+                  <button class="btn small" onclick="toggleGroupsImportBox()" data-i18n="btnImportGroups">导入分组 JSON</button>
                 </div>
                 <div id="groupsImportBox" class="subbox hide" style="margin-bottom:12px">
-                  <h3>导入端点分组 JSON</h3>
-                  <textarea id="groupsImportText" placeholder='[{"path":"/code","name":"代码端","enabled":true,"enabledModules":["file","search","shell"]}]'></textarea>
+                  <h3 data-i18n="hdrImportGroups">导入端点分组 JSON</h3>
+                  <textarea id="groupsImportText" placeholder='[{"path":"/code","name":"代码端","enabled":true,"enabledModules":["file","search","shell"]}]' data-i18n-placeholder="phGroupsImport"></textarea>
                   <div class="actions" style="margin-top:8px">
-                    <label class="check-pill"><input id="groupsImportReplace" type="checkbox" /><span>覆盖现有全部分组（默认合并）</span></label>
-                    <button class="btn primary small" onclick="importGroupsJson()">执行导入</button>
-                    <button class="btn small" onclick="toggleGroupsImportBox()">取消</button>
+                    <label class="check-pill"><input id="groupsImportReplace" type="checkbox" /><span data-i18n="lblImportGroupsReplace">覆盖现有全部分组（默认合并）</span></label>
+                    <button class="btn primary small" onclick="importGroupsJson()" data-i18n="btnDoImport">执行导入</button>
+                    <button class="btn small" onclick="toggleGroupsImportBox()" data-i18n="btnCancel">取消</button>
                   </div>
                 </div>
                 <div id="groupsList" class="group-grid"></div>
@@ -524,24 +592,24 @@ internal static class SettingsUiPage
                   </div>
                   <div class="actions">
                     <button class="btn" onclick="openNewPoolForm()" data-i18n="btnNewPool">+ 新建模型池</button>
-                    <button class="btn small" onclick="exportPoolsJson()">导出 JSON</button>
-                    <button class="btn small" onclick="togglePoolsImportBox()">导入 JSON</button>
+                    <button class="btn small" onclick="exportPoolsJson()" data-i18n="btnExportJson">导出 JSON</button>
+                    <button class="btn small" onclick="togglePoolsImportBox()" data-i18n="btnImportJson">导入 JSON</button>
                     <button class="btn primary" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存模型策略</button>
                   </div>
                 </div>
                 <div id="poolsImportBox" class="subbox hide" style="margin-bottom:12px">
-                  <h3>导入模型池 JSON</h3>
-                  <textarea id="poolsImportText" placeholder='[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]'></textarea>
+                  <h3 data-i18n="hdrImportPools">导入模型池 JSON</h3>
+                  <textarea id="poolsImportText" placeholder='[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]' data-i18n-placeholder="phPoolsImport"></textarea>
                   <div class="actions" style="margin-top:8px">
-                    <label class="check-pill"><input id="poolsImportReplace" type="checkbox" /><span>覆盖现有全部模型池（默认合并）</span></label>
-                    <button class="btn primary small" onclick="importPoolsJson()">执行导入</button>
-                    <button class="btn small" onclick="togglePoolsImportBox()">取消</button>
+                    <label class="check-pill"><input id="poolsImportReplace" type="checkbox" /><span data-i18n="lblImportPoolsReplace">覆盖现有全部模型池（默认合并）</span></label>
+                    <button class="btn primary small" onclick="importPoolsJson()" data-i18n="btnDoImport">执行导入</button>
+                    <button class="btn small" onclick="togglePoolsImportBox()" data-i18n="btnCancel">取消</button>
                   </div>
                 </div>
                 <div id="newPoolBox" class="subbox hide" style="margin-bottom:12px">
                   <div class="field-grid">
-                    <div class="field"><label data-i18n="lblPoolName">池名称（a-z0-9_-）</label><input id="newPoolName" type="text" placeholder="fast-review" /></div>
-                    <div class="field span-2"><label data-i18n="lblPoolDesc">描述</label><input id="newPoolDesc" type="text" placeholder="快速代码评审池" /></div>
+                    <div class="field"><label data-i18n="lblPoolName">池名称（a-z0-9_-）</label><input id="newPoolName" type="text" placeholder="fast-review" data-i18n-placeholder="phPoolName" /></div>
+                    <div class="field span-2"><label data-i18n="lblPoolDesc">描述</label><input id="newPoolDesc" type="text" placeholder="快速代码评审池" data-i18n-placeholder="phPoolDesc" /></div>
                   </div>
                   <div class="actions" style="margin-top:8px">
                     <button class="btn primary small" onclick="createPool()" data-i18n="btnCreate">创建</button>
@@ -571,7 +639,7 @@ internal static class SettingsUiPage
                   <div class="subbox">
                     <h3 data-i18n="subGlobalPatterns">全局禁用模型通配符（逗号分隔）</h3>
                     <div class="actions">
-                      <input id="optGlobalDisabledPatterns" type="text" style="flex:1;min-width:200px" placeholder="*claude*, *carbon*" oninput="onGlobalPatternsInput()" />
+                      <input id="optGlobalDisabledPatterns" type="text" style="flex:1;min-width:200px" placeholder="*claude*, *carbon*" data-i18n-placeholder="phGlobalPatterns" oninput="onGlobalPatternsInput()" />
                       <button class="btn primary small" onclick="saveWorkerPolicy()" data-i18n="btnSave">保存</button>
                     </div>
                     <div class="sub" style="margin-top:6px" data-i18n="globalPatternsHint">支持精确匹配与 * 通配符（大小写不敏感）；命中后服务端直接拦截。</div>
@@ -590,7 +658,7 @@ internal static class SettingsUiPage
                     <div class="sub" data-i18n="secStratSub">按 (进程, 窗口类, 控件类型) 查看排序、降级状态与手动锁定方法（lockedMethod 优先级最高）</div>
                   </div>
                   <div class="actions">
-                    <input id="stratSearch" type="text" placeholder="搜索进程 / 窗口类 / 控件..." style="width:220px" oninput="renderStrategyTable()" />
+                    <input id="stratSearch" type="text" placeholder="搜索进程 / 窗口类 / 控件..." data-i18n-placeholder="phStratSearch" style="width:220px" oninput="renderStrategyTable()" />
                     <button class="btn small" onclick="loadStrategy()" data-i18n="btnRefresh">刷新状态</button>
                     <button class="btn small" onclick="exportStrategy()" data-i18n="btnExportJson">导出 JSON</button>
                     <button class="btn small" onclick="toggleImportBox()" data-i18n="btnImportJson">导入 JSON</button>
@@ -599,7 +667,7 @@ internal static class SettingsUiPage
                 </div>
                 <div id="stratImportBox" class="subbox hide" style="margin-bottom:12px">
                   <h3 data-i18n="hdrImportStrategy">导入决策规则 JSON</h3>
-                  <textarea id="stratImportText" placeholder='{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button","lockedMethod":"bg_message"}}'></textarea>
+                  <textarea id="stratImportText" placeholder='{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button","lockedMethod":"bg_message"}}' data-i18n-placeholder="phStratImport"></textarea>
                   <div class="actions" style="margin-top:8px">
                     <label class="check-pill"><input id="stratImportReplace" type="checkbox" /><span data-i18n="lblImportReplace">覆盖现有全部规则（默认合并）</span></label>
                     <button class="btn primary small" onclick="importStrategy()" data-i18n="btnDoImport">执行导入</button>
@@ -617,8 +685,78 @@ internal static class SettingsUiPage
                         <th data-i18n="thActions">操作</th>
                       </tr>
                     </thead>
-                    <tbody><tr><td colspan="5" class="muted">暂无策略记录</td></tr></tbody>
+                    <tbody><tr><td colspan="5" class="muted" data-i18n="noStrategyRecords">暂无策略记录</td></tr></tbody>
                   </table>
+                </div>
+              </section>
+
+              <section class="card" id="iconLibraryCard">
+                <div class="card-head">
+                  <div>
+                    <h2><span data-i18n="secIconsTitle">图标库</span> <span id="iconsCount" class="badge">0</span></h2>
+                    <div class="sub" data-i18n="secIconsSub">浏览内置与自定义 PNG 图标模板（供 find_icon 调用），支持上传或删除自定义图标。</div>
+                  </div>
+                  <button class="btn small" onclick="loadIcons()" data-i18n="btnRefresh">刷新状态</button>
+                </div>
+                <form id="iconUploadForm" class="icon-upload-form" onsubmit="uploadIcon(event)">
+                  <div class="field" style="min-width:180px;flex:1">
+                    <label for="iconUploadName" data-i18n="lblIconName">图标名称（a-z0-9_-，最多 64 位）</label>
+                    <input id="iconUploadName" type="text" maxlength="64" pattern="[a-z0-9_-]{1,64}" placeholder="my_button" data-i18n-placeholder="phIconName" required />
+                  </div>
+                  <div class="field" style="min-width:220px;flex:1">
+                    <label for="iconUploadFile" data-i18n="lblIconFile">PNG 图标文件</label>
+                    <input id="iconUploadFile" type="file" accept="image/png" required />
+                  </div>
+                  <button id="btnUploadIcon" type="submit" class="btn primary small" data-i18n="btnUploadIcon">上传图标</button>
+                </form>
+                <div id="iconsError" class="warn-box hide"></div>
+                <div id="iconsGrid" class="icon-grid">
+                  <div class="muted" data-i18n="noIcons">暂无图标</div>
+                </div>
+              </section>
+            </div>
+
+            <!-- ==================== TAB 5: 日志 ==================== -->
+            <div id="pane-logs" class="tab-pane">
+              <section class="card">
+                <div class="card-head">
+                  <div>
+                    <h2><span data-i18n="secLogsTitle">运行与审计日志</span> <span id="logsCount" class="badge">0</span></h2>
+                    <div class="sub" data-i18n="secLogsSub">实时查看本地脱敏审计记录或网关文本日志，支持按关键字过滤</div>
+                  </div>
+                  <div class="log-controls">
+                    <select id="logsSource" onchange="loadLogs()">
+                      <option value="audit" data-i18n="logSourceAudit">审计日志 (audit)</option>
+                      <option value="gateway" data-i18n="logSourceGateway">网关日志 (gateway)</option>
+                    </select>
+                    <select id="logsLimit" onchange="loadLogs()">
+                      <option value="50">50</option>
+                      <option value="100" selected>100</option>
+                      <option value="200">200</option>
+                    </select>
+                    <input id="logsQuery" type="text" style="width:200px" placeholder="过滤关键字..." data-i18n-placeholder="phLogsQuery" oninput="scheduleLogsSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadLogs();}" />
+                    <label class="check-pill"><input id="logsAutoRefresh" type="checkbox" /><span data-i18n="lblAutoRefresh">自动刷新</span></label>
+                    <button class="btn small" onclick="loadLogs()" data-i18n="btnRefresh">刷新状态</button>
+                  </div>
+                </div>
+                <div id="logsError" class="warn-box hide"></div>
+                <div id="logsAuditWrap" class="kv-table-scroll">
+                  <table id="logsAuditTable">
+                    <thead>
+                      <tr>
+                        <th data-i18n="thTime">时间</th>
+                        <th data-i18n="thTool">工具</th>
+                        <th data-i18n="thTier">层级</th>
+                        <th data-i18n="thElapsed">耗时</th>
+                        <th data-i18n="thStatus">状态</th>
+                        <th data-i18n="thOrigin">来源</th>
+                      </tr>
+                    </thead>
+                    <tbody><tr><td colspan="6" class="muted" data-i18n="noLogs">暂无日志记录</td></tr></tbody>
+                  </table>
+                </div>
+                <div id="logsGatewayWrap" class="hide">
+                  <pre id="logsGatewayView" class="log-viewer"></pre>
                 </div>
               </section>
             </div>
@@ -648,11 +786,11 @@ internal static class SettingsUiPage
                     <div class="switch-row"><label for="optWorkerTimeout" data-i18n="lblWorkerTimeout">dispatch_worker 默认同步超时 (ms)</label><input id="optWorkerTimeout" type="number" min="1000" max="300000" step="1000" style="width:110px" /></div>
                     <div class="field" style="margin-top:8px">
                       <label for="optGlobalRuleFiles" data-i18n="lblGlobalRuleFiles">全局规则文件名（逗号分隔，从 ~/.gemini 读取）</label>
-                      <input id="optGlobalRuleFiles" type="text" placeholder="GEMINI.md, AGENTS.md" />
+                      <input id="optGlobalRuleFiles" type="text" placeholder="GEMINI.md, AGENTS.md" data-i18n-placeholder="phGlobalRuleFiles" />
                     </div>
                     <div class="field" style="margin-top:8px">
                       <label for="optProtectedDirs" data-i18n="lblProtectedDirs">受保护目录（每行一个路径，阻止写入/删除）</label>
-                      <textarea id="optProtectedDirs" placeholder="e.g. C:\Data\Important"></textarea>
+                      <textarea id="optProtectedDirs" placeholder="e.g. C:\Data\Important" data-i18n-placeholder="phProtectedDirs"></textarea>
                     </div>
                   </div>
                 </div>
@@ -726,36 +864,36 @@ internal static class SettingsUiPage
               <section class="card">
                 <div class="card-head">
                   <div>
-                    <h2>控制台安全与工作区信任</h2>
-                    <div class="sub">控制面与数据面 Token 严格隔离；非回环访问始终需要管理员会话。</div>
+                    <h2 data-i18n="secSecurityTitle">控制台安全与工作区信任</h2>
+                    <div class="sub" data-i18n="secSecuritySub">控制面与数据面 Token 严格隔离；非回环访问始终需要管理员会话。</div>
                   </div>
-                  <button class="btn primary small" onclick="saveSecuritySettings()">保存安全设置</button>
+                  <button class="btn primary small" onclick="saveSecuritySettings()" data-i18n="btnSaveSecurity">保存安全设置</button>
                 </div>
                 <div class="grid-2">
                   <div class="subbox">
-                    <h3>访问控制与工作区白名单</h3>
+                    <h3 data-i18n="subAccessControl">访问控制与工作区白名单</h3>
                     <div class="switch-row">
-                      <label for="optRequireLoginOnLoopback">回环地址（127.0.0.1 / ::1）也强制登录</label>
+                      <label for="optRequireLoginOnLoopback" data-i18n="lblRequireLoopbackLogin">回环地址（127.0.0.1 / ::1）也强制登录</label>
                       <input id="optRequireLoginOnLoopback" type="checkbox" />
                     </div>
                     <div class="field" style="margin-top:8px">
-                      <label for="optTrustedWorkspaceRoots">可信工作区根目录白名单（每行一个；非空时未信任目录跳过本地规则注入）</label>
-                      <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. D:\Project"></textarea>
+                      <label for="optTrustedWorkspaceRoots" data-i18n="lblTrustedRoots">可信工作区根目录白名单（每行一个；非空时未信任目录跳过本地规则注入）</label>
+                      <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. D:\Project" data-i18n-placeholder="phTrustedRoots"></textarea>
                     </div>
                   </div>
                   <div class="subbox">
-                    <h3 id="adminAccountHeading">管理员账号</h3>
+                    <h3 id="adminAccountHeading" data-i18n="subAdminAccount">管理员账号</h3>
                     <div id="adminSetupBox" class="hide" style="display:grid;gap:10px">
-                      <div style="color:var(--muted);font-size:12px">尚未初始化单管理员账号。当前仅限本机回环免登；如需外网管理或开启回环登录，请先创建管理员密码。</div>
+                      <div style="color:var(--muted);font-size:12px" data-i18n="adminSetupHint">尚未初始化单管理员账号。当前仅限本机回环免登；如需外网管理或开启回环登录，请先创建管理员密码。</div>
                       <div class="actions">
-                        <button class="btn primary small" onclick="checkAdminAuth(true)">初始化管理员账号</button>
+                        <button class="btn primary small" onclick="checkAdminAuth(true)" data-i18n="btnInitAdmin">初始化管理员账号</button>
                       </div>
                     </div>
                     <div id="adminPasswordBox" style="display:grid;gap:8px">
-                      <div class="field"><label for="pwCurrent">当前密码</label><input id="pwCurrent" type="password" autocomplete="current-password" /></div>
-                      <div class="field"><label for="pwNew">新密码（至少 8 位）</label><input id="pwNew" type="password" autocomplete="new-password" /></div>
+                      <div class="field"><label for="pwCurrent" data-i18n="lblCurrentPassword">当前密码</label><input id="pwCurrent" type="password" autocomplete="current-password" /></div>
+                      <div class="field"><label for="pwNew" data-i18n="lblNewPassword">新密码（至少 8 位）</label><input id="pwNew" type="password" autocomplete="new-password" /></div>
                       <div class="actions">
-                        <button class="btn small" onclick="changeAdminPassword()">更新密码</button>
+                        <button class="btn small" onclick="changeAdminPassword()" data-i18n="btnUpdatePassword">更新密码</button>
                       </div>
                     </div>
                   </div>
@@ -813,6 +951,49 @@ internal static class SettingsUiPage
                 secAuthNetTitle: '鉴权与网络信息', secAuthNetSub: '当前网关监听地址、OAuth 2.1 状态与活跃会话摘要',
                 updatedAt: '更新于 ', workerPolicySaved: '模型策略与模型池已保存',
                 modelsRefreshed: '模型列表已刷新', modelsRefreshPartial: '部分模型刷新失败: ',
+                tabLogs: '日志',
+                adminSetupHint: '首次使用请创建本地管理员账号（密码至少 8 位），完成后可在「设置」中开启回环登录。',
+                authSubLogin: '请输入管理员账号和密码以访问控制面。',
+                authTitleLogin: '管理员登录',
+                btnCreateAndEdit: '创建并编辑', btnExportGroups: '导出分组', btnImportGroups: '导入分组',
+                btnInitAdmin: '创建管理员', btnInitAdminShort: '初始化账号', btnLogin: '登录',
+                btnSaveSecurity: '保存安全设置', btnSkipSetup: '暂不设置', btnUpdatePassword: '更新密码',
+                btnUploadIcon: '上传图标', btnDelete: '删除',
+                hdrImportGroups: '导入分组 JSON', hdrImportPools: '导入模型池 JSON',
+                lblAutoRefresh: '自动刷新', lblCurrentPassword: '当前密码',
+                lblIconFile: 'PNG 图标文件', lblIconName: '图标名称（a-z0-9_-，最多 64 位）',
+                lblImportGroupsReplace: '替换现有分组', lblImportPoolsReplace: '替换现有模型池',
+                lblNewPassword: '新密码', lblPassword: '密码', lblPasswordConfirm: '确认密码',
+                lblRequireLoopbackLogin: '本机回环访问也要求登录', lblTrustedRoots: '信任工作区根目录',
+                lblUsername: '用户名',
+                logSourceAudit: '审计日志 (audit)', logSourceGateway: '网关日志 (gateway)',
+                noIcons: '暂无图标', noLogs: '暂无日志记录', noStrategyRecords: '暂无策略记录',
+                phGlobalPatterns: '*claude*, *carbon*', phGlobalRuleFiles: 'GEMINI.md, AGENTS.md',
+                phGroupName: '代码研发端', phGroupPath: '/code',
+                phGroupsImport: '[{"path":"/code","name":"代码端","enabled":true,"enabledModules":["file","search","shell"]}]',
+                phIconName: 'my_button', phLogsQuery: '过滤关键字...',
+                phPasswordConfirm: '再次输入密码', phPasswordMin: '至少 8 位',
+                phPoolDesc: '快速代码评审池', phPoolName: 'fast-review',
+                phPoolsImport: '[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]',
+                phProtectedDirs: 'e.g. C:\\Data\\Important',
+                phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
+                phStratSearch: '搜索进程 / 窗口类 / 控件...', phTrustedRoots: 'e.g. D:\\Project',
+                presetCode: '代码研发', presetFull: '全能力', presetGui: 'GUI 自动化', presetReadonly: '只读审计',
+                secIconsSub: '浏览内置与自定义 PNG 图标模板（供 find_icon 调用），支持上传或删除自定义图标。',
+                secIconsTitle: '图标库',
+                secLogsSub: '实时查看本地脱敏审计记录或网关文本日志，支持按关键字过滤',
+                secLogsTitle: '运行与审计日志',
+                secSecuritySub: '管理本地管理员账号、回环访问鉴权及工作区信任白名单',
+                secSecurityTitle: '安全与访问控制',
+                subAccessControl: '访问控制', subAdminAccount: '管理员账号',
+                thElapsed: '耗时', thOrigin: '来源', thTier: '层级',
+                sourceBuiltin: '内置', sourceCustom: '自定义',
+                iconUploaded: '图标已上传', iconDeleted: '图标已删除',
+                iconDeleteConfirm: '确认删除自定义图标 ', iconInvalidFile: '请选择 PNG 图片文件',
+                iconTooLarge: 'PNG 文件不能超过 256 KB',
+                iconsLoadFailed: '加载图标库失败: ', logsLoadFailed: '加载日志失败: ',
+                copiedText: '已复制: ', copyPrompt: '请手动复制:',
+                statusOk: '成功', statusErr: '失败',
               },
               en: {
                 title: 'ComputerMcp Console', stateRunning: 'Running', statePaused: 'Paused',
@@ -859,6 +1040,49 @@ internal static class SettingsUiPage
                 secAuthNetTitle: 'Auth & Network Info', secAuthNetSub: 'Gateway bind, external URL, OAuth 2.1 state, and active sessions',
                 updatedAt: 'Updated ', workerPolicySaved: 'Model policy and pools saved',
                 modelsRefreshed: 'Models refreshed', modelsRefreshPartial: 'Partial refresh errors: ',
+                tabLogs: 'Logs',
+                adminSetupHint: 'Create a local admin account (password >= 8 chars). You can require login on loopback later in Settings.',
+                authSubLogin: 'Sign in with your administrator credentials to access the control plane.',
+                authTitleLogin: 'Admin Login',
+                btnCreateAndEdit: 'Create & Edit', btnExportGroups: 'Export Groups', btnImportGroups: 'Import Groups',
+                btnInitAdmin: 'Create Admin', btnInitAdminShort: 'Init Account', btnLogin: 'Sign In',
+                btnSaveSecurity: 'Save Security Settings', btnSkipSetup: 'Skip for Now', btnUpdatePassword: 'Update Password',
+                btnUploadIcon: 'Upload Icon', btnDelete: 'Delete',
+                hdrImportGroups: 'Import Groups JSON', hdrImportPools: 'Import Pools JSON',
+                lblAutoRefresh: 'Auto Refresh', lblCurrentPassword: 'Current Password',
+                lblIconFile: 'PNG Icon File', lblIconName: 'Icon Name (a-z0-9_-, max 64 chars)',
+                lblImportGroupsReplace: 'Replace Existing Groups', lblImportPoolsReplace: 'Replace Existing Pools',
+                lblNewPassword: 'New Password', lblPassword: 'Password', lblPasswordConfirm: 'Confirm Password',
+                lblRequireLoopbackLogin: 'Require Login on Loopback', lblTrustedRoots: 'Trusted Workspace Roots',
+                lblUsername: 'Username',
+                logSourceAudit: 'Audit Log (audit)', logSourceGateway: 'Gateway Log (gateway)',
+                noIcons: 'No icons', noLogs: 'No log entries', noStrategyRecords: 'No strategy records',
+                phGlobalPatterns: '*claude*, *carbon*', phGlobalRuleFiles: 'GEMINI.md, AGENTS.md',
+                phGroupName: 'Coding Endpoint', phGroupPath: '/code',
+                phGroupsImport: '[{"path":"/code","name":"Code","enabled":true,"enabledModules":["file","search","shell"]}]',
+                phIconName: 'my_button', phLogsQuery: 'Filter keyword...',
+                phPasswordConfirm: 'Re-enter password', phPasswordMin: 'At least 8 chars',
+                phPoolDesc: 'Fast code review pool', phPoolName: 'fast-review',
+                phPoolsImport: '[{"name":"fast","description":"Fast pool","targets":[{"channel":"dsh"}]}]',
+                phProtectedDirs: 'e.g. C:\\Data\\Important',
+                phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
+                phStratSearch: 'Search process / class / control...', phTrustedRoots: 'e.g. D:\\Project',
+                presetCode: 'Coding', presetFull: 'Full Access', presetGui: 'GUI Automation', presetReadonly: 'Read-only Audit',
+                secIconsSub: 'Browse built-in and custom PNG templates used by find_icon. Upload or delete custom icons.',
+                secIconsTitle: 'Icon Library',
+                secLogsSub: 'Inspect redacted local audit entries or gateway log tail with keyword filtering',
+                secLogsTitle: 'Runtime & Audit Logs',
+                secSecuritySub: 'Manage local admin account, loopback login enforcement, and trusted workspace roots',
+                secSecurityTitle: 'Security & Access Control',
+                subAccessControl: 'Access Control', subAdminAccount: 'Admin Account',
+                thElapsed: 'Elapsed', thOrigin: 'Origin', thTier: 'Tier',
+                sourceBuiltin: 'builtin', sourceCustom: 'custom',
+                iconUploaded: 'Icon uploaded', iconDeleted: 'Icon deleted',
+                iconDeleteConfirm: 'Delete custom icon ', iconInvalidFile: 'Please select a PNG image file',
+                iconTooLarge: 'PNG file must be <= 256 KB',
+                iconsLoadFailed: 'Failed to load icons: ', logsLoadFailed: 'Failed to load logs: ',
+                copiedText: 'Copied: ', copyPrompt: 'Copy manually:',
+                statusOk: 'OK', statusErr: 'Error',
               }
             };
 
@@ -1059,9 +1283,9 @@ internal static class SettingsUiPage
             async function copyText(text) {
               try {
                 await navigator.clipboard.writeText(text);
-                toast('已复制: ' + text);
+                toast(t('copiedText') + text);
               } catch {
-                prompt('请手动复制:', text);
+                prompt(t('copyPrompt'), text);
               }
             }
 
@@ -1071,6 +1295,14 @@ internal static class SettingsUiPage
               document.querySelectorAll('[data-i18n]').forEach(el => {
                 const k = el.getAttribute('data-i18n');
                 if (k) el.textContent = t(k);
+              });
+              document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+                const k = el.getAttribute('data-i18n-placeholder');
+                if (k) el.setAttribute('placeholder', t(k));
+              });
+              document.querySelectorAll('[data-i18n-title]').forEach(el => {
+                const k = el.getAttribute('data-i18n-title');
+                if (k) el.setAttribute('title', t(k));
               });
               const bl = document.getElementById('btnLang');
               if (bl) bl.textContent = curLang === 'zh' ? 'EN' : '中文';
@@ -1085,6 +1317,8 @@ internal static class SettingsUiPage
               renderPools();
               renderWorkers();
               renderStrategyTable();
+              renderIcons();
+              if (curLogsData) renderLogs(curLogsData);
             }
             function switchTab(name) {
               curTab = name;
@@ -1092,7 +1326,8 @@ internal static class SettingsUiPage
               document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + name));
               if (name === 'groups') loadGroups();
               if (name === 'models') loadWorkerOverview();
-              if (name === 'strategy') loadStrategy();
+              if (name === 'strategy') { loadStrategy(); loadIcons(); }
+              if (name === 'logs') loadLogs();
               if (name === 'overview') { loadOverview(); loadAuditRecent(); loadApprovals(); }
             }
 
@@ -1923,6 +2158,160 @@ internal static class SettingsUiPage
             applyI18n();
             refreshAll();
             setInterval(() => { if (!document.getElementById('authOverlay').classList.contains('hide')) return; loadOverview(); loadApprovals(); loadAuditRecent(); }, 5000);
+
+            // -------- Icon Library (Strategy tab) --------
+            let curIcons = [];
+            async function loadIcons() {
+              const errEl = document.getElementById('iconsError');
+              if (errEl) { errEl.classList.add('hide'); errEl.textContent = ''; }
+              try {
+                const res = await api('/api/icons');
+                curIcons = Array.isArray(res?.items) ? res.items : [];
+                renderIcons();
+              } catch (e) {
+                if (errEl) { errEl.textContent = t('iconsLoadFailed') + (e?.message || e); errEl.classList.remove('hide'); }
+              }
+            }
+            function renderIcons() {
+              const grid = document.getElementById('iconsGrid');
+              const cnt = document.getElementById('iconsCount');
+              if (cnt) cnt.textContent = String(curIcons.length);
+              if (!grid) return;
+              if (!curIcons.length) {
+                grid.innerHTML = `<div class="muted">${esc(t('noIcons'))}</div>`;
+                return;
+              }
+              grid.innerHTML = curIcons.map(item => {
+                const isCustom = item.source === 'custom';
+                const badgeCls = isCustom ? 'badge ok' : 'badge';
+                const srcLabel = isCustom ? t('sourceCustom') : t('sourceBuiltin');
+                const delBtn = isCustom
+                  ? `<button type="button" class="btn small danger" onclick="deleteIcon('${esc(item.name)}')">${esc(t('btnDelete'))}</button>`
+                  : '';
+                return `<div class="icon-card">
+                  <div class="icon-preview"><img src="${esc(item.thumbnailDataUri || '')}" alt="${esc(item.name)}" /></div>
+                  <div class="icon-name">${esc(item.name)}</div>
+                  <div class="icon-meta"><span class="${badgeCls}">${esc(srcLabel)}</span><span>${esc(item.width)}x${esc(item.height)}</span></div>
+                  ${delBtn}
+                </div>`;
+              }).join('');
+            }
+            function readFileAsDataUrl(file) {
+              return new Promise((resolve, reject) => {
+                const r = new FileReader();
+                r.onload = () => resolve(String(r.result || ''));
+                r.onerror = () => reject(new Error('File read failed'));
+                r.readAsDataURL(file);
+              });
+            }
+            async function uploadIcon(ev) {
+              ev.preventDefault();
+              const nameEl = document.getElementById('iconUploadName');
+              const fileEl = document.getElementById('iconUploadFile');
+              const name = (nameEl?.value || '').trim().toLowerCase();
+              const file = fileEl?.files?.[0];
+              if (!file || (file.type && file.type !== 'image/png' && !file.name.toLowerCase().endsWith('.png'))) {
+                toast(t('iconInvalidFile'), true);
+                return;
+              }
+              if (file.size > 256 * 1024) {
+                toast(t('iconTooLarge'), true);
+                return;
+              }
+              try {
+                const dataUri = await readFileAsDataUrl(file);
+                await api('/api/icons', { method: 'POST', body: JSON.stringify({ name, dataUri }) });
+                toast(t('iconUploaded'));
+                if (nameEl) nameEl.value = '';
+                if (fileEl) fileEl.value = '';
+                await loadIcons();
+              } catch (e) {
+                toast(e?.message || String(e), true);
+              }
+            }
+            async function deleteIcon(name) {
+              if (!confirm(t('iconDeleteConfirm') + name + '?')) return;
+              try {
+                await api('/api/icons/' + encodeURIComponent(name), { method: 'DELETE' });
+                toast(t('iconDeleted'));
+                await loadIcons();
+              } catch (e) {
+                toast(e?.message || String(e), true);
+              }
+            }
+
+            // -------- Logs tab --------
+            let curLogsData = null;
+            let logsSearchTimer = null;
+            let logsAutoTimer = null;
+            function scheduleLogsSearch() {
+              clearTimeout(logsSearchTimer);
+              logsSearchTimer = setTimeout(() => loadLogs(), 250);
+            }
+            async function loadLogs() {
+              const source = document.getElementById('logsSource')?.value || 'audit';
+              const limit = document.getElementById('logsLimit')?.value || '100';
+              const q = (document.getElementById('logsQuery')?.value || '').trim();
+              const errEl = document.getElementById('logsError');
+              if (errEl) { errEl.classList.add('hide'); errEl.textContent = ''; }
+              const url = `/api/logs?source=${encodeURIComponent(source)}&limit=${encodeURIComponent(limit)}${q ? '&q=' + encodeURIComponent(q) : ''}`;
+              try {
+                curLogsData = await api(url);
+                renderLogs(curLogsData);
+              } catch (e) {
+                if (errEl) { errEl.textContent = t('logsLoadFailed') + (e?.message || e); errEl.classList.remove('hide'); }
+              }
+            }
+            function renderLogs(data) {
+              const source = data?.source || 'audit';
+              const cnt = document.getElementById('logsCount');
+              const auditWrap = document.getElementById('logsAuditWrap');
+              const gwWrap = document.getElementById('logsGatewayWrap');
+              if (cnt) cnt.textContent = String(data?.count ?? 0);
+              if (source === 'gateway') {
+                auditWrap?.classList.add('hide');
+                gwWrap?.classList.remove('hide');
+                const pre = document.getElementById('logsGatewayView');
+                if (pre) {
+                  const lines = Array.isArray(data?.lines) ? data.lines : [];
+                  pre.textContent = lines.length ? lines.join('\n') : t('noLogs');
+                }
+                return;
+              }
+              gwWrap?.classList.add('hide');
+              auditWrap?.classList.remove('hide');
+              const tbody = document.querySelector('#logsAuditTable tbody');
+              if (!tbody) return;
+              const items = Array.isArray(data?.items) ? data.items : [];
+              if (!items.length) {
+                tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('noLogs'))}</td></tr>`;
+                return;
+              }
+              tbody.innerHTML = items.map(it => {
+                const ts = String(it.ts || '').replace('T', ' ').slice(0, 19);
+                const okVal = it.ok === true ? `<span class="badge ok">${esc(t('statusOk'))}</span>`
+                  : (it.ok === false ? `<span class="badge err">${esc(t('statusErr'))}</span>`
+                  : `<span class="badge">${esc(it.phase || '')}</span>`);
+                const elapsed = it.elapsedMs != null ? `${it.elapsedMs}ms` : '-';
+                return `<tr>
+                  <td class="mono">${esc(ts)}</td>
+                  <td class="mono">${esc(it.tool || it.event || '-')}</td>
+                  <td>${esc(it.tier || '-')}</td>
+                  <td class="mono">${esc(elapsed)}</td>
+                  <td>${okVal}</td>
+                  <td>${esc(it.origin || '-')}</td>
+                </tr>`;
+              }).join('');
+            }
+            document.addEventListener('change', (ev) => {
+              if (ev.target && ev.target.id === 'logsAutoRefresh') {
+                clearInterval(logsAutoTimer);
+                logsAutoTimer = null;
+                if (ev.target.checked) {
+                  logsAutoTimer = setInterval(() => { if (curTab === 'logs') loadLogs(); }, 3000);
+                }
+              }
+            });
           </script>
         </body>
         </html>

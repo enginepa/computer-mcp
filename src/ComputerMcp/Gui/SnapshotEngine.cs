@@ -857,7 +857,7 @@ public sealed class SnapshotEngine
         OcrRecognitionResult ocrResult;
         try
         {
-            ocrResult = _ocrProvider.Recognize(ocrBounds);
+            ocrResult = _ocrProvider.Recognize(ocrBounds, (nint)hwnd);
         }
         catch (Win32Exception ex)
         {

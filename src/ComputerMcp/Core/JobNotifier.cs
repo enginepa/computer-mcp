@@ -42,7 +42,9 @@ public sealed class JobNotifier : IDisposable
     public const int MaxTitleChars = 120;
     public const int MaxLabelChars = 80;
     public const int MaxTailLines = 5;
-    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(8);
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(12);
+    public static readonly TimeSpan DefaultRetryDelay = TimeSpan.FromMilliseconds(500);
+    private const int MaxTransientRetries = 1;
 
     private static readonly Regex TemplateTokenRegex = new(
         @"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}",
@@ -363,22 +365,42 @@ public sealed class JobNotifier : IDisposable
         string type = (ch.Type ?? string.Empty).Trim().ToLowerInvariant();
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(_timeout);
-
-            return type switch
+            for (int attempt = 0; ; attempt++)
             {
-                "toast" => DispatchToast(ch, payload),
-                "mcp" => await DispatchMcpAsync(ch, payload, timeoutCts.Token).ConfigureAwait(false),
-                "webhook" or "http" => await DispatchHttpAsync(ch, type, payload, timeoutCts.Token).ConfigureAwait(false),
-                _ => new NotificationChannelResult(ch.Id, type, false, Error: $"不支持的通知通道类型: '{type}'"),
-            };
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            string msg = $"通知发送超时（>{_timeout.TotalSeconds:0.#}s，channel={ch.Id}）";
-            SafeLogError($"[JobNotifier] {msg}");
-            return new NotificationChannelResult(ch.Id, type, false, Error: msg);
+                try
+                {
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeoutCts.CancelAfter(_timeout);
+
+                    return type switch
+                    {
+                        "toast" => DispatchToast(ch, payload),
+                        "mcp" => await DispatchMcpAsync(ch, payload, timeoutCts.Token).ConfigureAwait(false),
+                        "webhook" or "http" => await DispatchHttpAsync(ch, type, payload, timeoutCts.Token).ConfigureAwait(false),
+                        _ => new NotificationChannelResult(ch.Id, type, false, Error: $"不支持的通知通道类型: '{type}'"),
+                    };
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    if (attempt < MaxTransientRetries)
+                    {
+                        SafeLogError($"[JobNotifier] Channel '{ch.Id}' ({type}) timed out (>{_timeout.TotalSeconds:0.#}s); retrying once in {(int)DefaultRetryDelay.TotalMilliseconds}ms...");
+                        await Task.Delay(DefaultRetryDelay, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    string msg = $"通知发送超时（>{_timeout.TotalSeconds:0.#}s，channel={ch.Id}）";
+                    SafeLogError($"[JobNotifier] {msg}");
+                    return new NotificationChannelResult(ch.Id, type, false, Error: msg);
+                }
+                catch (HttpRequestException ex) when (attempt < MaxTransientRetries && !ct.IsCancellationRequested)
+                {
+                    string safeErr = AuditLogger.RedactSensitiveText(ex.Message);
+                    SafeLogError($"[JobNotifier] Channel '{ch.Id}' ({type}) transient HTTP error ({safeErr}); retrying once in {(int)DefaultRetryDelay.TotalMilliseconds}ms...");
+                    await Task.Delay(DefaultRetryDelay, ct).ConfigureAwait(false);
+                    continue;
+                }
+            }
         }
         catch (Exception ex)
         {

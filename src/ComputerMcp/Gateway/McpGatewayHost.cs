@@ -1846,6 +1846,123 @@ public sealed class McpGatewayHost
             return Results.Json(ReadRecentAuditSummary(limit));
         });
 
+        // --- Phase 12: Log Tail & Icon Library API (/api/logs, /api/icons) ---
+        app.MapGet("/api/logs", (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            string rawSource = (ctx.Request.Query["source"].FirstOrDefault() ?? "audit").Trim().ToLowerInvariant();
+            if (rawSource is not ("audit" or "gateway"))
+            {
+                return Results.BadRequest(new { error = "Invalid source. Allowed values: audit, gateway" });
+            }
+
+            int limit = 100;
+            if (int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out int parsedLimit))
+            {
+                limit = Math.Clamp(parsedLimit, 1, 500);
+            }
+
+            string? query = ctx.Request.Query["q"].FirstOrDefault();
+            string? filter = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
+
+            return Results.Json(ReadLogTail(rawSource, limit, filter));
+        });
+
+        app.MapGet("/api/icons", (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            var items = IconMatcher.ListIcons();
+            return Results.Json(new
+            {
+                count = items.Count,
+                items,
+            });
+        });
+
+        app.MapPost("/api/icons", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+
+            IconUploadRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<IconUploadRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+
+            string name = (body?.Name ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "图标名称不能为空" });
+                return;
+            }
+
+            string? rawPayload = !string.IsNullOrWhiteSpace(body?.DataUri) ? body!.DataUri : body?.Base64;
+            if (!TryDecodeIconPng(rawPayload, out byte[]? pngBytes, out string? decodeErr))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = decodeErr ?? "无效的 PNG base64 数据" });
+                return;
+            }
+
+            try
+            {
+                var item = IconMatcher.SaveCustomIcon(name, pngBytes!);
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, item });
+            }
+            catch (ArgumentException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
+            }
+        });
+
+        app.MapDelete("/api/icons/{name}", (HttpContext ctx, string name) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+
+            string decodedName = Uri.UnescapeDataString(name ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(decodedName))
+            {
+                return Results.BadRequest(new { ok = false, error = "图标名称不能为空" });
+            }
+            if (IconMatcher.BuiltInIcons.Contains(decodedName, StringComparer.Ordinal))
+            {
+                return Results.BadRequest(new { ok = false, error = $"不能删除内置图标 '{decodedName}'" });
+            }
+
+            try
+            {
+                bool deleted = IconMatcher.DeleteCustomIcon(decodedName);
+                if (!deleted)
+                {
+                    return Results.NotFound(new { ok = false, error = $"未找到自定义图标 '{decodedName}'" });
+                }
+                return Results.Json(new { ok = true, deleted = true });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { ok = false, error = ex.Message });
+            }
+        });
+
         app.MapGet("/api/overview", (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx)) return Results.Empty;
@@ -2421,6 +2538,173 @@ public sealed class McpGatewayHost
     {
         public string? Username { get; set; }
         public string? Password { get; set; }
+    }
+
+    private const int MaxIconPngBytes = 256 * 1024;
+    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    private static bool TryDecodeIconPng(string? rawInput, out byte[]? pngBytes, out string? error)
+    {
+        pngBytes = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawInput))
+        {
+            error = "必须提供 dataUri 或 base64 PNG 数据";
+            return false;
+        }
+
+        string trimmed = rawInput.Trim();
+        string b64;
+        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            int commaIdx = trimmed.IndexOf(',');
+            if (commaIdx < 0)
+            {
+                error = "无效的 data URI 格式";
+                return false;
+            }
+            string header = trimmed[..commaIdx];
+            if (!header.StartsWith("data:image/png", StringComparison.OrdinalIgnoreCase)
+                || !header.Contains(";base64", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "仅支持 base64 编码的 PNG 图片 (data:image/png;base64,...)";
+                return false;
+            }
+            b64 = trimmed[(commaIdx + 1)..];
+        }
+        else
+        {
+            b64 = trimmed;
+        }
+
+        if (string.IsNullOrWhiteSpace(b64))
+        {
+            error = "PNG base64 内容为空";
+            return false;
+        }
+
+        byte[] decoded;
+        try
+        {
+            decoded = Convert.FromBase64String(b64);
+        }
+        catch (FormatException)
+        {
+            error = "base64 解码失败";
+            return false;
+        }
+
+        if (decoded.Length == 0)
+        {
+            error = "PNG 数据为空";
+            return false;
+        }
+        if (decoded.Length > MaxIconPngBytes)
+        {
+            error = $"PNG 图片过大（{decoded.Length} 字节，最大允许 {MaxIconPngBytes} 字节）";
+            return false;
+        }
+        if (decoded.Length < PngSignature.Length || !decoded.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
+        {
+            error = "仅支持有效的 PNG 文件格式";
+            return false;
+        }
+
+        pngBytes = decoded;
+        return true;
+    }
+
+    private object ReadLogTail(string source, int limit, string? filter)
+    {
+        const long MaxTailBytes = 2 * 1024 * 1024;
+        string? auditPath = !string.IsNullOrWhiteSpace(_auditLogger.LogPath) ? _auditLogger.LogPath : _config.AuditLogPath;
+        string logDir = !string.IsNullOrWhiteSpace(auditPath)
+            ? (Path.GetDirectoryName(Path.GetFullPath(auditPath)) ?? _config.DataDir)
+            : _config.DataDir;
+
+        string? targetPath = string.Equals(source, "gateway", StringComparison.Ordinal)
+            ? Path.Combine(logDir, "gateway.log")
+            : auditPath;
+        string fileNameOnly = !string.IsNullOrWhiteSpace(targetPath)
+            ? Path.GetFileName(targetPath)
+            : (string.Equals(source, "gateway", StringComparison.Ordinal) ? "gateway.log" : string.Empty);
+
+        if (string.IsNullOrWhiteSpace(targetPath) || !File.Exists(targetPath))
+        {
+            return string.Equals(source, "gateway", StringComparison.Ordinal)
+                ? new { source = "gateway", file = fileNameOnly, count = 0, lines = Array.Empty<string>() }
+                : new { source = "audit", file = fileNameOnly, count = 0, items = Array.Empty<object>() };
+        }
+
+        var rawLines = new List<string>();
+        try
+        {
+            using var fs = new FileStream(targetPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long startPos = Math.Max(0, fs.Length - MaxTailBytes);
+            fs.Seek(startPos, SeekOrigin.Begin);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            if (startPos > 0) sr.ReadLine(); // drop partial first line
+            string? line;
+            while ((line = sr.ReadLine()) is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    rawLines.Add(line);
+                }
+            }
+        }
+        catch
+        {
+            return string.Equals(source, "gateway", StringComparison.Ordinal)
+                ? new { source = "gateway", file = fileNameOnly, count = 0, lines = Array.Empty<string>() }
+                : new { source = "audit", file = fileNameOnly, count = 0, items = Array.Empty<object>() };
+        }
+
+        if (string.Equals(source, "gateway", StringComparison.Ordinal))
+        {
+            var matched = new List<string>(Math.Min(limit, rawLines.Count));
+            for (int i = rawLines.Count - 1; i >= 0 && matched.Count < limit; i--)
+            {
+                string redacted = Core.AuditLogger.RedactSensitiveText(rawLines[i]);
+                if (filter is not null && !redacted.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                matched.Add(redacted);
+            }
+            matched.Reverse();
+            return new { source = "gateway", file = fileNameOnly, count = matched.Count, lines = matched };
+        }
+
+        var items = new List<JsonNode>(Math.Min(limit, rawLines.Count));
+        for (int i = rawLines.Count - 1; i >= 0 && items.Count < limit; i--)
+        {
+            string redacted = Core.AuditLogger.RedactSensitiveText(rawLines[i]);
+            if (filter is not null && !redacted.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            try
+            {
+                JsonNode? node = JsonNode.Parse(redacted);
+                if (node is JsonObject)
+                {
+                    items.Add(node);
+                }
+            }
+            catch (JsonException)
+            {
+                // Skip invalid JSONL lines gracefully
+            }
+        }
+        return new { source = "audit", file = fileNameOnly, count = items.Count, items };
+    }
+
+    private sealed class IconUploadRequest
+    {
+        public string? Name { get; set; }
+        public string? DataUri { get; set; }
+        public string? Base64 { get; set; }
     }
 
     private sealed class AdminPasswordChangeRequest

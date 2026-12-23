@@ -7,7 +7,8 @@ namespace ComputerMcp.Core;
 
 public sealed class WorkspaceRulesInjector
 {
-    private const int DefaultMaxBytes = 12 * 1024;
+    private const int DefaultMaxBytes = 16 * 1024;
+    private const int DefaultSkillsReserveBytes = 3 * 1024;
     private sealed record CachedRuleSnapshot(long MtimeTicks, long FileLength, string ShortHash, string HeadContent);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _sessionInjected = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, object> _sessionLocks = new(StringComparer.Ordinal);
@@ -84,9 +85,11 @@ public sealed class WorkspaceRulesInjector
         bool isWorkspaceTrusted)
     {
         var sb = new StringBuilder();
-        // Reserve a dedicated budget slice for global GEMINI.md so oversized untrusted workspace rules can never starve global rules.
-        int globalReserve = Math.Min(4096, _maxBytes / 3);
-        int projectRemaining = Math.Max(1024, _maxBytes - globalReserve);
+        // Reserve dedicated budget slices for global GEMINI.md and skills-index so oversized workspace
+        // or global rules can never starve global rules or silently drop the skills index.
+        int skillsReserve = _maxBytes >= 8192 ? Math.Min(DefaultSkillsReserveBytes, _maxBytes / 4) : 0;
+        int globalReserve = Math.Min(4096, (_maxBytes - skillsReserve) / 3);
+        int projectRemaining = Math.Max(1024, _maxBytes - globalReserve - skillsReserve);
 
         // Priority order (nearest to farthest) so project-level rules are never truncated by global rules:
         // 1. Current project & ancestor AGENTS.md / GEMINI.md / .agents/rules/*.md (closest directory first)
@@ -111,13 +114,13 @@ public sealed class WorkspaceRulesInjector
         }
 
         // 2. Global rule files (guaranteed at least globalReserve bytes + any unused project budget)
-        int remaining = globalReserve + projectRemaining;
+        int globalRemaining = globalReserve + Math.Max(0, projectRemaining);
         string? globalRulesPath = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
         if (!string.IsNullOrWhiteSpace(globalRulesPath))
         {
             if (File.Exists(globalRulesPath))
             {
-                TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref remaining, excluded);
+                TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref globalRemaining, excluded);
             }
         }
         else
@@ -136,13 +139,14 @@ public sealed class WorkspaceRulesInjector
                     string candidate = Path.Combine(geminiDir, fileName);
                     if (File.Exists(candidate))
                     {
-                        TryAppendRuleFile(sb, seen, candidate, "global-rules", ref remaining, excluded);
+                        TryAppendRuleFile(sb, seen, candidate, "global-rules", ref globalRemaining, excluded);
                     }
                 }
             }
         }
 
-        // 3. Skills index (project-local nearest first, then global; name + description only)
+        // 3. Skills index (guaranteed at least skillsReserve bytes + any unused rule budget; nearest first, then global)
+        int remaining = skillsReserve + Math.Max(0, globalRemaining);
         var skillRoots = new List<string>();
         foreach (string dir in chainNearestFirst)
         {
@@ -316,7 +320,7 @@ public sealed class WorkspaceRulesInjector
                 int allowedChars = Math.Max(120, (remaining - header.Length - 64) / 2);
                 if (body.Length > allowedChars)
                 {
-                    body = body[..allowedChars] + "\n...[rule truncated due to 12KB cap]";
+                    body = body[..allowedChars] + $"\n...[rule truncated due to {_maxBytes / 1024}KB cap]";
                 }
             }
 
@@ -352,11 +356,12 @@ public sealed class WorkspaceRulesInjector
         string canonicalSkillRoot,
         ref int remaining)
     {
-        if (remaining <= 128 || !Directory.Exists(skillRoot)) return;
+        if (!Directory.Exists(skillRoot)) return;
 
         try
         {
-            var entries = new List<string>();
+            var rawEntries = new List<(string Name, string Desc, string SkillFile)>();
+            var fullLines = new List<string>();
             foreach (string subDir in Directory.EnumerateDirectories(skillRoot).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
             {
                 string skillFile = Path.Combine(subDir, "SKILL.md");
@@ -364,28 +369,159 @@ public sealed class WorkspaceRulesInjector
 
                 string head = ReadFirstLines(skillFile, 25);
                 var (name, desc) = ParseFrontmatter(head, Path.GetFileName(subDir));
-                entries.Add($"- {name}: {desc} ({skillFile})");
+                rawEntries.Add((name, desc, skillFile));
+                fullLines.Add($"- {name}: {desc} ({skillFile})");
             }
 
-            if (entries.Count == 0) return;
+            if (rawEntries.Count == 0) return;
 
-            string body = string.Join('\n', entries);
+            string fullBody = string.Join('\n', fullLines);
             string key = $"skills-index:{canonicalSkillRoot}";
-            string fingerprint = ComputeShortHash(body);
+            string fingerprint = ComputeShortHash(fullBody);
+            string skippedMarker = $"budget-skipped:{fingerprint}";
+
+            if (seen.TryGetValue(key, out string? existing) &&
+                string.Equals(existing, skippedMarker, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (remaining <= 128)
+            {
+                TryClaimVersion(seen, key, skippedMarker);
+                return;
+            }
+
+            string header = $"<!-- [skills-index] {skillRoot} (read SKILL.md on demand when triggered) -->\n";
+            string fullBlock = $"{header}{fullBody}\n\n";
+            int fullBytes = Encoding.UTF8.GetByteCount(fullBlock);
+            if (fullBytes <= remaining)
+            {
+                if (!TryClaimVersion(seen, key, fingerprint)) return;
+                sb.Append(fullBlock);
+                remaining -= fullBytes;
+                return;
+            }
+
+            // Gracefully fit as many skill lines as possible (truncating descriptions per line if needed)
+            // instead of silently discarding the entire skills-index block.
+            int headerAndFooterBytes = Encoding.UTF8.GetByteCount(header) + 2;
+            int lineBudget = remaining - headerAndFooterBytes;
+            if (lineBudget <= 0)
+            {
+                TryClaimVersion(seen, key, skippedMarker);
+                return;
+            }
+
+            var fittedLines = new List<string>();
+            int usedBytes = 0;
+            for (int i = 0; i < rawEntries.Count; i++)
+            {
+                var (name, desc, skillFile) = rawEntries[i];
+                bool hasMoreAfter = i < rawEntries.Count - 1;
+                int reserveForNotice = hasMoreAfter ? EstimateOmittedNoticeBytes(rawEntries.Count - i - 1) : 0;
+                int sepBytes = fittedLines.Count > 0 ? 1 : 0;
+
+                string line = fullLines[i];
+                int lineBytes = Encoding.UTF8.GetByteCount(line);
+                if (usedBytes + sepBytes + lineBytes + reserveForNotice <= lineBudget)
+                {
+                    fittedLines.Add(line);
+                    usedBytes += sepBytes + lineBytes;
+                    continue;
+                }
+
+                // Try truncating this entry's description so the line still fits.
+                int availableForLine = lineBudget - usedBytes - sepBytes - reserveForNotice;
+                string? truncatedLine = TryFitSkillLine(name, desc, skillFile, availableForLine);
+                if (truncatedLine is not null)
+                {
+                    fittedLines.Add(truncatedLine);
+                    usedBytes += sepBytes + Encoding.UTF8.GetByteCount(truncatedLine);
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (fittedLines.Count == 0)
+            {
+                TryClaimVersion(seen, key, skippedMarker);
+                return;
+            }
+
             if (!TryClaimVersion(seen, key, fingerprint)) return;
 
-            string block = $"<!-- [skills-index] {skillRoot} (read SKILL.md on demand when triggered) -->\n{body}\n\n";
-            int bytes = Encoding.UTF8.GetByteCount(block);
-            if (bytes <= remaining)
+            int omittedCount = rawEntries.Count - fittedLines.Count;
+            var blockSb = new StringBuilder();
+            blockSb.Append(header);
+            blockSb.Append(string.Join('\n', fittedLines));
+            if (omittedCount > 0)
             {
-                sb.Append(block);
-                remaining -= bytes;
+                string notice = $"\n...[{omittedCount} more skills omitted due to budget]";
+                if (usedBytes + Encoding.UTF8.GetByteCount(notice) <= lineBudget)
+                {
+                    blockSb.Append(notice);
+                }
             }
+            blockSb.Append("\n\n");
+
+            string partialBlock = blockSb.ToString();
+            sb.Append(partialBlock);
+            remaining -= Encoding.UTF8.GetByteCount(partialBlock);
         }
         catch
         {
             // Skip unreadable skills directory
         }
+    }
+
+    private static int EstimateOmittedNoticeBytes(int count) =>
+        Encoding.UTF8.GetByteCount($"\n...[{count} more skills omitted due to budget]");
+
+    private static string? TryFitSkillLine(string name, string desc, string skillFile, int maxBytes)
+    {
+        if (maxBytes <= 0) return null;
+
+        string prefix = $"- {name}: ";
+        string suffix = $" ({skillFile})";
+        int fixedBytes = Encoding.UTF8.GetByteCount(prefix) + Encoding.UTF8.GetByteCount(suffix);
+        int descBudget = maxBytes - fixedBytes;
+
+        if (descBudget >= 4)
+        {
+            string trimmedDesc = TruncateUtf8WithEllipsis(desc, descBudget);
+            string candidate = $"{prefix}{trimmedDesc}{suffix}";
+            if (Encoding.UTF8.GetByteCount(candidate) <= maxBytes) return candidate;
+        }
+
+        string minimal = $"- {name}{suffix}";
+        if (Encoding.UTF8.GetByteCount(minimal) <= maxBytes) return minimal;
+
+        string nameOnly = $"- {name}: ...";
+        if (Encoding.UTF8.GetByteCount(nameOnly) <= maxBytes) return nameOnly;
+
+        return null;
+    }
+
+    private static string TruncateUtf8WithEllipsis(string text, int maxBytes)
+    {
+        if (Encoding.UTF8.GetByteCount(text) <= maxBytes) return text;
+        if (maxBytes <= 3) return "...".Substring(0, Math.Max(0, maxBytes));
+
+        int targetBytes = maxBytes - 3;
+        int len = 0;
+        int bytes = 0;
+        while (len < text.Length)
+        {
+            int charLen = char.IsHighSurrogate(text[len]) && len + 1 < text.Length && char.IsLowSurrogate(text[len + 1]) ? 2 : 1;
+            int cb = Encoding.UTF8.GetByteCount(text.AsSpan(len, charLen));
+            if (bytes + cb > targetBytes) break;
+            bytes += cb;
+            len += charLen;
+        }
+        return text[..len].TrimEnd() + "...";
     }
 
     private static string ReadFirstLines(string filePath, int count)

@@ -7,11 +7,26 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 
 namespace ComputerMcp.Gui;
 
-public static class IconMatcher
+public static partial class IconMatcher
 {
+    public sealed record IconLibraryEntry(
+        string Name,
+        string Source, // "builtin" | "custom"
+        int Width,
+        int Height,
+        string ThumbnailDataUri); // "data:image/png;base64,..."
+
+    private const int MaxCustomIconBytes = 256 * 1024;
+    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    private static readonly object CustomIconsLock = new();
+    private static string _customIconsDirectory = Path.Combine(AppContext.BaseDirectory, "data", "icons");
+
+    [GeneratedRegex("^[a-z0-9_-]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex CustomIconNameRegex();
     public sealed record GrayImage(int Width, int Height, byte[] Pixels);
 
     public sealed record VisualDiffResult(
@@ -183,6 +198,318 @@ public static class IconMatcher
         using (var g = Graphics.FromImage(bmp))
         {
             g.CopyFromScreen(left, top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+        }
+
+        return ToGrayImage(bmp);
+    }
+
+    public static void SetCustomIconsDirectory(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            throw new ArgumentException("自定义图标目录路径不能为空", nameof(directoryPath));
+        }
+
+        string full = Path.GetFullPath(directoryPath);
+        lock (CustomIconsLock)
+        {
+            _customIconsDirectory = full;
+        }
+    }
+
+    public static string GetCustomIconsDirectory()
+    {
+        lock (CustomIconsLock)
+        {
+            return _customIconsDirectory;
+        }
+    }
+
+    private static string ValidateCustomIconName(string? name)
+    {
+        if (string.IsNullOrEmpty(name) || !CustomIconNameRegex().IsMatch(name))
+        {
+            throw new ArgumentException(
+                $"无效图标名称 '{name}'，必须匹配 ^[a-z0-9_-]{{1,64}}$",
+                nameof(name));
+        }
+
+        return name;
+    }
+
+    private static string ResolveCustomIconPath(string directory, string name)
+    {
+        string baseDir = Path.GetFullPath(directory);
+        string candidate = Path.GetFullPath(Path.Combine(baseDir, $"{name}.png"));
+        string prefix = baseDir.EndsWith(Path.DirectorySeparatorChar)
+            ? baseDir
+            : baseDir + Path.DirectorySeparatorChar;
+        if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"无效图标路径 '{name}'", nameof(name));
+        }
+
+        return candidate;
+    }
+
+    private static bool HasPngSignature(byte[] bytes)
+    {
+        if (bytes.Length < PngSignature.Length) return false;
+        for (int i = 0; i < PngSignature.Length; i++)
+        {
+            if (bytes[i] != PngSignature[i]) return false;
+        }
+
+        return true;
+    }
+
+    private static string ToPngDataUri(byte[] pngBytes) =>
+        $"data:image/png;base64,{Convert.ToBase64String(pngBytes)}";
+
+    private static string GrayToPngDataUri(GrayImage gray)
+    {
+        using var bmp = new Bitmap(gray.Width, gray.Height, PixelFormat.Format32bppArgb);
+        var rect = new Rectangle(0, 0, gray.Width, gray.Height);
+        BitmapData data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = data.Stride;
+            byte[] row = new byte[stride];
+            for (int y = 0; y < gray.Height; y++)
+            {
+                int srcRow = y * gray.Width;
+                for (int x = 0; x < gray.Width; x++)
+                {
+                    byte v = gray.Pixels[srcRow + x];
+                    int idx = x * 4;
+                    row[idx] = v;
+                    row[idx + 1] = v;
+                    row[idx + 2] = v;
+                    row[idx + 3] = 255;
+                }
+                Marshal.Copy(row, 0, data.Scan0 + y * stride, stride);
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        return ToPngDataUri(ms.ToArray());
+    }
+
+    public static IReadOnlyList<IconLibraryEntry> ListIcons()
+    {
+        var entries = new List<IconLibraryEntry>(BuiltInIcons.Length);
+        foreach (string name in BuiltInIcons)
+        {
+            GrayImage tpl = CreateBuiltInTemplate(name);
+            entries.Add(new IconLibraryEntry(
+                name,
+                "builtin",
+                tpl.Width,
+                tpl.Height,
+                GrayToPngDataUri(tpl)));
+        }
+
+        string dir;
+        lock (CustomIconsLock)
+        {
+            dir = _customIconsDirectory;
+        }
+
+        if (Directory.Exists(dir))
+        {
+            var customEntries = new List<IconLibraryEntry>();
+            foreach (string filePath in Directory.EnumerateFiles(dir, "*.png"))
+            {
+                string fileName = Path.GetFileNameWithoutExtension(filePath);
+                if (!CustomIconNameRegex().IsMatch(fileName)) continue;
+                if (BuiltInIcons.Contains(fileName, StringComparer.Ordinal)) continue;
+
+                try
+                {
+                    var fi = new FileInfo(filePath);
+                    if (fi.Length <= 0 || fi.Length > MaxCustomIconBytes) continue;
+                    byte[] bytes = File.ReadAllBytes(filePath);
+                    if (!HasPngSignature(bytes)) continue;
+
+                    using var ms = new MemoryStream(bytes, writable: false);
+                    using var bmp = new Bitmap(ms);
+                    if (bmp.RawFormat.Guid != ImageFormat.Png.Guid || bmp.Width <= 0 || bmp.Height <= 0)
+                    {
+                        continue;
+                    }
+
+                    customEntries.Add(new IconLibraryEntry(
+                        fileName,
+                        "custom",
+                        bmp.Width,
+                        bmp.Height,
+                        ToPngDataUri(bytes)));
+                }
+                catch
+                {
+                    // Skip unreadable/corrupted icon files in the custom directory.
+                }
+            }
+
+            customEntries.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+            entries.AddRange(customEntries);
+        }
+
+        return entries;
+    }
+
+    public static IconLibraryEntry SaveCustomIcon(string name, byte[] pngBytes)
+    {
+        string validName = ValidateCustomIconName(name);
+        if (BuiltInIcons.Contains(validName, StringComparer.Ordinal))
+        {
+            throw new ArgumentException($"不能覆盖内置图标 '{validName}'", nameof(name));
+        }
+
+        if (pngBytes is null || pngBytes.Length == 0)
+        {
+            throw new ArgumentException("PNG 图像数据不能为空", nameof(pngBytes));
+        }
+
+        if (pngBytes.Length > MaxCustomIconBytes)
+        {
+            throw new ArgumentException($"PNG 图像超过大小限制 ({MaxCustomIconBytes} 字节)", nameof(pngBytes));
+        }
+
+        if (!HasPngSignature(pngBytes))
+        {
+            throw new ArgumentException("无效的 PNG 文件头", nameof(pngBytes));
+        }
+
+        int width;
+        int height;
+        try
+        {
+            using var ms = new MemoryStream(pngBytes, writable: false);
+            using var bmp = new Bitmap(ms);
+            if (bmp.RawFormat.Guid != ImageFormat.Png.Guid)
+            {
+                throw new ArgumentException("图像格式不是有效的 PNG", nameof(pngBytes));
+            }
+            width = bmp.Width;
+            height = bmp.Height;
+            if (width <= 0 || height <= 0)
+            {
+                throw new ArgumentException("PNG 图像尺寸无效", nameof(pngBytes));
+            }
+        }
+        catch (ArgumentException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new ArgumentException($"无法解码 PNG 图像: {ex.Message}", nameof(pngBytes), ex);
+        }
+
+        lock (CustomIconsLock)
+        {
+            Directory.CreateDirectory(_customIconsDirectory);
+            string targetPath = ResolveCustomIconPath(_customIconsDirectory, validName);
+            string tempPath = targetPath + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllBytes(tempPath, pngBytes);
+                File.Move(tempPath, targetPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                throw;
+            }
+        }
+
+        return new IconLibraryEntry(validName, "custom", width, height, ToPngDataUri(pngBytes));
+    }
+
+    public static bool DeleteCustomIcon(string name)
+    {
+        string validName = ValidateCustomIconName(name);
+        if (BuiltInIcons.Contains(validName, StringComparer.Ordinal))
+        {
+            return false;
+        }
+
+        lock (CustomIconsLock)
+        {
+            string targetPath = ResolveCustomIconPath(_customIconsDirectory, validName);
+            if (!File.Exists(targetPath))
+            {
+                return false;
+            }
+
+            File.Delete(targetPath);
+            return true;
+        }
+    }
+
+    private static bool TryLoadCustomIcon(string iconName, out GrayImage? template)
+    {
+        template = null;
+        if (!CustomIconNameRegex().IsMatch(iconName))
+        {
+            return false;
+        }
+
+        string targetPath;
+        lock (CustomIconsLock)
+        {
+            targetPath = ResolveCustomIconPath(_customIconsDirectory, iconName);
+            if (!File.Exists(targetPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(targetPath);
+                if (bytes.Length == 0 || bytes.Length > MaxCustomIconBytes || !HasPngSignature(bytes))
+                {
+                    return false;
+                }
+
+                using var ms = new MemoryStream(bytes, writable: false);
+                using var bmp = new Bitmap(ms);
+                if (bmp.Width <= 0 || bmp.Height <= 0)
+                {
+                    return false;
+                }
+
+                template = ToGrayImage(bmp);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    internal static GrayImage CreateThinCloseTemplate()
+    {
+        const int size = 24;
+        using var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.Black);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var pen = new Pen(Color.White, 1.15f)
+            {
+                StartCap = LineCap.Flat,
+                EndCap = LineCap.Flat,
+            };
+            g.DrawLine(pen, 6, 6, 18, 18);
+            g.DrawLine(pen, 18, 6, 6, 18);
         }
 
         return ToGrayImage(bmp);
@@ -526,6 +853,8 @@ public static class IconMatcher
         var sw = Stopwatch.StartNew();
 
         GrayImage template;
+        GrayImage? secondaryTemplate = null;
+        IReadOnlyList<double>? effectiveScales = scales;
         string source;
         bool useInverted;
 
@@ -543,9 +872,27 @@ public static class IconMatcher
         }
         else if (!string.IsNullOrWhiteSpace(iconName))
         {
-            template = CreateBuiltInTemplate(iconName);
-            source = $"builtin:{iconName.Trim().ToLowerInvariant()}";
-            useInverted = allowInverted ?? true;
+            string key = iconName.Trim().ToLowerInvariant();
+            if (TryLoadCustomIcon(key, out GrayImage? customTemplate) && customTemplate is not null)
+            {
+                template = customTemplate;
+                source = $"custom:{key}";
+                useInverted = allowInverted ?? false;
+            }
+            else
+            {
+                template = CreateBuiltInTemplate(key);
+                source = $"builtin:{key}";
+                useInverted = allowInverted ?? true;
+                if (key == "close")
+                {
+                    secondaryTemplate = CreateThinCloseTemplate();
+                    if (effectiveScales is not { Count: > 0 })
+                    {
+                        effectiveScales = [0.65, 0.8, 1.0, 1.25, 1.5];
+                    }
+                }
+            }
         }
         else
         {
@@ -562,16 +909,27 @@ public static class IconMatcher
         {
             using (var g = Graphics.FromImage(screenBmp))
             {
-                try
+                bool capturedOffscreen = windowHandle.HasValue
+                    && windowHandle.Value != 0
+                    && ScreenCapture.TryCaptureWindowOffscreen(
+                        new IntPtr(windowHandle.Value),
+                        bounds,
+                        g,
+                        out _);
+
+                if (!capturedOffscreen)
                 {
-                    g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                }
-                catch (System.ComponentModel.Win32Exception ex)
-                {
-                    throw new SnapshotException(
-                        SnapshotErrorCodes.DesktopUnavailable,
-                        $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集屏幕画面: {ex.Message}",
-                        windowHandle);
+                    try
+                    {
+                        ScreenCapture.CopyFromScreenWithRetry(g, bounds);
+                    }
+                    catch (System.ComponentModel.Win32Exception ex)
+                    {
+                        throw new SnapshotException(
+                            SnapshotErrorCodes.DesktopUnavailable,
+                            $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集屏幕画面: {ex.Message}",
+                            windowHandle);
+                    }
                 }
             }
             haystack = ToGrayImage(screenBmp);
@@ -584,8 +942,26 @@ public static class IconMatcher
             bounds.Y,
             threshold,
             maxResults,
-            scales,
+            effectiveScales,
             useInverted);
+
+        if (secondaryTemplate is not null)
+        {
+            var thinMatches = MatchTemplateInGray(
+                haystack,
+                secondaryTemplate,
+                bounds.X,
+                bounds.Y,
+                threshold,
+                maxResults,
+                effectiveScales,
+                useInverted);
+
+            if (thinMatches.Count > 0)
+            {
+                matches = MergeMatchesWithNms(matches, thinMatches, Math.Clamp(maxResults, 1, 20));
+            }
+        }
 
         sw.Stop();
         return new IconSearchResult(
@@ -596,5 +972,37 @@ public static class IconMatcher
             bounds.Height,
             sw.ElapsedMilliseconds,
             source);
+    }
+
+    internal static IReadOnlyList<IconMatch> MergeMatchesWithNms(
+        IReadOnlyList<IconMatch> primary,
+        IReadOnlyList<IconMatch> secondary,
+        int limit)
+    {
+        var combined = new List<IconMatch>(primary.Count + secondary.Count);
+        combined.AddRange(primary);
+        combined.AddRange(secondary);
+        combined.Sort((a, b) => b.Score.CompareTo(a.Score));
+
+        var selected = new List<IconMatch>(Math.Min(limit, combined.Count));
+        foreach (var cand in combined)
+        {
+            if (selected.Count >= limit) break;
+            bool overlaps = false;
+            foreach (var kept in selected)
+            {
+                if (ComputeIoU(cand, kept) > 0.35)
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps)
+            {
+                selected.Add(cand);
+            }
+        }
+
+        return selected;
     }
 }
