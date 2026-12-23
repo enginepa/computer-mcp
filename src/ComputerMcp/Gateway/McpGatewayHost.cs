@@ -595,6 +595,8 @@ public sealed class McpGatewayHost
                 return;
             }
 
+            LogSessionProbeIfEnabled(ctx, group.Path, sessionId, msg);
+
             string? userAgent = ctx.Request.Headers.UserAgent.FirstOrDefault();
             JsonObject? resp = await _computerServer.HandleMessageAsync(
                 msg,
@@ -724,6 +726,11 @@ public sealed class McpGatewayHost
                 return;
             }
 
+            if (isInProcessComputer)
+            {
+                LogSessionProbeIfEnabled(ctx, routePath, sessionId, msg);
+            }
+
             var sw = System.Diagnostics.Stopwatch.StartNew();
             JsonObject? resp = isInProcessComputer
                 ? await _computerServer.HandleMessageAsync(msg, sessionId: sessionId, origin: "remote")
@@ -808,6 +815,66 @@ public sealed class McpGatewayHost
         }
 
         return "sess_" + Guid.NewGuid().ToString("N")[..16];
+    }
+
+    private static readonly string[] SafeProbeHeaderNames =
+    [
+        "Mcp-Session-Id",
+        "Mcp-Protocol-Version",
+        "User-Agent",
+        "X-Request-Id",
+        "X-Correlation-Id",
+        "Traceparent",
+    ];
+
+    private static readonly bool SessionProbeEnabled =
+        string.Equals(Environment.GetEnvironmentVariable("COMPUTER_MCP_SESSION_PROBE"), "1", StringComparison.OrdinalIgnoreCase);
+
+    private static void LogSessionProbeIfEnabled(HttpContext ctx, string routePath, string sessionId, JsonObject msg)
+    {
+        if (!SessionProbeEnabled) return;
+
+        string method = msg["method"]?.GetValue<string>() ?? "unknown";
+        string? toolName = string.Equals(method, "tools/call", StringComparison.Ordinal)
+            ? msg["params"]?["name"]?.GetValue<string>()
+            : null;
+
+        var headerNames = ctx.Request.Headers.Keys
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var safeHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string name in SafeProbeHeaderNames)
+        {
+            if (ctx.Request.Headers.TryGetValue(name, out var vals))
+            {
+                string value = vals.FirstOrDefault() ?? string.Empty;
+                if (value.Length > 128) value = value[..128] + "...";
+                safeHeaders[name] = value;
+            }
+        }
+
+        string[] metaKeys = [];
+        if (msg["params"]?["_meta"] is JsonObject metaObj)
+        {
+            metaKeys = metaObj.Select(kv => kv.Key)
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+
+        string payload = JsonSerializer.Serialize(new
+        {
+            eventName = "session_probe",
+            ts = DateTimeOffset.UtcNow,
+            route = routePath,
+            method,
+            tool = toolName,
+            sessionId,
+            headerNames,
+            safeHeaders,
+            metaKeys,
+        });
+        Console.Error.WriteLine($"[SessionProbe] {payload}");
     }
 
     private void MapSettingsUiRoutes(WebApplication app)
