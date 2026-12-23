@@ -830,7 +830,7 @@ public sealed class McpGatewayHost
     private static readonly bool SessionProbeEnabled =
         string.Equals(Environment.GetEnvironmentVariable("COMPUTER_MCP_SESSION_PROBE"), "1", StringComparison.OrdinalIgnoreCase);
 
-    private static void LogSessionProbeIfEnabled(HttpContext ctx, string routePath, string sessionId, JsonObject msg)
+    private void LogSessionProbeIfEnabled(HttpContext ctx, string routePath, string sessionId, JsonObject msg)
     {
         if (!SessionProbeEnabled) return;
 
@@ -874,7 +874,13 @@ public sealed class McpGatewayHost
             safeHeaders,
             metaKeys,
         });
-        Console.Error.WriteLine($"[SessionProbe] {payload}");
+        try
+        {
+            string logDir = Path.GetDirectoryName(_config.AuditLogPath) ?? _config.DataDir;
+            Directory.CreateDirectory(logDir);
+            File.AppendAllText(Path.Combine(logDir, "session-probe.jsonl"), payload + "\n", Encoding.UTF8);
+        }
+        catch { }
     }
 
     private void MapSettingsUiRoutes(WebApplication app)
