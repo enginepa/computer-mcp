@@ -12,6 +12,15 @@ public enum JobStatus
     Killed,
 }
 
+public sealed record CallerAttribution(
+    string? CallerClient = null,
+    string? EndpointGroup = null,
+    string? ToolName = null,
+    string? WorkerChannel = null,
+    string? WorkerTier = null,
+    string? BindingAlias = null,
+    string? TaskPreview = null);
+
 public sealed record JobCompletionInfo(
     string JobId,
     string Label,
@@ -21,7 +30,8 @@ public sealed record JobCompletionInfo(
     TimeSpan Elapsed,
     string StdoutTail,
     string StderrTail,
-    bool IsBackground);
+    bool IsBackground,
+    CallerAttribution? Attribution = null);
 
 public sealed record CommandRunResult(
     string Status,
@@ -46,6 +56,7 @@ public sealed class ManagedJob
     public required string Label { get; init; }
     public required string WorkingDirectory { get; init; }
     public required Process Process { get; init; }
+    public CallerAttribution? Attribution { get; init; }
     public DateTimeOffset StartedAt { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? EndedAt { get; set; }
     public JobStatus Status { get; set; } = JobStatus.Running;
@@ -158,7 +169,8 @@ public sealed class ProcessJobManager
         int timeoutMs = DefaultTimeoutMs,
         bool background = false,
         Dictionary<string, string>? extraEnv = null,
-        string? label = null)
+        string? label = null,
+        CallerAttribution? attribution = null)
     {
         string workDir = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : Path.GetFullPath(cwd);
         if (!Directory.Exists(workDir))
@@ -177,6 +189,7 @@ public sealed class ProcessJobManager
             Label = label ?? TruncateSingleLine(command, 80),
             WorkingDirectory = workDir,
             Process = proc,
+            Attribution = attribution,
         };
         if (background)
         {
@@ -553,7 +566,8 @@ public sealed class ProcessJobManager
                     Elapsed: elapsed,
                     StdoutTail: TailLines(stdout, 20),
                     StderrTail: TailLines(stderr, 20),
-                    IsBackground: true);
+                    IsBackground: true,
+                    Attribution: job.Attribution);
 
                 handler.Invoke(info);
             }

@@ -22,7 +22,8 @@ public sealed class WorkspaceRulesInjector
     public string? CollectNewRulesForPath(
         string sessionId,
         string? targetPath,
-        IEnumerable<string>? excludeRulePaths = null)
+        IEnumerable<string>? excludeRulePaths = null,
+        IEnumerable<string>? globalRuleFilenames = null)
     {
         if (string.IsNullOrWhiteSpace(targetPath)) return null;
 
@@ -48,14 +49,15 @@ public sealed class WorkspaceRulesInjector
         object sessionLock = _sessionLocks.GetOrAdd(sessionId, _ => new object());
         lock (sessionLock)
         {
-            return CollectNewRulesLocked(startDir, seen, excluded);
+            return CollectNewRulesLocked(startDir, seen, excluded, globalRuleFilenames);
         }
     }
 
     private string? CollectNewRulesLocked(
         string startDir,
         ConcurrentDictionary<string, string> seen,
-        HashSet<string>? excluded)
+        HashSet<string>? excluded,
+        IEnumerable<string>? globalRuleFilenames)
     {
         var sb = new StringBuilder();
         // Reserve a dedicated budget slice for global GEMINI.md so oversized untrusted workspace rules can never starve global rules.
@@ -80,21 +82,36 @@ public sealed class WorkspaceRulesInjector
             }
         }
 
-        // 2. Global GEMINI.md (guaranteed at least globalReserve bytes + any unused project budget)
+        // 2. Global rule files (guaranteed at least globalReserve bytes + any unused project budget)
         int remaining = globalReserve + projectRemaining;
         string? globalRulesPath = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
-        if (string.IsNullOrWhiteSpace(globalRulesPath))
+        if (!string.IsNullOrWhiteSpace(globalRulesPath))
+        {
+            if (File.Exists(globalRulesPath))
+            {
+                TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref remaining, excluded);
+            }
+        }
+        else
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (!string.IsNullOrWhiteSpace(home))
             {
-                globalRulesPath = Path.Combine(home, ".gemini", "GEMINI.md");
+                string geminiDir = Path.Combine(home, ".gemini");
+                IEnumerable<string> filenames = globalRuleFilenames is not null
+                    ? globalRuleFilenames
+                    : ["GEMINI.md"];
+                foreach (string rawName in filenames)
+                {
+                    string fileName = Path.GetFileName((rawName ?? string.Empty).Trim());
+                    if (string.IsNullOrWhiteSpace(fileName)) continue;
+                    string candidate = Path.Combine(geminiDir, fileName);
+                    if (File.Exists(candidate))
+                    {
+                        TryAppendRuleFile(sb, seen, candidate, "global-rules", ref remaining, excluded);
+                    }
+                }
             }
-        }
-
-        if (!string.IsNullOrWhiteSpace(globalRulesPath) && File.Exists(globalRulesPath))
-        {
-            TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref remaining, excluded);
         }
 
         // 3. Skills index (project-local nearest first, then global; name + description only)

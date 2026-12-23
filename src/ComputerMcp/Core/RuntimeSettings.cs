@@ -5,8 +5,127 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace ComputerMcp.Core;
+
+public sealed class EndpointGroupConfig
+{
+    public static readonly string[] ValidModules = ["file", "search", "shell", "worker", "gui", "upstream"];
+    public static readonly string[] ReservedPaths =
+    [
+        "/ui",
+        "/api",
+        "/oauth",
+        "/health",
+        "/approve",
+        "/state",
+        "/metrics",
+        "/authorize",
+        "/token",
+        "/register",
+        "/.well-known",
+    ];
+
+    private static readonly Regex SlugRegex = new(@"^/[a-z0-9_-]+$", RegexOptions.Compiled);
+
+    public string Path { get; set; } = "/computer";
+    public string Name { get; set; } = "默认端点";
+    public bool Enabled { get; set; } = true;
+    public List<string> EnabledModules { get; set; } = [.. ValidModules];
+    public List<string> DisabledTools { get; set; } = [];
+    public bool SafetyGuardEnabled { get; set; } = true;
+    public bool InjectWorkspaceRules { get; set; } = true;
+    public List<string> AllowedModelPools { get; set; } = [];
+
+    public static string NormalizePath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) return string.Empty;
+        string trimmed = rawPath.Trim().TrimEnd('/');
+        if (!trimmed.StartsWith('/')) trimmed = "/" + trimmed;
+        return trimmed.ToLowerInvariant();
+    }
+
+    public static bool TryValidatePath(string? rawPath, out string normalized, out string? error)
+    {
+        normalized = NormalizePath(rawPath);
+        if (normalized.Length < 2 || !SlugRegex.IsMatch(normalized))
+        {
+            error = $"无效分组路径 '{rawPath}'（仅允许 /[a-z0-9_-]+ 单段路径）";
+            return false;
+        }
+
+        foreach (string reserved in ReservedPaths)
+        {
+            if (string.Equals(normalized, reserved, StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"分组路径 '{normalized}' 属于系统保留路径，禁止占用";
+                return false;
+            }
+        }
+
+        error = null;
+        return true;
+    }
+
+    public static List<EndpointGroupConfig> CreateDefaultGroups() =>
+    [
+        new EndpointGroupConfig
+        {
+            Path = "/computer",
+            Name = "全能力端",
+            Enabled = true,
+            EnabledModules = [.. ValidModules],
+            DisabledTools = [],
+            SafetyGuardEnabled = true,
+            InjectWorkspaceRules = true,
+            AllowedModelPools = [],
+        },
+        new EndpointGroupConfig
+        {
+            Path = "/gui",
+            Name = "纯 GUI 端",
+            Enabled = true,
+            EnabledModules = ["gui"],
+            DisabledTools = [],
+            SafetyGuardEnabled = true,
+            InjectWorkspaceRules = false,
+            AllowedModelPools = [],
+        },
+    ];
+
+    public bool IsModuleEnabled(string module)
+    {
+        if (string.IsNullOrWhiteSpace(module)) return false;
+        return EnabledModules is not null && EnabledModules.Any(m => string.Equals(m?.Trim(), module.Trim(), StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool IsToolAllowed(string toolName, string module)
+    {
+        if (!IsModuleEnabled(module)) return false;
+        if (DisabledTools is null || DisabledTools.Count == 0) return true;
+        return !DisabledTools.Any(t => string.Equals(t?.Trim(), toolName, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool IsModelPoolAllowed(string poolName)
+    {
+        if (AllowedModelPools is null || AllowedModelPools.Count == 0) return true;
+        if (string.IsNullOrWhiteSpace(poolName)) return false;
+        return AllowedModelPools.Any(p => string.Equals(p?.Trim(), poolName.Trim(), StringComparison.OrdinalIgnoreCase));
+    }
+
+    public EndpointGroupConfig Clone() => new()
+    {
+        Path = Path,
+        Name = Name,
+        Enabled = Enabled,
+        EnabledModules = new List<string>(EnabledModules ?? []),
+        DisabledTools = new List<string>(DisabledTools ?? []),
+        SafetyGuardEnabled = SafetyGuardEnabled,
+        InjectWorkspaceRules = InjectWorkspaceRules,
+        AllowedModelPools = new List<string>(AllowedModelPools ?? []),
+    };
+}
 
 public sealed class NotificationChannelConfig
 {
@@ -315,10 +434,14 @@ public sealed class RuntimeSettingsData
     public bool EdgeGlowEnabled { get; set; } = true;
     public bool CoachOverlayEnabled { get; set; } = true;
     public int DefaultClickHoldMs { get; set; } = 35;
+    public int DefaultRunCmdTimeoutMs { get; set; } = 15_000;
+    public int DefaultWorkerTimeoutMs { get; set; } = 12_000;
+    public List<string> GlobalRuleFilenames { get; set; } = ["GEMINI.md", "AGENTS.md"];
     public bool Paused { get; set; } = false;
     public NotificationSettings Notifications { get; set; } = new();
     public WorkerBindingSettings WorkerBindings { get; set; } = new();
     public WorkerPolicySettings WorkerPolicy { get; set; } = new();
+    public List<EndpointGroupConfig> EndpointGroups { get; set; } = EndpointGroupConfig.CreateDefaultGroups();
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 
     public RuntimeSettingsData Clone() => new()
@@ -331,10 +454,16 @@ public sealed class RuntimeSettingsData
         EdgeGlowEnabled = EdgeGlowEnabled,
         CoachOverlayEnabled = CoachOverlayEnabled,
         DefaultClickHoldMs = DefaultClickHoldMs,
+        DefaultRunCmdTimeoutMs = DefaultRunCmdTimeoutMs,
+        DefaultWorkerTimeoutMs = DefaultWorkerTimeoutMs,
+        GlobalRuleFilenames = new List<string>(GlobalRuleFilenames ?? ["GEMINI.md", "AGENTS.md"]),
         Paused = Paused,
         Notifications = (Notifications ?? new NotificationSettings()).Clone(),
         WorkerBindings = (WorkerBindings ?? new WorkerBindingSettings()).Clone(),
         WorkerPolicy = (WorkerPolicy ?? new WorkerPolicySettings()).Clone(),
+        EndpointGroups = (EndpointGroups is null || EndpointGroups.Count == 0
+            ? EndpointGroupConfig.CreateDefaultGroups()
+            : EndpointGroups.Select(g => g.Clone()).ToList()),
         UpdatedAtUtc = UpdatedAtUtc,
     };
 }
@@ -349,10 +478,14 @@ public sealed class RuntimeSettingsPatch
     public bool? EdgeGlowEnabled { get; set; }
     public bool? CoachOverlayEnabled { get; set; }
     public int? DefaultClickHoldMs { get; set; }
+    public int? DefaultRunCmdTimeoutMs { get; set; }
+    public int? DefaultWorkerTimeoutMs { get; set; }
+    public List<string>? GlobalRuleFilenames { get; set; }
     public bool? Paused { get; set; }
     public NotificationSettings? Notifications { get; set; }
     public WorkerBindingSettings? WorkerBindings { get; set; }
     public WorkerPolicySettings? WorkerPolicy { get; set; }
+    public List<EndpointGroupConfig>? EndpointGroups { get; set; }
 }
 
 /// <summary>
@@ -449,6 +582,43 @@ public sealed class RuntimeSettings
         get { lock (_gate) return _data.DefaultClickHoldMs; }
     }
 
+    public int DefaultRunCmdTimeoutMs
+    {
+        get { lock (_gate) return _data.DefaultRunCmdTimeoutMs; }
+    }
+
+    public int DefaultWorkerTimeoutMs
+    {
+        get { lock (_gate) return _data.DefaultWorkerTimeoutMs; }
+    }
+
+    public IReadOnlyList<string> GlobalRuleFilenames
+    {
+        get { lock (_gate) return _data.GlobalRuleFilenames.ToArray(); }
+    }
+
+    public IReadOnlyList<EndpointGroupConfig> EndpointGroups
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (_data.EndpointGroups ?? []).Select(g => g.Clone()).ToList();
+            }
+        }
+    }
+
+    public EndpointGroupConfig? FindEndpointGroup(string? path)
+    {
+        string norm = EndpointGroupConfig.NormalizePath(path);
+        if (norm.Length < 2) return null;
+        lock (_gate)
+        {
+            return _data.EndpointGroups?.FirstOrDefault(g =>
+                string.Equals(EndpointGroupConfig.NormalizePath(g.Path), norm, StringComparison.OrdinalIgnoreCase))?.Clone();
+        }
+    }
+
     public bool Paused
     {
         get { lock (_gate) return _data.Paused; }
@@ -511,6 +681,21 @@ public sealed class RuntimeSettings
                 next.DefaultClickHoldMs = Math.Clamp(patch.DefaultClickHoldMs.Value, 0, 500);
             }
 
+            if (patch.DefaultRunCmdTimeoutMs.HasValue)
+            {
+                next.DefaultRunCmdTimeoutMs = Math.Clamp(patch.DefaultRunCmdTimeoutMs.Value, 1_000, 300_000);
+            }
+
+            if (patch.DefaultWorkerTimeoutMs.HasValue)
+            {
+                next.DefaultWorkerTimeoutMs = Math.Clamp(patch.DefaultWorkerTimeoutMs.Value, 1_000, 300_000);
+            }
+
+            if (patch.GlobalRuleFilenames is not null)
+            {
+                next.GlobalRuleFilenames = NormalizeGlobalRuleFilenames(patch.GlobalRuleFilenames);
+            }
+
             if (patch.Notifications is not null)
             {
                 next.Notifications = NormalizeNotifications(patch.Notifications, validateStrict);
@@ -522,6 +707,10 @@ public sealed class RuntimeSettings
             if (patch.WorkerPolicy is not null)
             {
                 next.WorkerPolicy = NormalizeWorkerPolicy(patch.WorkerPolicy);
+            }
+            if (patch.EndpointGroups is not null)
+            {
+                next.EndpointGroups = NormalizeEndpointGroups(patch.EndpointGroups, validateStrict);
             }
 
             if (patch.ProtectedDirectories is not null)
@@ -599,12 +788,121 @@ public sealed class RuntimeSettings
             EdgeGlowEnabled = data.EdgeGlowEnabled,
             CoachOverlayEnabled = data.CoachOverlayEnabled,
             DefaultClickHoldMs = Math.Clamp(data.DefaultClickHoldMs, 0, 500),
+            DefaultRunCmdTimeoutMs = data.DefaultRunCmdTimeoutMs <= 0 ? 15_000 : Math.Clamp(data.DefaultRunCmdTimeoutMs, 1_000, 300_000),
+            DefaultWorkerTimeoutMs = data.DefaultWorkerTimeoutMs <= 0 ? 12_000 : Math.Clamp(data.DefaultWorkerTimeoutMs, 1_000, 300_000),
+            GlobalRuleFilenames = data.GlobalRuleFilenames is null
+                ? ["GEMINI.md", "AGENTS.md"]
+                : NormalizeGlobalRuleFilenames(data.GlobalRuleFilenames),
             Paused = data.Paused,
             Notifications = NormalizeNotifications(data.Notifications, validateStrict: false),
             WorkerBindings = NormalizeWorkerBindings(data.WorkerBindings),
             WorkerPolicy = NormalizeWorkerPolicy(data.WorkerPolicy),
+            EndpointGroups = NormalizeEndpointGroups(data.EndpointGroups, validateStrict: false),
             UpdatedAtUtc = data.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : data.UpdatedAtUtc,
         };
+    }
+
+    private static List<string> NormalizeGlobalRuleFilenames(IEnumerable<string>? raw)
+    {
+        if (raw is null) return ["GEMINI.md", "AGENTS.md"];
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string item in raw)
+        {
+            if (string.IsNullOrWhiteSpace(item)) continue;
+            string name = Path.GetFileName(item.Trim());
+            if (string.IsNullOrWhiteSpace(name) || name is "." or "..") continue;
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) continue;
+            if (seen.Add(name)) result.Add(name);
+        }
+        return result;
+    }
+
+    private static List<EndpointGroupConfig> NormalizeEndpointGroups(List<EndpointGroupConfig>? src, bool validateStrict)
+    {
+        if (src is null)
+        {
+            return EndpointGroupConfig.CreateDefaultGroups();
+        }
+        if (src.Count == 0)
+        {
+            if (validateStrict)
+            {
+                throw new ArgumentException("至少需要保留一个端点分组");
+            }
+            return EndpointGroupConfig.CreateDefaultGroups();
+        }
+
+        var result = new List<EndpointGroupConfig>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var validModuleSet = new HashSet<string>(EndpointGroupConfig.ValidModules, StringComparer.OrdinalIgnoreCase);
+
+        foreach (EndpointGroupConfig? item in src)
+        {
+            if (item is null) continue;
+            if (!EndpointGroupConfig.TryValidatePath(item.Path, out string normPath, out string? err))
+            {
+                if (validateStrict)
+                    throw new ArgumentException(err ?? $"无效分组路径: '{item.Path}'");
+                continue;
+            }
+            if (!seenPaths.Add(normPath))
+            {
+                if (validateStrict)
+                    throw new ArgumentException($"分组路径重复: '{normPath}'");
+                continue;
+            }
+
+            var modules = (item.EnabledModules ?? [])
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .Select(m => m.Trim().ToLowerInvariant())
+                .Where(m => validModuleSet.Contains(m))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (item.EnabledModules is not null)
+            {
+                foreach (string rawMod in item.EnabledModules)
+                {
+                    string mod = rawMod?.Trim().ToLowerInvariant() ?? string.Empty;
+                    if (mod.Length > 0 && !validModuleSet.Contains(mod) && validateStrict)
+                    {
+                        throw new ArgumentException($"分组 '{normPath}' 包含未知模块 '{rawMod}'（允许: {string.Join(", ", EndpointGroupConfig.ValidModules)}）");
+                    }
+                }
+            }
+
+            var disabledTools = (item.DisabledTools ?? [])
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => t.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var allowedPools = (item.AllowedModelPools ?? [])
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Select(p => p.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string name = string.IsNullOrWhiteSpace(item.Name) ? normPath.TrimStart('/') : item.Name.Trim();
+            result.Add(new EndpointGroupConfig
+            {
+                Path = normPath,
+                Name = name,
+                Enabled = item.Enabled,
+                EnabledModules = modules,
+                DisabledTools = disabledTools,
+                SafetyGuardEnabled = item.SafetyGuardEnabled,
+                InjectWorkspaceRules = item.InjectWorkspaceRules,
+                AllowedModelPools = allowedPools,
+            });
+        }
+
+        if (result.Count == 0)
+        {
+            return EndpointGroupConfig.CreateDefaultGroups();
+        }
+        return result;
     }
 
     private static WorkerPolicySettings NormalizeWorkerPolicy(WorkerPolicySettings? src)

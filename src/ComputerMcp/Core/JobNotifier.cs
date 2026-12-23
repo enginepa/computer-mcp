@@ -120,7 +120,25 @@ public sealed class JobNotifier : IDisposable
 
         var header = new StringBuilder();
         header.AppendLine($"状态：{statusText}");
+        string? sourceLine = FormatSourceLine(info.Attribution);
+        if (!string.IsNullOrEmpty(sourceLine))
+        {
+            header.AppendLine(sourceLine);
+        }
         header.AppendLine($"任务：{safeLabel}");
+        string? workerLine = FormatWorkerLine(info.Attribution);
+        if (!string.IsNullOrEmpty(workerLine))
+        {
+            header.AppendLine(workerLine);
+        }
+        if (!string.IsNullOrWhiteSpace(info.Attribution?.TaskPreview))
+        {
+            string safePreview = SanitizeLabel(info.Attribution.TaskPreview, string.Empty);
+            if (safePreview.Length > 0 && !string.Equals(safePreview, safeLabel, StringComparison.Ordinal))
+            {
+                header.AppendLine($"摘要：{safePreview}");
+            }
+        }
         header.AppendLine($"耗时：{elapsedText} | 退出码：{exitText}");
 
         var tailLines = CollectLastNonEmptyLines(info.StdoutTail, info.StderrTail, ok, MaxTailLines);
@@ -146,6 +164,26 @@ public sealed class JobNotifier : IDisposable
         header.Append(summaryBlock);
 
         return (title, ClampChars(header.ToString().TrimEnd(), MaxSummaryChars));
+    }
+
+    public static string? FormatSourceLine(CallerAttribution? attr)
+    {
+        if (attr is null) return null;
+        string? client = string.IsNullOrWhiteSpace(attr.CallerClient) ? null : AuditLogger.RedactSensitiveText(attr.CallerClient.Trim());
+        string? group = string.IsNullOrWhiteSpace(attr.EndpointGroup) ? null : attr.EndpointGroup.Trim();
+        if (client is null && group is null) return null;
+        if (client is not null && group is not null) return $"来源：{client} ({group})";
+        return $"来源：{client ?? group}";
+    }
+
+    public static string? FormatWorkerLine(CallerAttribution? attr)
+    {
+        if (attr is null) return null;
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(attr.WorkerChannel)) parts.Add($"通道：{attr.WorkerChannel.Trim()}");
+        if (!string.IsNullOrWhiteSpace(attr.WorkerTier)) parts.Add($"池：{attr.WorkerTier.Trim()}");
+        if (!string.IsNullOrWhiteSpace(attr.BindingAlias)) parts.Add($"绑定：{attr.BindingAlias.Trim()}");
+        return parts.Count > 0 ? string.Join(" | ", parts) : null;
     }
 
     public static string RenderJsonTemplate(string template, NotificationPayload payload)
@@ -228,6 +266,17 @@ public sealed class JobNotifier : IDisposable
             JobStatus.Killed => "killed",
             _ => "failed",
         };
+        var extraVars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (info.Attribution is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(info.Attribution.CallerClient)) extraVars["callerClient"] = info.Attribution.CallerClient;
+            if (!string.IsNullOrWhiteSpace(info.Attribution.EndpointGroup)) extraVars["endpointGroup"] = info.Attribution.EndpointGroup;
+            if (!string.IsNullOrWhiteSpace(info.Attribution.ToolName)) extraVars["toolName"] = info.Attribution.ToolName;
+            if (!string.IsNullOrWhiteSpace(info.Attribution.WorkerChannel)) extraVars["workerChannel"] = info.Attribution.WorkerChannel;
+            if (!string.IsNullOrWhiteSpace(info.Attribution.WorkerTier)) extraVars["workerTier"] = info.Attribution.WorkerTier;
+            if (!string.IsNullOrWhiteSpace(info.Attribution.BindingAlias)) extraVars["bindingAlias"] = info.Attribution.BindingAlias;
+            if (!string.IsNullOrWhiteSpace(info.Attribution.TaskPreview)) extraVars["taskPreview"] = info.Attribution.TaskPreview;
+        }
         var payload = new NotificationPayload(
             Title: title,
             Text: text,
@@ -235,7 +284,8 @@ public sealed class JobNotifier : IDisposable
             Status: statusCode,
             JobLabel: SanitizeLabel(info.Label, info.JobId),
             ElapsedSec: Math.Round(info.Elapsed.TotalSeconds, 1),
-            ExitCode: info.ExitCode);
+            ExitCode: info.ExitCode,
+            ExtraVars: extraVars.Count > 0 ? extraVars : null);
 
         NotificationDispatchResult result = await DispatchAsync(payload, channelId: null, ct).ConfigureAwait(false);
         return result.Dispatched > 0 && result.Ok;

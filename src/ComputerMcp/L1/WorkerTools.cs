@@ -51,7 +51,9 @@ public static class WorkerTools
         bool verifyCmdApproved = false,
         bool background = false,
         WorkerPolicySettings? workerPolicy = null,
-        string? tier = null) =>
+        string? tier = null,
+        CallerAttribution? attribution = null,
+        bool safetyGuardEnabled = true) =>
         DispatchWorkerCoreAsync(
             workdir,
             taskSpec,
@@ -69,7 +71,9 @@ public static class WorkerTools
             background,
             invocationBuilder: null,
             workerPolicy: workerPolicy,
-            tier: tier);
+            tier: tier,
+            attribution: attribution,
+            safetyGuardEnabled: safetyGuardEnabled);
 
     internal static async Task<object> DispatchWorkerCoreAsync(
         string workdir,
@@ -88,7 +92,9 @@ public static class WorkerTools
         bool background,
         Func<string, string, string?, string?, (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason)>? invocationBuilder,
         WorkerPolicySettings? workerPolicy = null,
-        string? tier = null)
+        string? tier = null,
+        CallerAttribution? attribution = null,
+        bool safetyGuardEnabled = true)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -271,6 +277,16 @@ public static class WorkerTools
                 preRunGitStatus = preGit.Stdout;
             }
 
+            string taskPreview = BuildTaskPreview(taskSpec);
+            CallerAttribution jobAttr = new(
+                CallerClient: attribution?.CallerClient,
+                EndpointGroup: attribution?.EndpointGroup,
+                ToolName: attribution?.ToolName ?? "dispatch_worker",
+                WorkerChannel: ch,
+                WorkerTier: resolvedTier?.Name,
+                BindingAlias: normalizedBinding,
+                TaskPreview: taskPreview);
+
             var run = await jobManager.RunAsync(
                 command: cmd,
                 shell: "cmd",
@@ -278,7 +294,8 @@ public static class WorkerTools
                 timeoutMs: timeoutMs,
                 background: background,
                 extraEnv: env,
-                label: $"worker:{ch}");
+                label: $"worker:{ch}",
+                attribution: jobAttr);
 
             // If started in background or still running after timeoutMs, immediately return background handle so caller can track via job_ctl
             if (run.Status == "running" && run.JobId is not null)
@@ -346,7 +363,8 @@ public static class WorkerTools
                             timeoutMs: timeoutMs,
                             background: false,
                             extraEnv: freshEnv,
-                            label: $"worker:{ch}:fresh");
+                            label: $"worker:{ch}:fresh",
+                            attribution: jobAttr);
                         bool retryRateLimit = RateLimitRegex.IsMatch(retryRun.Stdout) || RateLimitRegex.IsMatch(retryRun.Stderr);
                         attempts.Add(new
                         {
@@ -409,14 +427,16 @@ public static class WorkerTools
         string? verifyBlocked = null;
         if (!string.IsNullOrWhiteSpace(verifyCmd))
         {
-            var verifyGuard = SafetyGuard.CheckCommand(verifyCmd);
+            var verifyGuard = safetyGuardEnabled
+                ? SafetyGuard.CheckCommand(verifyCmd)
+                : SafetyGuard.CheckHardPowerControl(verifyCmd);
             if (!verifyGuard.Allowed)
             {
                 verifyBlocked = $"[{verifyGuard.Code}] {verifyGuard.Reason}";
             }
             else
             {
-                var confirmGuard = verifyCmdApproved
+                var confirmGuard = (!safetyGuardEnabled || verifyCmdApproved)
                     ? SafetyCheckResult.Ok()
                     : SafetyGuard.CheckHighRiskConfirmation("run_cmd", verifyCmd, confirmToken: null);
                 if (!confirmGuard.Allowed)
@@ -425,7 +445,7 @@ public static class WorkerTools
                 }
                 else
                 {
-                    verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000);
+                    verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000, attribution: attribution);
                 }
             }
         }
@@ -711,6 +731,16 @@ public static class WorkerTools
             default:
                 return (string.Empty, new(), false, $"未知通道: {channel}");
         }
+    }
+
+    private static string BuildTaskPreview(string taskSpec)
+    {
+        string clean = AuditLogger.RedactSensitiveText(taskSpec ?? string.Empty)
+            .Replace("\r\n", " ")
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Trim();
+        return clean.Length <= 80 ? clean : clean[..77] + "...";
     }
 
     private static Dictionary<string, string> ClearProxyEnv() => new()

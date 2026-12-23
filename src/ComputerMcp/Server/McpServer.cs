@@ -51,6 +51,7 @@ public sealed class McpServer
     private readonly WorkerBindingStore _workerBindings;
     private readonly ApprovalQueue? _approvalQueue;
     private readonly ConcurrentDictionary<string, string> _sessionClientNames = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _sessionClientVersions = new(StringComparer.Ordinal);
     private int _activeCallCount;
 
     public McpServer(
@@ -97,6 +98,7 @@ public sealed class McpServer
         if (!string.IsNullOrWhiteSpace(sessionId))
         {
             _sessionClientNames.TryRemove(sessionId, out _);
+            _sessionClientVersions.TryRemove(sessionId, out _);
         }
     }
 
@@ -105,7 +107,46 @@ public sealed class McpServer
             ? name
             : null;
 
-    public async Task<JsonObject?> HandleMessageAsync(JsonObject msg, string sessionId = "stdio-default", string origin = "local")
+    public string ResolveModule(string toolName) => toolName switch
+    {
+        "read_file" or "write_file" or "edit_file" or "list_dir" or "fs_ops" => "file",
+        "grep_code" or "find_files" => "search",
+        "run_cmd" or "job_ctl" => "shell",
+        "dispatch_worker" => "worker",
+        "upstream_tools" or "upstream_call" => "upstream",
+        _ when _guiToolNames.Contains(toolName) => "gui",
+        _ => "gui",
+    };
+
+    public IReadOnlyDictionary<string, string[]> GetToolsByModule()
+    {
+        var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (string mod in EndpointGroupConfig.ValidModules)
+        {
+            map[mod] = [];
+        }
+        JsonArray all = GetAllToolDefinitions();
+        foreach (JsonNode? t in all)
+        {
+            string? name = t?["name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            string mod = ResolveModule(name);
+            if (!map.TryGetValue(mod, out var list))
+            {
+                list = [];
+                map[mod] = list;
+            }
+            list.Add(name);
+        }
+        return map.ToDictionary(kv => kv.Key, kv => kv.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
+    }
+
+    public async Task<JsonObject?> HandleMessageAsync(
+        JsonObject msg,
+        string sessionId = "stdio-default",
+        string origin = "local",
+        EndpointGroupConfig? group = null,
+        string? userAgent = null)
     {
         JsonNode? idNode = msg["id"];
         bool hasId = idNode is not null;
@@ -119,9 +160,18 @@ public sealed class McpServer
                 if (paramsObj?["clientInfo"] is JsonObject clientInfoObj)
                 {
                     string? clientName = GetString(clientInfoObj, "name")?.Trim();
+                    string? clientVer = GetString(clientInfoObj, "version")?.Trim();
                     if (!string.IsNullOrWhiteSpace(sessionId) && !string.IsNullOrWhiteSpace(clientName))
                     {
                         _sessionClientNames[sessionId] = clientName;
+                        if (!string.IsNullOrWhiteSpace(clientVer))
+                        {
+                            _sessionClientVersions[sessionId] = clientVer;
+                        }
+                        else
+                        {
+                            _sessionClientVersions.TryRemove(sessionId, out _);
+                        }
                     }
                 }
                 string reqVer = paramsObj?["protocolVersion"]?.GetValue<string>() ?? string.Empty;
@@ -131,7 +181,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.5.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.6.0" },
                     instructions = $"Prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) -> L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard). Workspace rules auto-inject once per dir. {envSummary}",
                 }) : null;
             }
@@ -144,7 +194,7 @@ public sealed class McpServer
                 return hasId ? Ok(idNode!, new { }) : null;
 
             case "tools/list":
-                return hasId ? Ok(idNode!, new { tools = GetAllToolDefinitions() }) : null;
+                return hasId ? Ok(idNode!, new { tools = FilterToolsForGroup(GetAllToolDefinitions(), group) }) : null;
 
             case "resources/list":
                 return hasId ? Ok(idNode!, new { resources = Array.Empty<object>() }) : null;
@@ -154,11 +204,44 @@ public sealed class McpServer
 
             case "tools/call":
                 if (!hasId) return null;
-                return await HandleToolCallAsync(idNode!, paramsObj, sessionId, origin);
+                return await HandleToolCallAsync(idNode!, paramsObj, sessionId, origin, group, userAgent);
 
             default:
                 return hasId ? Error(idNode!, -32601, $"Method not found: {method}") : null;
         }
+    }
+
+    private JsonArray FilterToolsForGroup(JsonArray allTools, EndpointGroupConfig? group)
+    {
+        if (group is null) return allTools;
+        var filtered = new JsonArray();
+        foreach (JsonNode? t in allTools)
+        {
+            string? tName = t?["name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(tName)) continue;
+            string mod = ResolveModule(tName);
+            if (group.IsToolAllowed(tName, mod))
+            {
+                filtered.Add(t!.DeepClone());
+            }
+        }
+        return filtered;
+    }
+
+    private string? ResolveCallerClient(string sessionId, string? userAgent)
+    {
+        string? known = GetClientName(sessionId);
+        if (!string.IsNullOrWhiteSpace(known))
+        {
+            if (_sessionClientVersions.TryGetValue(sessionId, out string? ver) && !string.IsNullOrWhiteSpace(ver))
+            {
+                return $"{known}/{ver}";
+            }
+            return known;
+        }
+        if (string.IsNullOrWhiteSpace(userAgent)) return null;
+        string clean = Core.AuditLogger.RedactSensitiveText(userAgent.Replace('\r', ' ').Replace('\n', ' ').Trim());
+        return clean.Length <= 64 ? clean : clean[..61] + "...";
     }
 
     private static readonly Dictionary<string, string[]> L1AllowedParams = new(StringComparer.Ordinal)
@@ -201,11 +284,25 @@ public sealed class McpServer
         }
     }
 
-    private async Task<JsonObject> HandleToolCallAsync(JsonNode idNode, JsonObject? paramsObj, string sessionId, string origin)
+    private async Task<JsonObject> HandleToolCallAsync(
+        JsonNode idNode,
+        JsonObject? paramsObj,
+        string sessionId,
+        string origin,
+        EndpointGroupConfig? group = null,
+        string? userAgent = null)
     {
         string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
         JsonObject args = paramsObj?["arguments"] as JsonObject ?? new JsonObject();
         string tier = ResolveTier(name);
+        string routePath = group?.Path ?? "/computer";
+        bool safetyEnabled = group?.SafetyGuardEnabled ?? true;
+        bool injectRules = group?.InjectWorkspaceRules ?? true;
+        string? callerClient = ResolveCallerClient(sessionId, userAgent);
+        var attribution = new CallerAttribution(
+            CallerClient: callerClient,
+            EndpointGroup: routePath,
+            ToolName: name);
         int estInTokens = TokenEstimator.EstimateTextTokens(name) + TokenEstimator.EstimateJsonTokens(args);
         var sw = Stopwatch.StartNew();
 
@@ -214,6 +311,15 @@ public sealed class McpServer
 
         try
         {
+            if (group is not null && !string.IsNullOrWhiteSpace(name))
+            {
+                string module = ResolveModule(name);
+                if (!group.IsToolAllowed(name, module))
+                {
+                    throw new UnauthorizedAccessException($"[ERR_TOOL_DISABLED_IN_GROUP] 工具 '{name}' 未在分组 '{group.Path}' 中启用（模块: {module}）。");
+                }
+            }
+
             // Delegate L2-L4 GUI tools to battle-tested GuiServer
             if (_guiToolNames.Contains(name))
             {
@@ -237,7 +343,7 @@ public sealed class McpServer
                 int savedImgTok = guiOk && name == "get_screen_snapshot" && outImgTok == 0
                     ? TokenEstimator.EstimateSavedImageTokens()
                     : 0;
-                _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, guiOk, estInTokens, outTextTok, outImgTok, savedImgTok);
+                _tokenMetrics.RecordToolCall(routePath, name, sessionId, origin, sw.ElapsedMilliseconds, guiOk, estInTokens, outTextTok, outImgTok, savedImgTok);
                 _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, guiOk, tier, error: guiErr, originOverride: origin, estInTokens: estInTokens, estOutTokens: outTextTok, estImgTokens: outImgTok);
                 return finalGuiResp;
             }
@@ -270,24 +376,32 @@ public sealed class McpServer
             }
 
             // L1 tools with automatic session-deduplicated workspace rule injection
-            string? contextPath = ExtractContextPath(name, args);
-            IEnumerable<string>? excludeRulePaths = string.Equals(name, "read_file", StringComparison.Ordinal)
-                ? ExtractReadFileTargets(args)
-                : null;
-            string? injectedRules = _rulesInjector.CollectNewRulesForPath(sessionId, contextPath, excludeRulePaths);
+            string? injectedRules = null;
+            if (injectRules)
+            {
+                string? contextPath = ExtractContextPath(name, args);
+                IEnumerable<string>? excludeRulePaths = string.Equals(name, "read_file", StringComparison.Ordinal)
+                    ? ExtractReadFileTargets(args)
+                    : null;
+                injectedRules = _rulesInjector.CollectNewRulesForPath(
+                    sessionId,
+                    contextPath,
+                    excludeRulePaths,
+                    _settings.GlobalRuleFilenames);
+            }
 
             object payload = name switch
             {
-                "run_cmd" => await HandleRunCmdAsync(args, sessionId),
-                "job_ctl" => await HandleJobCtlAsync(args, sessionId),
+                "run_cmd" => await HandleRunCmdAsync(args, sessionId, safetyEnabled, attribution),
+                "job_ctl" => await HandleJobCtlAsync(args, sessionId, safetyEnabled, attribution),
                 "read_file" => HandleReadFile(args),
                 "write_file" => HandleWriteFile(args),
-                "edit_file" => await HandleEditFileAsync(args, sessionId),
+                "edit_file" => await HandleEditFileAsync(args, sessionId, safetyEnabled),
                 "list_dir" => HandleListDir(args),
                 "grep_code" => await HandleGrepCodeAsync(args),
                 "find_files" => await HandleFindFilesAsync(args),
-                "fs_ops" => await HandleFsOpsAsync(args, sessionId),
-                "dispatch_worker" => await HandleDispatchWorkerAsync(args, sessionId),
+                "fs_ops" => await HandleFsOpsAsync(args, sessionId, safetyEnabled, attribution),
+                "dispatch_worker" => await HandleDispatchWorkerAsync(args, sessionId, group, safetyEnabled, attribution),
                 "upstream_tools" => await HandleUpstreamToolsAsync(args),
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
@@ -297,7 +411,7 @@ public sealed class McpServer
             string? l1Err = execOk ? null : ExtractPayloadErrorMessage(payload);
             JsonObject l1Resp = Ok(idNode, FormatL1Result(payload, injectedRules));
             var (l1TextTok, l1ImgTok) = TokenEstimator.EstimateMcpResponseTokens(l1Resp);
-            _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: execOk, estInTokens, l1TextTok, l1ImgTok);
+            _tokenMetrics.RecordToolCall(routePath, name, sessionId, origin, sw.ElapsedMilliseconds, ok: execOk, estInTokens, l1TextTok, l1ImgTok);
             _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: execOk, tier, error: l1Err, originOverride: origin, estInTokens: estInTokens, estOutTokens: l1TextTok, estImgTokens: l1ImgTok);
             return l1Resp;
         }
@@ -306,7 +420,7 @@ public sealed class McpServer
             sw.Stop();
             string errMsg = $"工具执行失败 ({name}): {ex.Message}";
             int errTok = TokenEstimator.EstimateTextTokens(errMsg);
-            _tokenMetrics.RecordToolCall("/computer", name, sessionId, origin, sw.ElapsedMilliseconds, ok: false, estInTokens, errTok, 0);
+            _tokenMetrics.RecordToolCall(routePath, name, sessionId, origin, sw.ElapsedMilliseconds, ok: false, estInTokens, errTok, 0);
             _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: false, tier, error: ex.Message, originOverride: origin, estInTokens: estInTokens, estOutTokens: errTok, estImgTokens: 0);
             return Ok(idNode, new
             {
@@ -448,10 +562,12 @@ public sealed class McpServer
         return null;
     }
 
-    private async Task<object> HandleRunCmdAsync(JsonObject args, string sessionId)
+    private async Task<object> HandleRunCmdAsync(JsonObject args, string sessionId, bool safetyEnabled, CallerAttribution attribution)
     {
         string command = RequireString(args, "command");
-        var check = SafetyGuard.CheckCommand(command);
+        var check = safetyEnabled
+            ? SafetyGuard.CheckCommand(command)
+            : SafetyGuard.CheckHardPowerControl(command);
         if (!check.Allowed)
         {
             throw new UnauthorizedAccessException($"[{check.Code}] {check.Reason} 建议：{check.Alternative}");
@@ -459,17 +575,21 @@ public sealed class McpServer
 
         string? cwd = GetString(args, "cwd");
         string effectiveCwd = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd;
-        await EnsureHighRiskApprovedAsync("run_cmd", command, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+        if (safetyEnabled)
+        {
+            await EnsureHighRiskApprovedAsync("run_cmd", command, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
+        }
 
         string? explicitShell = GetString(args, "shell");
         string shell = string.IsNullOrWhiteSpace(explicitShell) ? _settings.DefaultShell : explicitShell;
-        int timeoutMs = GetInt(args, "timeoutMs", ProcessJobManager.DefaultTimeoutMs);
+        int defaultTimeout = _settings.DefaultRunCmdTimeoutMs > 0 ? _settings.DefaultRunCmdTimeoutMs : ProcessJobManager.DefaultTimeoutMs;
+        int timeoutMs = GetInt(args, "timeoutMs", defaultTimeout);
         bool background = GetBool(args, "background", false);
 
-        return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background);
+        return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution);
     }
 
-    private async Task EnsureHighRiskApprovedAsync(string tool, string targetOrCommand, string? confirmToken, string sessionId, string? cwd)
+    private async Task EnsureHighRiskApprovedAsync(string tool, string targetOrCommand, string? confirmToken, string sessionId, string? cwd, CallerAttribution? attribution = null)
     {
         if (!_settings.HighRiskConfirmEnabled) return;
 
@@ -478,7 +598,7 @@ public sealed class McpServer
 
         if (_approvalQueue is not null)
         {
-            ApprovalCheckResult apr = await _approvalQueue.CheckOrEnqueueAsync(tool, targetOrCommand, riskLabel, confirmToken, sessionId, cwd);
+            ApprovalCheckResult apr = await _approvalQueue.CheckOrEnqueueAsync(tool, targetOrCommand, riskLabel, confirmToken, sessionId, cwd, attribution: attribution);
             if (!apr.Allowed)
             {
                 throw new UnauthorizedAccessException($"[{apr.Code}] {apr.Reason}");
@@ -493,19 +613,24 @@ public sealed class McpServer
         }
     }
 
-    private async Task<object> HandleJobCtlAsync(JsonObject args, string sessionId)
+    private async Task<object> HandleJobCtlAsync(JsonObject args, string sessionId, bool safetyEnabled, CallerAttribution attribution)
     {
         string action = (GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
         if (action == "send_input")
         {
             string jobId = RequireString(args, "jobId");
             string input = args["input"]?.GetValue<string>() ?? throw new ArgumentException("send_input 缺少 input 参数");
-            var cmdCheck = SafetyGuard.CheckCommand(input);
+            var cmdCheck = safetyEnabled
+                ? SafetyGuard.CheckCommand(input)
+                : SafetyGuard.CheckHardPowerControl(input);
             if (!cmdCheck.Allowed)
             {
                 throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
             }
-            await EnsureHighRiskApprovedAsync("job_ctl:send_input", input, GetString(args, "confirmToken"), sessionId, null);
+            if (safetyEnabled)
+            {
+                await EnsureHighRiskApprovedAsync("job_ctl:send_input", input, GetString(args, "confirmToken"), sessionId, null, attribution);
+            }
             return await _jobManager.SendInputAsync(jobId, input, GetBool(args, "appendNewline", true), GetInt(args, "waitMs", 500), GetInt(args, "tailLines", 80));
         }
 
@@ -555,7 +680,7 @@ public sealed class McpServer
         return FileTools.WriteFile(path, content, append);
     }
 
-    private async Task<object> HandleEditFileAsync(JsonObject args, string sessionId)
+    private async Task<object> HandleEditFileAsync(JsonObject args, string sessionId, bool safetyEnabled)
     {
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         string? cwd = GetString(args, "cwd");
@@ -564,38 +689,48 @@ public sealed class McpServer
         if (hasFiles)
         {
             List<FileEditSpec> specs = FileTools.ParseFileEdits(args);
-            bool verifyCmdApprovedMulti = false;
+            bool verifyCmdApprovedMulti = !safetyEnabled;
             if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
             {
-                var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+                var cmdCheck = safetyEnabled
+                    ? SafetyGuard.CheckCommand(verifyCmd)
+                    : SafetyGuard.CheckHardPowerControl(verifyCmd);
                 if (!cmdCheck.Allowed)
                 {
                     throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
                 }
-                string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
-                    ? (Path.GetDirectoryName(Path.GetFullPath(specs[0].Path)) ?? Environment.CurrentDirectory)
-                    : cwd;
-                await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
-                verifyCmdApprovedMulti = true;
+                if (safetyEnabled)
+                {
+                    string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
+                        ? (Path.GetDirectoryName(Path.GetFullPath(specs[0].Path)) ?? Environment.CurrentDirectory)
+                        : cwd;
+                    await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+                    verifyCmdApprovedMulti = true;
+                }
             }
             return await FileTools.EditFilesAsync(specs, verifyCmd, cwd, _jobManager, verifyCmdApprovedMulti);
         }
 
         string path = RequireString(args, "path");
         var edits = FileTools.ParseEdits(args);
-        bool verifyCmdApproved = false;
+        bool verifyCmdApproved = !safetyEnabled;
         if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
         {
-            var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+            var cmdCheck = safetyEnabled
+                ? SafetyGuard.CheckCommand(verifyCmd)
+                : SafetyGuard.CheckHardPowerControl(verifyCmd);
             if (!cmdCheck.Allowed)
             {
                 throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
             }
-            string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
-                ? (Path.GetDirectoryName(Path.GetFullPath(path)) ?? Environment.CurrentDirectory)
-                : cwd;
-            await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
-            verifyCmdApproved = true;
+            if (safetyEnabled)
+            {
+                string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
+                    ? (Path.GetDirectoryName(Path.GetFullPath(path)) ?? Environment.CurrentDirectory)
+                    : cwd;
+                await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+                verifyCmdApproved = true;
+            }
         }
         return await FileTools.EditFileAsync(path, edits, verifyCmd, cwd, _jobManager, verifyCmdApproved);
     }
@@ -640,20 +775,25 @@ public sealed class McpServer
         return await SearchTools.FindFilesAsync(path, pattern, extension, maxResults, includeIgnored);
     }
 
-    private async Task<object> HandleFsOpsAsync(JsonObject args, string sessionId)
+    private async Task<object> HandleFsOpsAsync(JsonObject args, string sessionId, bool safetyEnabled, CallerAttribution attribution)
     {
         string action = RequireString(args, "action");
         string path = RequireString(args, "path");
         string? destination = GetString(args, "destination");
         bool recursive = GetBool(args, "recursive", false);
-        if (string.Equals(action, "delete", StringComparison.OrdinalIgnoreCase) && recursive)
+        if (safetyEnabled && string.Equals(action, "delete", StringComparison.OrdinalIgnoreCase) && recursive)
         {
-            await EnsureHighRiskApprovedAsync("fs_ops:delete_recursive", path, GetString(args, "confirmToken"), sessionId, null);
+            await EnsureHighRiskApprovedAsync("fs_ops:delete_recursive", path, GetString(args, "confirmToken"), sessionId, null, attribution);
         }
         return FileTools.FsOps(action, path, destination, recursive);
     }
 
-    private async Task<object> HandleDispatchWorkerAsync(JsonObject args, string sessionId)
+    private async Task<object> HandleDispatchWorkerAsync(
+        JsonObject args,
+        string sessionId,
+        EndpointGroupConfig? group,
+        bool safetyEnabled,
+        CallerAttribution attribution)
     {
         string workdir = RequireString(args, "workdir");
         string taskSpec = GetString(args, "taskSpec") ?? GetString(args, "task_spec")
@@ -669,24 +809,60 @@ public sealed class McpServer
             }
         }
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
-        bool verifyCmdApproved = false;
+        bool verifyCmdApproved = !safetyEnabled;
         if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
         {
-            var cmdCheck = SafetyGuard.CheckCommand(verifyCmd);
+            var cmdCheck = safetyEnabled
+                ? SafetyGuard.CheckCommand(verifyCmd)
+                : SafetyGuard.CheckHardPowerControl(verifyCmd);
             if (!cmdCheck.Allowed)
             {
                 throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
             }
-            string effectiveCwd = Path.GetFullPath(workdir);
-            await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
-            verifyCmdApproved = true;
+            if (safetyEnabled)
+            {
+                string effectiveCwd = Path.GetFullPath(workdir);
+                await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
+                verifyCmdApproved = true;
+            }
         }
         string? tier = GetString(args, "tier");
         string channel = GetString(args, "channel") ?? "auto";
+
+        if (group is not null && group.AllowedModelPools is { Count: > 0 })
+        {
+            if (!string.IsNullOrWhiteSpace(tier))
+            {
+                if (!group.IsModelPoolAllowed(tier))
+                {
+                    throw new UnauthorizedAccessException($"[ERR_WORKER_POOL_NOT_ALLOWED_IN_GROUP] 分组 '{group.Path}' 不允许使用模型池 '{tier}'（允许: {string.Join(", ", group.AllowedModelPools)}）。");
+                }
+            }
+            else if (string.Equals(channel.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                tier = group.AllowedModelPools[0];
+            }
+            else
+            {
+                WorkerPolicySettings policy = _settings.WorkerPolicy;
+                bool allowedViaPool = group.AllowedModelPools.Any(poolName =>
+                {
+                    WorkerTierRoute? pool = policy.FindTier(poolName);
+                    return pool is not null && pool.Targets.Any(t =>
+                        string.Equals(t.Channel, channel.Trim(), StringComparison.OrdinalIgnoreCase));
+                });
+                if (!allowedViaPool)
+                {
+                    throw new UnauthorizedAccessException($"[ERR_WORKER_POOL_NOT_ALLOWED_IN_GROUP] 分组 '{group.Path}' 不允许使用通道 '{channel}'（仅限模型池: {string.Join(", ", group.AllowedModelPools)}）。");
+                }
+            }
+        }
+
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
         string? binding = GetString(args, "binding");
-        int timeoutMs = GetInt(args, "timeoutMs", WorkerTools.DefaultTimeoutMs);
+        int defaultWorkerTimeout = _settings.DefaultWorkerTimeoutMs > 0 ? _settings.DefaultWorkerTimeoutMs : WorkerTools.DefaultTimeoutMs;
+        int timeoutMs = GetInt(args, "timeoutMs", defaultWorkerTimeout);
         bool background = GetBool(args, "background", false);
 
         return await WorkerTools.DispatchWorkerAsync(
@@ -705,7 +881,9 @@ public sealed class McpServer
             verifyCmdApproved,
             background,
             workerPolicy: _settings.WorkerPolicy,
-            tier: tier);
+            tier: tier,
+            attribution: attribution,
+            safetyGuardEnabled: safetyEnabled);
     }
 
     private static List<string> ExtractReadFileTargets(JsonObject args)

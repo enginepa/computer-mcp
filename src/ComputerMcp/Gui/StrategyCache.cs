@@ -39,10 +39,24 @@ public sealed class WindowStrategyProfile
     public string WindowClass { get; set; } = string.Empty;
     public string ControlType { get; set; } = string.Empty;
     public int RecommendedHoldMs { get; set; } = 35;
+    public string? LockedMethod { get; set; }
     public Dictionary<string, TierStats> Tiers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, TierStats> Methods { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
+
+public sealed record StrategyProfileView(
+    string Key,
+    string ProcessName,
+    string WindowClass,
+    string ControlType,
+    int RecommendedHoldMs,
+    string? LockedMethod,
+    IReadOnlyList<string> RankedMethods,
+    IReadOnlyList<string> DemotedMethods,
+    IReadOnlyDictionary<string, TierStats> Methods,
+    IReadOnlyDictionary<string, TierStats> Tiers,
+    DateTimeOffset UpdatedAtUtc);
 
 /// <summary>
 /// Lightweight local EMA strategy cache keyed by (processName, windowClass) for perception tiers
@@ -144,8 +158,39 @@ public sealed class StrategyCache
 
     public bool IsMethodDemoted(string? processName, string? windowClass, string? controlType, string method)
     {
+        string? locked = GetLockedMethod(processName, windowClass, controlType);
+        if (!string.IsNullOrWhiteSpace(locked) && string.Equals(locked, method, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
         TierStats? stats = FindMethodStats(processName, windowClass, controlType, method);
         return stats is not null && stats.ConsecutiveFailures >= FastRollbackFailureThreshold;
+    }
+
+    public string? GetLockedMethod(string? processName, string? windowClass, string? controlType)
+    {
+        string key3 = BuildKey(processName, windowClass, controlType);
+        if (_profiles.TryGetValue(key3, out WindowStrategyProfile? profile3))
+        {
+            lock (profile3)
+            {
+                if (!string.IsNullOrWhiteSpace(profile3.LockedMethod))
+                    return profile3.LockedMethod.Trim();
+            }
+        }
+
+        string key2 = BuildKey(processName, windowClass);
+        if (!string.Equals(key2, key3, StringComparison.OrdinalIgnoreCase) &&
+            _profiles.TryGetValue(key2, out WindowStrategyProfile? profile2))
+        {
+            lock (profile2)
+            {
+                if (!string.IsNullOrWhiteSpace(profile2.LockedMethod))
+                    return profile2.LockedMethod.Trim();
+            }
+        }
+
+        return null;
     }
 
     public IReadOnlyList<string> GetRankedExecutionMethods(
@@ -158,6 +203,13 @@ public sealed class StrategyCache
             ? candidates
             : DefaultClickMethodOrder;
 
+        string? locked = GetLockedMethod(processName, windowClass, controlType);
+        string? matchedLocked = null;
+        if (!string.IsNullOrWhiteSpace(locked))
+        {
+            matchedLocked = order.FirstOrDefault(m => string.Equals(m, locked, StringComparison.OrdinalIgnoreCase));
+        }
+
         var proven = new List<(string Method, int Index, TierStats Stats)>();
         var available = new List<(string Method, int Index)>();
         var demoted = new List<(string Method, int Index, TierStats Stats)>();
@@ -165,6 +217,10 @@ public sealed class StrategyCache
         for (int i = 0; i < order.Count; i++)
         {
             string method = order[i];
+            if (matchedLocked is not null && string.Equals(method, matchedLocked, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             TierStats? stats = FindMethodStats(processName, windowClass, controlType, method);
             if (stats is null)
             {
@@ -185,6 +241,11 @@ public sealed class StrategyCache
         }
 
         var result = new List<string>(order.Count);
+        if (matchedLocked is not null)
+        {
+            result.Add(matchedLocked);
+        }
+
         foreach (var item in proven
             .OrderByDescending(x => x.Stats.EmaSuccessRate)
             .ThenBy(x => x.Stats.EmaElapsedMs)
@@ -394,8 +455,218 @@ public sealed class StrategyCache
 
     public int ProfileCount => _profiles.Count;
 
+    public static readonly string[] AllKnownMethods =
+    [
+        ExecutionMethods.UiaInvoke,
+        ExecutionMethods.UiaValue,
+        ExecutionMethods.BgMessage,
+        ExecutionMethods.PhysicalClick,
+        ExecutionMethods.OcrFallback,
+    ];
+
     public IReadOnlyDictionary<string, WindowStrategyProfile> GetProfiles() =>
         _profiles.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<StrategyProfileView> GetProfileViews(string? query = null)
+    {
+        string q = (query ?? string.Empty).Trim();
+        var list = new List<StrategyProfileView>();
+
+        foreach (var kv in _profiles.OrderByDescending(x => x.Value.UpdatedAtUtc))
+        {
+            WindowStrategyProfile p = kv.Value;
+            string proc, cls, ctrl;
+            int holdMs;
+            string? locked;
+            Dictionary<string, TierStats> methodsCopy;
+            Dictionary<string, TierStats> tiersCopy;
+            DateTimeOffset updated;
+
+            lock (p)
+            {
+                proc = p.ProcessName;
+                cls = p.WindowClass;
+                ctrl = p.ControlType;
+                holdMs = p.RecommendedHoldMs;
+                locked = string.IsNullOrWhiteSpace(p.LockedMethod) ? null : p.LockedMethod.Trim();
+                methodsCopy = p.Methods.ToDictionary(
+                    m => m.Key,
+                    m => new TierStats
+                    {
+                        Successes = m.Value.Successes,
+                        Failures = m.Value.Failures,
+                        ConsecutiveFailures = m.Value.ConsecutiveFailures,
+                        EmaSuccessRate = m.Value.EmaSuccessRate,
+                        EmaElapsedMs = m.Value.EmaElapsedMs,
+                        EmaElementCount = m.Value.EmaElementCount,
+                    },
+                    StringComparer.OrdinalIgnoreCase);
+                tiersCopy = p.Tiers.ToDictionary(
+                    t => t.Key,
+                    t => new TierStats
+                    {
+                        Successes = t.Value.Successes,
+                        Failures = t.Value.Failures,
+                        ConsecutiveFailures = t.Value.ConsecutiveFailures,
+                        EmaSuccessRate = t.Value.EmaSuccessRate,
+                        EmaElapsedMs = t.Value.EmaElapsedMs,
+                        EmaElementCount = t.Value.EmaElementCount,
+                    },
+                    StringComparer.OrdinalIgnoreCase);
+                updated = p.UpdatedAtUtc;
+            }
+
+            if (q.Length > 0 &&
+                !kv.Key.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !proc.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !cls.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !ctrl.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string[] candidates = IsTypeLikeControl(ctrl) ? DefaultTypeMethodOrder : DefaultClickMethodOrder;
+            IReadOnlyList<string> ranked = GetRankedExecutionMethods(proc, cls, ctrl, candidates);
+            var demoted = methodsCopy
+                .Where(m => m.Value.ConsecutiveFailures >= FastRollbackFailureThreshold)
+                .Select(m => m.Key)
+                .ToList();
+
+            list.Add(new StrategyProfileView(
+                Key: kv.Key,
+                ProcessName: proc,
+                WindowClass: cls,
+                ControlType: ctrl,
+                RecommendedHoldMs: holdMs,
+                LockedMethod: locked,
+                RankedMethods: ranked,
+                DemotedMethods: demoted,
+                Methods: methodsCopy,
+                Tiers: tiersCopy,
+                UpdatedAtUtc: updated));
+        }
+
+        return list;
+    }
+
+    public WindowStrategyProfile SetLockedMethod(
+        string? processName,
+        string? windowClass,
+        string? controlType,
+        string? lockedMethod)
+    {
+        string? normalizedMethod = string.IsNullOrWhiteSpace(lockedMethod) ? null : lockedMethod.Trim().ToLowerInvariant();
+        if (normalizedMethod is not null && !AllKnownMethods.Contains(normalizedMethod, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"不支持的执行方式 '{lockedMethod}'（允许: {string.Join(", ", AllKnownMethods)}）");
+        }
+
+        string key = BuildKey(processName, windowClass, controlType);
+        WindowStrategyProfile profile = _profiles.GetOrAdd(key, _ => new WindowStrategyProfile
+        {
+            ProcessName = (processName ?? string.Empty).Trim(),
+            WindowClass = (windowClass ?? string.Empty).Trim(),
+            ControlType = (controlType ?? string.Empty).Trim(),
+        });
+
+        lock (profile)
+        {
+            profile.LockedMethod = normalizedMethod;
+            profile.UpdatedAtUtc = DateTimeOffset.UtcNow;
+        }
+
+        TrySaveToDisk();
+        return profile;
+    }
+
+    public WindowStrategyProfile SetLockedMethodByKey(string key, string? lockedMethod)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+            throw new ArgumentException("key 不能为空");
+
+        if (_profiles.TryGetValue(key.Trim(), out WindowStrategyProfile? existing))
+        {
+            return SetLockedMethod(existing.ProcessName, existing.WindowClass, existing.ControlType, lockedMethod);
+        }
+
+        string[] parts = key.Trim().Split('|');
+        string proc = parts.Length > 0 ? parts[0] : string.Empty;
+        string cls = parts.Length > 1 ? parts[1] : string.Empty;
+        string ctrl = parts.Length > 2 ? parts[2] : string.Empty;
+        return SetLockedMethod(proc, cls, ctrl, lockedMethod);
+    }
+
+    public bool ResetEntry(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        bool removed = _profiles.TryRemove(key.Trim(), out _);
+        if (removed)
+        {
+            TrySaveToDisk();
+        }
+        return removed;
+    }
+
+    public string ExportJson()
+    {
+        var snapshot = _profiles.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+        return JsonSerializer.Serialize(snapshot, JsonOpts);
+    }
+
+    public int ImportJson(string json, bool replace = false)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            throw new ArgumentException("导入 JSON 不能为空");
+
+        Dictionary<string, WindowStrategyProfile>? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize<Dictionary<string, WindowStrategyProfile>>(json, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+            });
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException($"导入 JSON 解析失败: {ex.Message}");
+        }
+
+        if (parsed is null)
+            throw new ArgumentException("导入内容必须为 JSON 对象（key -> profile）");
+
+        if (replace)
+        {
+            _profiles.Clear();
+        }
+
+        int imported = 0;
+        foreach (var kv in parsed)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value is null) continue;
+            WindowStrategyProfile p = kv.Value;
+            if (!string.IsNullOrWhiteSpace(p.LockedMethod) &&
+                !AllKnownMethods.Contains(p.LockedMethod.Trim(), StringComparer.OrdinalIgnoreCase))
+            {
+                p.LockedMethod = null;
+            }
+            p.Tiers ??= new Dictionary<string, TierStats>(StringComparer.OrdinalIgnoreCase);
+            p.Methods ??= new Dictionary<string, TierStats>(StringComparer.OrdinalIgnoreCase);
+            p.UpdatedAtUtc = p.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : p.UpdatedAtUtc;
+            _profiles[kv.Key.Trim()] = p;
+            imported++;
+        }
+
+        TrySaveToDisk();
+        return imported;
+    }
+
+    private static bool IsTypeLikeControl(string? controlType)
+    {
+        if (string.IsNullOrWhiteSpace(controlType)) return false;
+        string norm = controlType.Trim().ToLowerInvariant();
+        if (norm.StartsWith("controltype.", StringComparison.Ordinal)) norm = norm["controltype.".Length..];
+        return norm is "edit" or "document" or "combobox" or "textbox" or "textarea";
+    }
 
     public int Clear()
     {

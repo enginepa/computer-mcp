@@ -128,6 +128,24 @@ public static class SafetyGuard
         }
     }
 
+    public static SafetyCheckResult CheckHardPowerControl(string command)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return SafetyCheckResult.Deny("EMPTY_COMMAND", "命令不能为空。", "请传入有效的命令行指令。");
+        }
+
+        foreach (var rule in BlockedCommandPatterns)
+        {
+            if (string.Equals(rule.Code, "POWER_CONTROL_BLOCKED", StringComparison.Ordinal) && rule.Pattern.IsMatch(command))
+            {
+                return SafetyCheckResult.Deny(rule.Code, rule.Reason, rule.Alternative);
+            }
+        }
+
+        return SafetyCheckResult.Ok();
+    }
+
     public static SafetyCheckResult CheckCommand(string command)
     {
         if (string.IsNullOrWhiteSpace(command))

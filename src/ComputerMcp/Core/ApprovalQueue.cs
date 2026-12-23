@@ -27,6 +27,7 @@ public sealed class ApprovalRecord
     public required string Signature { get; init; }
     public required DateTimeOffset CreatedAtUtc { get; init; }
     public required DateTimeOffset ExpiresAtUtc { get; init; }
+    public CallerAttribution? Attribution { get; init; }
 
     public ApprovalStatus Status { get; set; } = ApprovalStatus.Pending;
     public DateTimeOffset? DecidedAtUtc { get; set; }
@@ -40,6 +41,12 @@ public sealed class ApprovalRecord
         riskLabel = RiskLabel,
         sessionId = SessionId,
         cwd = Cwd,
+        callerClient = Attribution?.CallerClient,
+        endpointGroup = Attribution?.EndpointGroup,
+        workerChannel = Attribution?.WorkerChannel,
+        workerTier = Attribution?.WorkerTier,
+        bindingAlias = Attribution?.BindingAlias,
+        taskPreview = Attribution?.TaskPreview,
         status = Status.ToString().ToLowerInvariant(),
         createdAtUtc = CreatedAtUtc.ToString("O"),
         expiresAtUtc = ExpiresAtUtc.ToString("O"),
@@ -107,7 +114,8 @@ public sealed class ApprovalQueue
         string? approvalId,
         string sessionId,
         string? cwd,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        CallerAttribution? attribution = null)
     {
         PruneExpired();
         string fingerprint = BuildFingerprint(sessionId, cwd, tool, target);
@@ -180,6 +188,7 @@ public sealed class ApprovalQueue
                     Signature = sig,
                     CreatedAtUtc = now,
                     ExpiresAtUtc = now.Add(_ttl),
+                    Attribution = attribution,
                 };
                 _records[id] = record;
                 _waiters[id] = new TaskCompletionSource<ApprovalStatus>(TaskCreationOptions.RunContinuationsAsynchronously);

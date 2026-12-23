@@ -89,9 +89,19 @@ public sealed class McpGatewayHost
         _approvalQueue.OnCreated += req =>
         {
             string link = $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}";
-            string preview = req.Target.Length > 240 ? req.Target[..240] + "..." : req.Target;
-            string msg = $"{req.RiskLabel}\n工具: {req.Tool}\n内容: {preview}\n\n点此审批（5分钟有效）:\n{link}";
-            _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", msg, eventName: "approval_required"));
+            string preview = Core.AuditLogger.RedactSensitiveText(req.Target.Length > 240 ? req.Target[..240] + "..." : req.Target);
+            string? sourceLine = JobNotifier.FormatSourceLine(req.Attribution);
+            string? workerLine = JobNotifier.FormatWorkerLine(req.Attribution);
+            var sb = new StringBuilder();
+            if (!string.IsNullOrEmpty(sourceLine)) sb.AppendLine(sourceLine);
+            sb.AppendLine($"风险: {req.RiskLabel}");
+            sb.AppendLine($"工具: {req.Tool}");
+            if (!string.IsNullOrEmpty(workerLine)) sb.AppendLine(workerLine);
+            sb.AppendLine($"内容: {preview}");
+            sb.AppendLine();
+            sb.AppendLine("点此审批（5分钟有效）:");
+            sb.Append(link);
+            _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", sb.ToString(), eventName: "approval_required"));
         };
 
         var guiServer = new GuiServer(new SnapshotEngine(_strategyCache));
@@ -210,25 +220,12 @@ public sealed class McpGatewayHost
                 return Results.Json(new { status = "ok" });
             }
 
-            var routeStates = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
-            {
-                [_config.ComputerRoutePath] = new { id = "computer-mcp", mode = "in-process", state = "connected" }
-            };
-            foreach (var kv in _upstreams)
-            {
-                routeStates[kv.Key] = new
-                {
-                    id = kv.Value.Id,
-                    mode = kv.Value.Mode,
-                    state = kv.Value.State.ToString().ToLowerInvariant(),
-                    lastError = kv.Value.LastError,
-                };
-            }
+            var routeStates = BuildRouteStates();
 
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.5.0",
+                version = "1.6.0",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -242,7 +239,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.5.0",
+                version = "1.6.0",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,
@@ -498,12 +495,12 @@ public sealed class McpGatewayHost
             });
         });
 
-        // 3. Multi-path Streamable HTTP MCP endpoints (/computer, /upstream-a, /tools, etc.)
-        MapMcpEndpoint(app, _config.ComputerRoutePath, isInProcessComputer: true, upstream: null);
+        // 3. Multi-path Streamable HTTP MCP endpoints (explicit upstreams take precedence, then dynamic endpoint groups /{slug} & /{slug}/mcp)
         foreach (var kv in _upstreams)
         {
             MapMcpEndpoint(app, kv.Key, isInProcessComputer: false, upstream: kv.Value);
         }
+        MapDynamicGroupEndpoints(app);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {
@@ -512,6 +509,179 @@ public sealed class McpGatewayHost
         });
 
         return app;
+    }
+
+    private EndpointGroupConfig? ResolveActiveGroup(string rawSlug)
+    {
+        if (!EndpointGroupConfig.TryValidatePath(rawSlug, out string normPath, out _))
+        {
+            return null;
+        }
+
+        if (_upstreams.ContainsKey(normPath))
+        {
+            return null;
+        }
+
+        EndpointGroupConfig? configured = _settings.FindEndpointGroup(normPath);
+        if (configured is not null)
+        {
+            return configured.Enabled ? configured : null;
+        }
+
+        if (string.Equals(normPath, EndpointGroupConfig.NormalizePath(_config.ComputerRoutePath), StringComparison.OrdinalIgnoreCase))
+        {
+            return new EndpointGroupConfig
+            {
+                Path = normPath,
+                Name = "全能力端",
+                Enabled = true,
+                EnabledModules = [.. EndpointGroupConfig.ValidModules],
+                DisabledTools = [],
+                SafetyGuardEnabled = true,
+                InjectWorkspaceRules = true,
+                AllowedModelPools = [],
+            };
+        }
+
+        return null;
+    }
+
+    private void MapDynamicGroupEndpoints(WebApplication app)
+    {
+        async Task HandlePost(HttpContext ctx, string slug)
+        {
+            EndpointGroupConfig? group = ResolveActiveGroup(slug);
+            if (group is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                await ctx.Response.WriteAsJsonAsync(new { error = "endpoint_group_not_found" });
+                return;
+            }
+
+            if (!AuthorizeOrChallenge(ctx, group.Path)) return;
+            Interlocked.Increment(ref _totalRequests);
+            PruneSessions();
+
+            string sessionId = ResolveSessionId(ctx);
+            _sessions[sessionId] = DateTimeOffset.UtcNow;
+            ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
+
+            JsonObject? msg;
+            try
+            {
+                msg = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { jsonrpc = "2.0", error = new { code = -32700, message = $"Parse error: {ex.Message}" } });
+                return;
+            }
+
+            if (msg is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
+            }
+
+            string? userAgent = ctx.Request.Headers.UserAgent.FirstOrDefault();
+            JsonObject? resp = await _computerServer.HandleMessageAsync(
+                msg,
+                sessionId: sessionId,
+                origin: "remote",
+                group: group,
+                userAgent: userAgent);
+
+            if (resp is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status202Accepted;
+                return;
+            }
+
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            await ctx.Response.WriteAsync(resp.ToJsonString(), Encoding.UTF8);
+        }
+
+        async Task HandleGet(HttpContext ctx, string slug)
+        {
+            EndpointGroupConfig? group = ResolveActiveGroup(slug);
+            if (group is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            if (!AuthorizeOrChallenge(ctx, group.Path)) return;
+
+            ctx.Response.Headers["Content-Type"] = "text/event-stream; charset=utf-8";
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            ctx.Response.Headers["X-Accel-Buffering"] = "no";
+            await ctx.Response.WriteAsync(": connected\n\n", ctx.RequestAborted);
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+
+            try
+            {
+                while (!ctx.RequestAborted.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(15), ctx.RequestAborted);
+                    await ctx.Response.WriteAsync(": ping\n\n", ctx.RequestAborted);
+                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        void HandleDelete(HttpContext ctx, string slug)
+        {
+            EndpointGroupConfig? group = ResolveActiveGroup(slug);
+            if (group is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            if (!AuthorizeOrChallenge(ctx, group.Path)) return;
+            string sessionId = ResolveSessionId(ctx);
+            _sessions.TryRemove(sessionId, out _);
+            _computerServer.ClearSession(sessionId);
+            ctx.Response.StatusCode = StatusCodes.Status204NoContent;
+        }
+
+        app.MapPost("/{slug}", HandlePost);
+        app.MapGet("/{slug}", HandleGet);
+        app.MapDelete("/{slug}", HandleDelete);
+        app.MapPost("/{slug}/mcp", HandlePost);
+        app.MapGet("/{slug}/mcp", HandleGet);
+        app.MapDelete("/{slug}/mcp", HandleDelete);
+    }
+
+    private Dictionary<string, object> BuildRouteStates()
+    {
+        var routeStates = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        foreach (EndpointGroupConfig grp in _settings.EndpointGroups)
+        {
+            routeStates[grp.Path] = new
+            {
+                id = grp.Name,
+                mode = "in-process",
+                state = grp.Enabled ? "connected" : "disabled",
+                modules = grp.EnabledModules,
+                safetyGuardEnabled = grp.SafetyGuardEnabled,
+                injectWorkspaceRules = grp.InjectWorkspaceRules,
+            };
+        }
+        foreach (var kv in _upstreams)
+        {
+            routeStates[kv.Key] = new
+            {
+                id = kv.Value.Id,
+                mode = kv.Value.Mode,
+                state = kv.Value.State.ToString().ToLowerInvariant(),
+                lastError = kv.Value.LastError,
+            };
+        }
+        return routeStates;
     }
 
     private void MapMcpEndpoint(WebApplication app, string routePath, bool isInProcessComputer, IMcpUpstream? upstream)
@@ -870,25 +1040,421 @@ public sealed class McpGatewayHost
             return Results.Json(new { cleared });
         });
 
+        // --- v1.6.0: Endpoint Groups API (/api/groups) ---
+        app.MapGet("/api/groups", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            WorkerPolicySettings policy = _settings.WorkerPolicy;
+            return Results.Json(new
+            {
+                groups = _settings.EndpointGroups,
+                modules = EndpointGroupConfig.ValidModules,
+                toolsByModule = _computerServer.GetToolsByModule(),
+                modelPools = (policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers()).Select(t => new { name = t.Name, description = t.Description }).ToArray(),
+                reservedPaths = EndpointGroupConfig.ReservedPaths,
+            });
+        });
+
+        app.MapPost("/api/groups", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            EndpointGroupConfig? incoming;
+            try
+            {
+                incoming = await JsonSerializer.DeserializeAsync<EndpointGroupConfig>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            if (incoming is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Empty payload" });
+                return;
+            }
+            if (!EndpointGroupConfig.TryValidatePath(incoming.Path, out string normPath, out string? pathErr))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = pathErr });
+                return;
+            }
+            if (_upstreams.ContainsKey(normPath))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"路径 '{normPath}' 已被上游路由占用" });
+                return;
+            }
+            incoming.Path = normPath;
+            var groups = _settings.EndpointGroups.ToList();
+            int existingIdx = groups.FindIndex(g => string.Equals(EndpointGroupConfig.NormalizePath(g.Path), normPath, StringComparison.OrdinalIgnoreCase));
+            if (existingIdx >= 0) groups[existingIdx] = incoming;
+            else groups.Add(incoming);
+
+            try
+            {
+                RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { EndpointGroups = groups }, validateStrict: true);
+                EndpointGroupConfig saved = updated.EndpointGroups.First(g => string.Equals(g.Path, normPath, StringComparison.OrdinalIgnoreCase));
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, group = saved, groups = updated.EndpointGroups });
+            }
+            catch (ArgumentException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
+        app.MapPut("/api/groups/{slug}", async (HttpContext ctx, string slug) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            if (!EndpointGroupConfig.TryValidatePath(slug, out string normPath, out string? pathErr))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = pathErr });
+                return;
+            }
+            var groups = _settings.EndpointGroups.ToList();
+            int existingIdx = groups.FindIndex(g => string.Equals(EndpointGroupConfig.NormalizePath(g.Path), normPath, StringComparison.OrdinalIgnoreCase));
+            if (existingIdx < 0)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"未找到分组 '{normPath}'" });
+                return;
+            }
+            EndpointGroupConfig? incoming;
+            try
+            {
+                incoming = await JsonSerializer.DeserializeAsync<EndpointGroupConfig>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            if (incoming is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Empty payload" });
+                return;
+            }
+            incoming.Path = normPath;
+            groups[existingIdx] = incoming;
+            try
+            {
+                RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { EndpointGroups = groups }, validateStrict: true);
+                EndpointGroupConfig saved = updated.EndpointGroups.First(g => string.Equals(g.Path, normPath, StringComparison.OrdinalIgnoreCase));
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, group = saved, groups = updated.EndpointGroups });
+            }
+            catch (ArgumentException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
+        app.MapDelete("/api/groups/{slug}", (HttpContext ctx, string slug) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/groups", checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            string normPath = EndpointGroupConfig.NormalizePath(slug);
+            if (string.Equals(normPath, "/computer", StringComparison.OrdinalIgnoreCase))
+            {
+                return Results.BadRequest(new { error = "默认主端点 /computer 不可删除，可通过编辑禁用其模块或开关。" });
+            }
+            var groups = _settings.EndpointGroups.ToList();
+            int removed = groups.RemoveAll(g => string.Equals(EndpointGroupConfig.NormalizePath(g.Path), normPath, StringComparison.OrdinalIgnoreCase));
+            if (removed == 0)
+            {
+                return Results.NotFound(new { error = $"未找到分组 '{normPath}'" });
+            }
+            RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { EndpointGroups = groups }, validateStrict: true);
+            return Results.Json(new { ok = true, deleted = normPath, groups = updated.EndpointGroups });
+        });
+
+        // --- v1.6.0: Custom Named Model Pools API (/api/workers/pools) ---
+        app.MapGet("/api/workers/pools", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            var policy = _settings.WorkerPolicy;
+            return Results.Json(new { pools = policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers() });
+        });
+
+        app.MapPost("/api/workers/pools", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            PoolUpsertRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<PoolUpsertRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            string poolName = (body?.Name ?? string.Empty).Trim().ToLowerInvariant();
+            if (!IsValidPoolName(poolName))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = "无效模型池名称（仅允许小写字母/数字开头，含 a-z0-9_-，长度 1-48）" });
+                return;
+            }
+            var route = new WorkerTierRoute(poolName, (body?.Description ?? string.Empty).Trim(), NormalizePoolTargets(body?.Targets));
+            WorkerPolicySettings policy = _settings.WorkerPolicy;
+            var tiers = (policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers()).ToList();
+            int idx = tiers.FindIndex(t => string.Equals(t.Name, poolName, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) tiers[idx] = route;
+            else tiers.Add(route);
+            policy.Tiers = tiers;
+            RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { WorkerPolicy = policy }, validateStrict: true);
+            await ctx.Response.WriteAsJsonAsync(new { ok = true, pool = route, pools = updated.WorkerPolicy.Tiers });
+        });
+
+        app.MapPut("/api/workers/pools/{name}", async (HttpContext ctx, string name) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            string poolName = name.Trim().ToLowerInvariant();
+            WorkerPolicySettings policy = _settings.WorkerPolicy;
+            var tiers = (policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers()).ToList();
+            int idx = tiers.FindIndex(t => string.Equals(t.Name, poolName, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"未找到模型池 '{poolName}'" });
+                return;
+            }
+            PoolUpsertRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<PoolUpsertRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            var route = new WorkerTierRoute(poolName, (body?.Description ?? string.Empty).Trim(), NormalizePoolTargets(body?.Targets));
+            tiers[idx] = route;
+            policy.Tiers = tiers;
+            RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { WorkerPolicy = policy }, validateStrict: true);
+            await ctx.Response.WriteAsJsonAsync(new { ok = true, pool = route, pools = updated.WorkerPolicy.Tiers });
+        });
+
+        app.MapDelete("/api/workers/pools/{name}", (HttpContext ctx, string name) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/workers/pools", checkOrigin: true)) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            string poolName = name.Trim().ToLowerInvariant();
+            WorkerPolicySettings policy = _settings.WorkerPolicy;
+            var tiers = (policy.Tiers ?? WorkerPolicySettings.CreateDefaultTiers()).ToList();
+            int idx = tiers.FindIndex(t => string.Equals(t.Name, poolName, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                return Results.NotFound(new { error = $"未找到模型池 '{poolName}'" });
+            }
+            if (tiers.Count <= 1)
+            {
+                return Results.BadRequest(new { error = "至少需要保留一个模型池" });
+            }
+            tiers.RemoveAt(idx);
+            policy.Tiers = tiers;
+            RuntimeSettingsData updated = _settings.ApplyPatch(new RuntimeSettingsPatch { WorkerPolicy = policy }, validateStrict: true);
+            return Results.Json(new { ok = true, deleted = poolName, pools = updated.WorkerPolicy.Tiers });
+        });
+
+        // --- v1.6.0: StrategyCache v2 Decision Table API (/api/strategy/*) ---
+        app.MapGet("/api/strategy", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            string? q = ctx.Request.Query["q"].FirstOrDefault();
+            var items = _strategyCache.GetProfileViews(q);
+            return Results.Json(new
+            {
+                count = items.Count,
+                total = _strategyCache.ProfileCount,
+                knownMethods = StrategyCache.AllKnownMethods,
+                items,
+            });
+        });
+
+        app.MapPost("/api/strategy/pin", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/pin", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            StrategyPinRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<StrategyPinRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            if (body is null)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Empty payload" });
+                return;
+            }
+            try
+            {
+                WindowStrategyProfile profile = !string.IsNullOrWhiteSpace(body.Key)
+                    ? _strategyCache.SetLockedMethodByKey(body.Key, body.LockedMethod)
+                    : _strategyCache.SetLockedMethod(body.ProcessName, body.WindowClass, body.ControlType, body.LockedMethod);
+                string key = StrategyCache.BuildKey(profile.ProcessName, profile.WindowClass, profile.ControlType);
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, key, lockedMethod = profile.LockedMethod });
+            }
+            catch (ArgumentException ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
+        app.MapPost("/api/strategy/reset", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/reset", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            StrategyResetRequest? body = null;
+            if (HasJsonContentType(ctx))
+            {
+                try
+                {
+                    body = await JsonSerializer.DeserializeAsync<StrategyResetRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+                }
+                catch (Exception ex)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid JSON: {ex.Message}" });
+                    return;
+                }
+            }
+            if (body is not null && !string.IsNullOrWhiteSpace(body.Key))
+            {
+                bool removed = _strategyCache.ResetEntry(body.Key);
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, cleared = removed ? 1 : 0, key = body.Key });
+                return;
+            }
+            if (body?.All == true || body is null || string.IsNullOrWhiteSpace(body.Key))
+            {
+                int cleared = _strategyCache.Clear();
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, cleared });
+            }
+        });
+
+        app.MapGet("/api/strategy/export", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/export")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["Content-Disposition"] = "attachment; filename=\"strategy-cache.json\"";
+            return Results.Content(_strategyCache.ExportJson(), "application/json; charset=utf-8");
+        });
+
+        app.MapPost("/api/strategy/import", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/strategy/import", checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Content-Type must be application/json" });
+                return;
+            }
+            string rawBody;
+            using (var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8))
+            {
+                rawBody = await sr.ReadToEndAsync(ctx.RequestAborted);
+            }
+            try
+            {
+                string importPayload = rawBody;
+                bool replace = false;
+                if (JsonNode.Parse(rawBody) is JsonObject wrapper)
+                {
+                    if (wrapper.ContainsKey("json") && wrapper["json"] is JsonValue jsonVal && jsonVal.TryGetValue<string>(out string? innerJson))
+                    {
+                        importPayload = innerJson;
+                        replace = wrapper["replace"]?.GetValue<bool>() == true;
+                    }
+                    else if (wrapper.ContainsKey("profiles") && wrapper["profiles"] is JsonObject profilesObj)
+                    {
+                        importPayload = profilesObj.ToJsonString();
+                        replace = wrapper["replace"]?.GetValue<bool>() == true;
+                    }
+                }
+                int imported = _strategyCache.ImportJson(importPayload, replace);
+                await ctx.Response.WriteAsJsonAsync(new { ok = true, imported, total = _strategyCache.ProfileCount });
+            }
+            catch (Exception ex) when (ex is ArgumentException or JsonException)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
+
+        // --- v1.6.0: Recent Audit / Block Summary API (/api/audit/recent) ---
+        app.MapGet("/api/audit/recent", (HttpContext ctx) =>
+        {
+            if (!AuthorizeLocalUiOrBearer(ctx, "/api/audit/recent")) return Results.Empty;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            int limit = 40;
+            if (int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out int parsedLimit))
+            {
+                limit = Math.Clamp(parsedLimit, 1, 100);
+            }
+            return Results.Json(ReadRecentAuditSummary(limit));
+        });
+
         app.MapGet("/api/overview", (HttpContext ctx) =>
         {
             if (!AuthorizeLocalUiOrBearer(ctx, "/api/overview")) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
 
-            var routeStates = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
-            {
-                [_config.ComputerRoutePath] = new { id = "computer-mcp", mode = "in-process", state = "connected" }
-            };
-            foreach (var kv in _upstreams)
-            {
-                routeStates[kv.Key] = new
-                {
-                    id = kv.Value.Id,
-                    mode = kv.Value.Mode,
-                    state = kv.Value.State.ToString().ToLowerInvariant(),
-                    lastError = kv.Value.LastError,
-                };
-            }
+            var routeStates = BuildRouteStates();
 
             return Results.Json(new
             {
@@ -897,7 +1463,7 @@ public sealed class McpGatewayHost
                 health = new
                 {
                     status = "ok",
-                    version = "1.5.0",
+                    version = "1.6.0",
                     uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                     listen = _config.Listen,
                     externalUrl = _config.ExternalUrl,
@@ -905,6 +1471,14 @@ public sealed class McpGatewayHost
                 },
                 tokens = _tokenMetrics.GetSnapshot(),
                 pendingApprovals = _approvalQueue.ListAll().Count(r => r.Status == ApprovalStatus.Pending),
+                groups = _settings.EndpointGroups,
+                oauth = new
+                {
+                    passwordConfigured = _oauth.PasswordConfigured,
+                    registeredClients = _oauth.RegisteredClientCount,
+                    activeTokens = _oauth.ActiveTokenCount,
+                    activeSessions = _sessions.Count,
+                },
             });
         });
 
@@ -1209,9 +1783,119 @@ public sealed class McpGatewayHost
             .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+    private static readonly System.Text.RegularExpressions.Regex PoolNameRegex = new(@"^[a-z0-9][a-z0-9_-]{0,47}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static bool IsValidPoolName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && PoolNameRegex.IsMatch(name.Trim());
+
+    private static List<WorkerTierTarget> NormalizePoolTargets(List<WorkerTierTarget>? raw)
+    {
+        if (raw is null) return [];
+        return raw
+            .Where(t => t is not null && !string.IsNullOrWhiteSpace(t.Channel))
+            .Select(t => new WorkerTierTarget(
+                t.Channel.Trim().ToLowerInvariant(),
+                string.IsNullOrWhiteSpace(t.Model) ? null : t.Model.Trim()))
+            .ToList();
+    }
+
+    private object ReadRecentAuditSummary(int limit)
+    {
+        string? logPath = _config.AuditLogPath;
+        if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath))
+        {
+            return new { total = 0, errors = 0, blocked = 0, items = Array.Empty<object>() };
+        }
+
+        try
+        {
+            var tail = new Queue<string>(limit * 3);
+            using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long startPos = Math.Max(0, fs.Length - 256 * 1024);
+                fs.Seek(startPos, SeekOrigin.Begin);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                if (startPos > 0) sr.ReadLine(); // drop partial first line
+                string? line;
+                while ((line = sr.ReadLine()) is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    if (tail.Count >= limit * 3) tail.Dequeue();
+                    tail.Enqueue(line);
+                }
+            }
+
+            var items = new List<object>();
+            int errors = 0;
+            int blocked = 0;
+            foreach (string raw in tail.Reverse())
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    JsonElement root = doc.RootElement;
+                    string? phase = root.TryGetProperty("phase", out var phEl) ? phEl.GetString() : null;
+                    if (string.Equals(phase, "start", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    bool ok = !root.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.False;
+                    string? err = root.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String
+                        ? Core.AuditLogger.RedactSensitiveText(errEl.GetString() ?? string.Empty)
+                        : null;
+                    if (!ok) errors++;
+                    if (!ok && err is not null && (err.Contains("ERR_", StringComparison.OrdinalIgnoreCase) || err.Contains("BLOCKED", StringComparison.OrdinalIgnoreCase) || err.Contains("PAUSED", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        blocked++;
+                    }
+                    if (items.Count < limit)
+                    {
+                        items.Add(new
+                        {
+                            ts = root.TryGetProperty("ts", out var tsEl) ? tsEl.GetString() : null,
+                            tool = root.TryGetProperty("tool", out var tEl) ? tEl.GetString() : null,
+                            tier = root.TryGetProperty("tier", out var tiEl) ? tiEl.GetString() : null,
+                            origin = root.TryGetProperty("origin", out var oEl) ? oEl.GetString() : null,
+                            ok,
+                            elapsedMs = root.TryGetProperty("elapsedMs", out var msEl) && msEl.TryGetInt64(out long ms) ? ms : 0,
+                            error = err,
+                        });
+                    }
+                }
+                catch { }
+            }
+
+            return new { total = items.Count, errors, blocked, items };
+        }
+        catch
+        {
+            return new { total = 0, errors = 0, blocked = 0, items = Array.Empty<object>() };
+        }
+    }
+
     private sealed class RefreshModelsRequest
     {
         public string? Channel { get; set; }
+    }
+
+    private sealed class PoolUpsertRequest
+    {
+        public string? Name { get; set; }
+        public string? Description { get; set; }
+        public List<WorkerTierTarget>? Targets { get; set; }
+    }
+
+    private sealed class StrategyPinRequest
+    {
+        public string? Key { get; set; }
+        public string? ProcessName { get; set; }
+        public string? WindowClass { get; set; }
+        public string? ControlType { get; set; }
+        public string? LockedMethod { get; set; }
+    }
+
+    private sealed class StrategyResetRequest
+    {
+        public string? Key { get; set; }
+        public bool All { get; set; }
     }
 
     private sealed class NotifyRequest
