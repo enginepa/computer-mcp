@@ -2,6 +2,13 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Cross-Platform Headless Target (`net11.0`) & `IGuiBackend` Split**: Multi-targeted `ComputerMcp` across `net11.0-windows10.0.19041.0` (full L1–L4 desktop) and `net11.0` (headless L1 + gateway via `NullGuiBackend`), isolating Win32/UIA/WinRT OCR/tray code under `WINDOWS_GUI`.
+- **Linux, macOS & Rooted Android (`linux-bionic-arm64`) Runtime Support**: Added cross-platform executable discovery (`FindExecutableOnPath` with optional Termux toolchain fallback), POSIX `sh`/`zsh`/`bash` execution in `ProcessJobManager`, Android OS detection in `EnvironmentProbe`, platform-aware `run_cmd` shell schema, `linux-bionic*` build defaults (`EventSourceSupport=false`, `ServerGarbageCollection=false`, `InvariantGlobalization=true`), and pure-managed `SafeSha256` on Android to avoid BoringSSL missing-symbol issues without requiring external OpenSSL.
+- **3-OS GitHub Actions CI (`.github/workflows/ci.yml`)**: Added automated build and test verification across `windows-latest`, `ubuntu-latest`, and `macos-latest`.
+
 ## [1.6.1] - 2026-12-23
 
 ### Added

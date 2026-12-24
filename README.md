@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A unified, native Windows Model Context Protocol runtime built on `.NET 11`. It packs coding and shell primitives, text-first Windows GUI automation, a non-CDP browser extension bridge, and a single-port multi-path OAuth 2.1 gateway into one executable.
+A unified Model Context Protocol runtime built on `.NET 11`. On Windows (`net11.0-windows10.0.19041.0`), it packs coding and shell primitives, text-first GUI automation, a non-CDP browser extension bridge, and a single-port multi-path OAuth 2.1 gateway into one executable. On Linux, macOS, and rooted Android (`net11.0` headless), the same codebase runs the full `L1` CLI/file/search/worker runtime and gateway without Windows GUI dependencies.
 
 ## Why ComputerMcp?
 
@@ -21,7 +21,7 @@ ComputerMcp treats the local workstation as one managed runtime. Execution, desk
 ### Security Scope & Roadmap
 
 - **Current Scope**: ComputerMcp provides **application-layer guardrails** against accidental damage and common misuse; it is not an OS or container isolation sandbox. High-risk confirmation currently uses a session- and directory-scoped in-band `confirmToken`.
-- **Planned**: Stricter control-plane vs. data-plane auth separation, workspace trust allowlists, and thin cross-platform backend interfaces (`IGuiBackend` / `IWorkerAdapter`). Out-of-band `/ui/approve` and dynamic multi-profile endpoint groups (`/computer`, `/gui`, custom `/<slug>`) are now live as of `v1.6.0`. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+- **Planned**: Stricter control-plane vs. data-plane auth separation and multi-device gateway aggregation. Out-of-band `/ui/approve`, dynamic endpoint groups (`/computer`, `/gui`, custom `/<slug>`), and cross-platform headless builds (`IGuiBackend` / `NullGuiBackend` on `net11.0` for Linux, macOS, and rooted Android `linux-bionic-arm64`) are now live. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ## Capabilities
 
@@ -35,18 +35,26 @@ ComputerMcp treats the local workstation as one managed runtime. Execution, desk
 ## Quick Start
 
 ```bash
-# Build & test
+# Build & test (Windows full L1–L4 + net11.0 headless)
 dotnet build ComputerMcp.slnx -c Release
 dotnet test ComputerMcp.slnx -c Release
 
+# Headless build & test on Linux / macOS
+dotnet build src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release
+dotnet test tests/ComputerMcp.Tests/ComputerMcp.Tests.csproj -f net11.0 -c Release
+
+# Self-contained publish for rooted Android (arm64 bionic, non-single-file)
+dotnet publish src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release \
+  -r linux-bionic-arm64 --self-contained true -p:PublishSingleFile=false -o ./publish/android-arm64
+
 # Environment self-probe
-dotnet run --project src/ComputerMcp -- --probe
+dotnet run --project src/ComputerMcp -f net11.0 -- --probe
 
 # Run as stdio MCP server
-ComputerMcp.exe --stdio
+ComputerMcp --stdio
 
 # Run as single-port unified-auth gateway
-ComputerMcp.exe --gateway --config gateway.json
+ComputerMcp --gateway --config gateway.json
 ```
 
 See [`gateway.example.json`](gateway.example.json) for a sanitized gateway configuration template supporting `stdio` upstreams such as `extensions/browser-bridge/server/index.mjs` and `http` upstreams.

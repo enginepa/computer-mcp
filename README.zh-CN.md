@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-基于 `.NET 11` 构建的原生 Windows 统一 Model Context Protocol 运行时。它将代码与命令行原语、文本优先的 Windows 桌面自动化、非 CDP 浏览器扩展桥接与单端口多路由 OAuth 2.1 网关收敛进单个可执行程序。
+基于 `.NET 11` 构建的统一 Model Context Protocol 运行时。在 Windows（`net11.0-windows10.0.19041.0`）上，它将代码与命令行原语、文本优先的桌面自动化、非 CDP 浏览器扩展桥接与单端口多路由 OAuth 2.1 网关收敛进单个可执行程序；在 Linux、macOS 与已 Root 的 Android（`net11.0` 无头目标）上，同源编译即可运行完整的 `L1` CLI/文件/搜索/派单与统一网关。
 
 ## 为什么是 ComputerMcp？
 
@@ -21,7 +21,7 @@ ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时�
 ### 安全边界与规划
 
 - **当前定位**：ComputerMcp 提供的是**应用层防误操作与常规越权防护栏**，而非操作系统或容器级强隔离沙箱。当前高危确认采用绑定会话与目录的带内 `confirmToken`。
-- **后续规划**：控制面与数据面鉴权拆分、工作区信任白名单，以及薄跨平台后端接口（`IGuiBackend` / `IWorkerAdapter`）。带外 `/ui/approve` 与动态多分组路由（`/computer`、`/gui` 与自定义 `/<slug>`）已于 `v1.6.0` 正式落地。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+- **后续规划**：个人多设备网关轻量聚合与后续 MCP 协议演进适配。带外 `/ui/approve`、动态多分组路由（`/computer`、`/gui` 与自定义 `/<slug>`）及跨平台无头构建（`IGuiBackend` / `NullGuiBackend`，覆盖 Linux、macOS 与 Android Root `linux-bionic-arm64`）均已落地。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 核心能力
 
@@ -35,18 +35,26 @@ ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时�
 ## 快速开始
 
 ```bash
-# 构建与测试
+# 构建与测试（Windows 全功能 L1–L4 + net11.0 无头）
 dotnet build ComputerMcp.slnx -c Release
 dotnet test ComputerMcp.slnx -c Release
 
+# Linux / macOS 无头构建与测试
+dotnet build src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release
+dotnet test tests/ComputerMcp.Tests/ComputerMcp.Tests.csproj -f net11.0 -c Release
+
+# Android Root（arm64 bionic）自包含目录发布
+dotnet publish src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release \
+  -r linux-bionic-arm64 --self-contained true -p:PublishSingleFile=false -o ./publish/android-arm64
+
 # 环境自检
-dotnet run --project src/ComputerMcp -- --probe
+dotnet run --project src/ComputerMcp -f net11.0 -- --probe
 
 # 以 stdio MCP Server 模式运行
-ComputerMcp.exe --stdio
+ComputerMcp --stdio
 
 # 以单端口统一鉴权网关模式运行
-ComputerMcp.exe --gateway --config gateway.json
+ComputerMcp --gateway --config gateway.json
 ```
 
 网关配置模板请参考 [`gateway.example.json`](gateway.example.json)，内含 `extensions/browser-bridge/server/index.mjs` 等 `stdio` 与 `http` 上游示例。
