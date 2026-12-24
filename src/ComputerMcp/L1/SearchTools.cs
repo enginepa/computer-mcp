@@ -474,7 +474,7 @@ public static class SearchTools
             {
                 string name = Path.GetFileName(sub);
                 if (name == ".git") continue;
-                if (!includeIgnored && name is "node_modules" or "bin" or "obj" or ".vs") continue;
+                if (!includeIgnored && (name.StartsWith('.') || name is "node_modules" or "bin" or "obj")) continue;
                 stack.Push(sub);
             }
         }

@@ -894,18 +894,63 @@ public static class FileTools
         }
         catch (DecoderFallbackException)
         {
-            int acp = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
-            int targetCp = acp is > 0 and not 65001 ? acp : 936;
-            try
-            {
-                Encoding cpEnc = Encoding.GetEncoding(targetCp);
-                return (cpEnc, targetCp == 936 ? "gbk" : $"cp{targetCp}", 0);
-            }
-            catch
-            {
-                return (Encoding.Latin1, "latin1", 0);
-            }
+            var (cpEnc, label) = ResolveLegacyFallbackEncoding(sample.AsSpan(0, Math.Max(0, utf8CheckLen)));
+            return (cpEnc, label, 0);
         }
+    }
+
+    private static (Encoding Encoding, string Label) ResolveLegacyFallbackEncoding(ReadOnlySpan<byte> sample)
+    {
+        int acp = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
+        int targetCp = acp is > 0 and not 65001 ? acp : 936;
+        if (targetCp != 936 && LooksLikeGbk(sample))
+        {
+            targetCp = 936;
+        }
+        try
+        {
+            Encoding cpEnc = Encoding.GetEncoding(targetCp);
+            return (cpEnc, targetCp == 936 ? "gbk" : $"cp{targetCp}");
+        }
+        catch
+        {
+            return (Encoding.Latin1, "latin1");
+        }
+    }
+
+    /// <summary>
+    /// Heuristic check for GBK/GB18030 double-byte sequences on non-zh-CN systems (e.g. en-US CP1252 or Linux/macOS)
+    /// after strict UTF-8 decoding has already failed.
+    /// </summary>
+    private static bool LooksLikeGbk(ReadOnlySpan<byte> bytes)
+    {
+        int validPairs = 0;
+        int commonCjkPairs = 0;
+        int invalidHighBytes = 0;
+
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            byte b1 = bytes[i];
+            if (b1 < 0x80) continue;
+
+            if (b1 is >= 0x81 and <= 0xFE && i + 1 < bytes.Length)
+            {
+                byte b2 = bytes[i + 1];
+                if (b2 is >= 0x40 and <= 0xFE && b2 != 0x7F)
+                {
+                    validPairs++;
+                    if (b1 is >= 0xA1 and <= 0xF7 && b2 is >= 0xA1 and <= 0xFE)
+                    {
+                        commonCjkPairs++;
+                    }
+                    i++;
+                    continue;
+                }
+            }
+            invalidHighBytes++;
+        }
+
+        return validPairs >= 2 && commonCjkPairs >= 1 && invalidHighBytes == 0;
     }
 
     private static object ReadFileStreaming(string fullPath, int offset, int length, bool lineNumbers)
@@ -1035,19 +1080,8 @@ public static class FileTools
         }
         catch (DecoderFallbackException)
         {
-            // Fallback to Windows ANSI code page (e.g., CP936/GBK on zh-CN); if ACP is UTF-8 (65001), fall back to CP936 (GBK)
-            int acp = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
-            int targetCp = acp is > 0 and not 65001 ? acp : 936;
-            try
-            {
-                Encoding cpEnc = Encoding.GetEncoding(targetCp);
-                string encLabel = targetCp == 936 ? "gbk" : $"cp{targetCp}";
-                return (bytes, cpEnc.GetString(bytes), encLabel, cpEnc);
-            }
-            catch
-            {
-                return (bytes, Encoding.Latin1.GetString(bytes), "latin1", Encoding.Latin1);
-            }
+            var (cpEnc, encLabel) = ResolveLegacyFallbackEncoding(bytes.AsSpan(0, Math.Min(bytes.Length, 8192)));
+            return (bytes, cpEnc.GetString(bytes), encLabel, cpEnc);
         }
     }
 

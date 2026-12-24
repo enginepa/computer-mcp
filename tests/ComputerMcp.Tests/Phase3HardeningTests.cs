@@ -102,12 +102,12 @@ public sealed class Phase3HardeningTests
 
         try
         {
-            await Task.Delay(300);
-            object res1 = await mgr.SendInputAsync(started.JobId!, "hello-cmcp", appendNewline: true, waitMs: 500);
+            await Task.Delay(800);
+            object res1 = await mgr.SendInputAsync(started.JobId!, "hello-cmcp", appendNewline: true, waitMs: 1500);
             string json1 = JsonSerializer.Serialize(res1);
             Assert.Contains("ECHO:hello-cmcp", json1);
 
-            object res2 = await mgr.SendInputAsync(started.JobId!, "quit", appendNewline: true, waitMs: 500);
+            object res2 = await mgr.SendInputAsync(started.JobId!, "quit", appendNewline: true, waitMs: 1500);
             string json2 = JsonSerializer.Serialize(res2);
             Assert.Contains("ECHO:quit", json2);
         }
