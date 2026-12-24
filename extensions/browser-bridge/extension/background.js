@@ -38,7 +38,117 @@ const MUTATING_ACTIONS = new Set([
 ]);
 
 const AI_TAB_GROUP_TITLE = "ComputerMcp";
+const DIALOG_BLOCKED_CODE = "DIALOG_BLOCKED";
+const DIALOG_BLOCKED_HINT =
+  "A native modal alert/confirm/prompt dialog or main-thread block may be holding the tab. Dismiss the dialog manually or retry with dialogPolicy ('auto_accept' or 'auto_dismiss').";
+const VALID_DIALOG_POLICIES = new Set(["auto_accept", "auto_dismiss", "passthrough"]);
 let aiTabGroupId = null;
+const aiTabIds = new Set();
+
+function createDialogBlockedError(action, timeoutMs, tabId) {
+  const err = new Error(
+    `[${DIALOG_BLOCKED_CODE}] Tab ${tabId ?? "unknown"} timed out after ${timeoutMs}ms during '${action}'. ${DIALOG_BLOCKED_HINT}`
+  );
+  err.code = DIALOG_BLOCKED_CODE;
+  err.hint = DIALOG_BLOCKED_HINT;
+  return err;
+}
+
+function withTimeout(promise, timeoutMs, onTimeoutError) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(onTimeoutError());
+    }, timeoutMs);
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+// Executed inside the page MAIN world via chrome.scripting.executeScript
+function installMainWorldDialogHook(policy) {
+  const maxLog = 20;
+  if (!Array.isArray(window.__cmcpDialogLog)) {
+    window.__cmcpDialogLog = [];
+  }
+  const logEntry = (entry) => {
+    window.__cmcpDialogLog.push({ ...entry, ts: Date.now() });
+    if (window.__cmcpDialogLog.length > maxLog) {
+      window.__cmcpDialogLog.splice(0, window.__cmcpDialogLog.length - maxLog);
+    }
+  };
+  window.__cmcpDialogPolicy = policy;
+  if (!window.__cmcpOrigDialogs) {
+    window.__cmcpOrigDialogs = {
+      alert: typeof window.alert === "function" ? window.alert.bind(window) : null,
+      confirm: typeof window.confirm === "function" ? window.confirm.bind(window) : null,
+      prompt: typeof window.prompt === "function" ? window.prompt.bind(window) : null
+    };
+  }
+  if (!window.__cmcpDialogHookInstalled) {
+    window.__cmcpDialogHookInstalled = true;
+    window.alert = function (message) {
+      const p = window.__cmcpDialogPolicy || "passthrough";
+      const msgStr = message === undefined ? "" : String(message);
+      if (p === "passthrough" && window.__cmcpOrigDialogs.alert) {
+        logEntry({ type: "alert", message: msgStr, policy: p, result: "passthrough" });
+        return window.__cmcpOrigDialogs.alert(message);
+      }
+      logEntry({ type: "alert", message: msgStr, policy: p, result: undefined });
+      return undefined;
+    };
+    window.confirm = function (message) {
+      const p = window.__cmcpDialogPolicy || "passthrough";
+      const msgStr = message === undefined ? "" : String(message);
+      if (p === "passthrough" && window.__cmcpOrigDialogs.confirm) {
+        const res = window.__cmcpOrigDialogs.confirm(message);
+        logEntry({ type: "confirm", message: msgStr, policy: p, result: Boolean(res) });
+        return res;
+      }
+      const result = p === "auto_accept";
+      logEntry({ type: "confirm", message: msgStr, policy: p, result });
+      return result;
+    };
+    window.prompt = function (message, defaultValue) {
+      const p = window.__cmcpDialogPolicy || "passthrough";
+      const msgStr = message === undefined ? "" : String(message);
+      const defStr = defaultValue === undefined ? "" : String(defaultValue);
+      if (p === "passthrough" && window.__cmcpOrigDialogs.prompt) {
+        const res = window.__cmcpOrigDialogs.prompt(message, defaultValue);
+        logEntry({ type: "prompt", message: msgStr, defaultValue: defStr, policy: p, result: res });
+        return res;
+      }
+      const result = p === "auto_accept" ? defStr : null;
+      logEntry({ type: "prompt", message: msgStr, defaultValue: defStr, policy: p, result });
+      return result;
+    };
+  }
+  return { installed: true, policy: window.__cmcpDialogPolicy, logCount: window.__cmcpDialogLog.length };
+}
+
+async function maybeInstallDialogHook(tabId, policy) {
+  if (!policy || !VALID_DIALOG_POLICIES.has(policy)) return;
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    func: installMainWorldDialogHook,
+    args: [policy]
+  });
+}
 
 async function loadConfig() {
   const stored = await chrome.storage.local.get(["port", "token", "enabled", "readOnly", "denylist"]);
@@ -233,14 +343,15 @@ function connect() {
           const data = await dispatchCommand(msg.action, msg.params || {});
           socket.send(JSON.stringify({ type: "result", id: msg.id, ok: true, data }));
         } catch (err) {
-          socket.send(
-            JSON.stringify({
-              type: "result",
-              id: msg.id,
-              ok: false,
-              error: String(err?.message || err)
-            })
-          );
+          const payload = {
+            type: "result",
+            id: msg.id,
+            ok: false,
+            error: String(err?.message || err)
+          };
+          if (err?.code) payload.code = String(err.code);
+          if (err?.hint) payload.hint = String(err.hint);
+          socket.send(JSON.stringify(payload));
         }
       }
     };
@@ -330,24 +441,87 @@ async function ensureContentScript(tabId) {
   });
 }
 
-async function runInContent(tabId, action, params) {
+async function runInContent(tabId, action, params = {}) {
   const tab = await resolveTab(tabId);
   if (isDeniedUrl(tab.url)) {
     throw new Error(`目标页面受保护或在敏感站点黑名单中，已拒绝操作: ${tab.url}`);
   }
-  await ensureContentScript(tab.id);
-  const res = await chrome.tabs.sendMessage(tab.id, {
-    __cmcp: true,
-    action,
-    params
-  });
-  if (!res || !res.ok) {
-    throw new Error(res?.error || `页面执行失败: ${action}`);
+  const contentTimeoutMs =
+    action === "wait_for"
+      ? Math.min(Math.max((Number(params?.timeoutMs) || 10000) + 2000, 1500), 37000)
+      : Math.min(Math.max(Number(params?.timeoutMs) || 12000, 500), 35000);
+  const timeoutSentinel = new Error(`__CMCP_CONTENT_TIMEOUT__:${action}:${contentTimeoutMs}`);
+  timeoutSentinel.isContentTimeout = true;
+
+  try {
+    if (params?.dialogPolicy) {
+      await withTimeout(maybeInstallDialogHook(tab.id, params.dialogPolicy), contentTimeoutMs, () => timeoutSentinel);
+    }
+    await withTimeout(ensureContentScript(tab.id), contentTimeoutMs, () => timeoutSentinel);
+    const res = await withTimeout(
+      chrome.tabs.sendMessage(tab.id, {
+        __cmcp: true,
+        action,
+        params
+      }),
+      contentTimeoutMs,
+      () => timeoutSentinel
+    );
+    if (!res || !res.ok) {
+      throw new Error(res?.error || `页面执行失败: ${action}`);
+    }
+    return {
+      tabId: tab.id,
+      ...res.data
+    };
+  } catch (err) {
+    if (err && err.isContentTimeout) {
+      let tabAlive = false;
+      try {
+        const stillOpen = await chrome.tabs.get(tab.id);
+        tabAlive = Boolean(stillOpen);
+      } catch {
+        tabAlive = false;
+      }
+      if (tabAlive) {
+        throw createDialogBlockedError(action, contentTimeoutMs, tab.id);
+      }
+      throw new Error(`标签页 ${tab.id} 在执行 '${action}' 期间已关闭 (${contentTimeoutMs}ms)`);
+    }
+    throw err;
   }
-  return {
-    tabId: tab.id,
-    ...res.data
-  };
+}
+
+async function resolveAiTabGroupIds() {
+  const groupIds = new Set();
+  if (aiTabGroupId !== null && chrome.tabGroups?.get) {
+    try {
+      const existing = await chrome.tabGroups.get(aiTabGroupId);
+      if (existing && existing.id !== undefined) {
+        groupIds.add(existing.id);
+      } else {
+        aiTabGroupId = null;
+      }
+    } catch {
+      aiTabGroupId = null;
+    }
+  }
+  if (chrome.tabGroups?.query) {
+    try {
+      const groups = await chrome.tabGroups.query({ title: AI_TAB_GROUP_TITLE });
+      if (Array.isArray(groups)) {
+        for (const g of groups) {
+          if (g && g.id !== undefined) {
+            groupIds.add(g.id);
+            if (aiTabGroupId === null) aiTabGroupId = g.id;
+          }
+        }
+      }
+    } catch {
+      // ignore if tabGroups query unavailable
+    }
+  }
+  return groupIds;
 }
 
 async function attachToAiTabGroup(tabId, windowId) {
@@ -390,19 +564,69 @@ async function dispatchCommand(action, params) {
   }
   switch (action) {
     case "list_tabs": {
+      const includeAllTabs = Boolean(params.includeAllTabs);
       const query = params.currentWindowOnly ? { lastFocusedWindow: true } : {};
-      const tabs = await chrome.tabs.query(query);
+      const allTabs = await chrome.tabs.query(query);
+      const totalTabs = allTabs.length;
+      const mapTab = (t) => ({
+        tabId: t.id,
+        windowId: t.windowId,
+        groupId: typeof t.groupId === "number" ? t.groupId : -1,
+        active: Boolean(t.active),
+        title: t.title || "",
+        url: t.url || "",
+        status: t.status || "",
+        denied: isDeniedUrl(t.url || "")
+      });
+
+      if (includeAllTabs) {
+        return {
+          count: allTabs.length,
+          totalTabs,
+          filtered: false,
+          aiTabGroupId,
+          tabs: allTabs.map(mapTab)
+        };
+      }
+
+      const aiGroupIds = await resolveAiTabGroupIds();
+      const hasAiScope = aiGroupIds.size > 0 || aiTabIds.size > 0;
+      if (!hasAiScope) {
+        return {
+          count: 0,
+          totalTabs,
+          filtered: true,
+          aiTabGroupId: null,
+          hint: "No AI tab group active; pass includeAllTabs=true or open_tab to create one",
+          tabs: []
+        };
+      }
+
+      const scopedTabs = allTabs.filter((t) => {
+        if (typeof t.groupId === "number" && t.groupId !== -1 && aiGroupIds.has(t.groupId)) {
+          return true;
+        }
+        return aiTabIds.has(t.id);
+      });
+
+      if (scopedTabs.length === 0 && aiGroupIds.size === 0) {
+        aiTabIds.clear();
+        return {
+          count: 0,
+          totalTabs,
+          filtered: true,
+          aiTabGroupId: null,
+          hint: "No AI tab group active; pass includeAllTabs=true or open_tab to create one",
+          tabs: []
+        };
+      }
+
       return {
-        count: tabs.length,
-        tabs: tabs.map((t) => ({
-          tabId: t.id,
-          windowId: t.windowId,
-          active: Boolean(t.active),
-          title: t.title || "",
-          url: t.url || "",
-          status: t.status || "",
-          denied: isDeniedUrl(t.url || "")
-        }))
+        count: scopedTabs.length,
+        totalTabs,
+        filtered: true,
+        aiTabGroupId: aiTabGroupId ?? (aiGroupIds.size > 0 ? [...aiGroupIds][0] : null),
+        tabs: scopedTabs.map(mapTab)
       };
     }
 
@@ -416,6 +640,7 @@ async function dispatchCommand(action, params) {
       });
       let tabGroupId = null;
       if (params.useAiTabGroup !== false) {
+        aiTabIds.add(tab.id);
         tabGroupId = await attachToAiTabGroup(tab.id, tab.windowId);
       }
       if (params.waitUntilLoad !== false) {
@@ -446,8 +671,10 @@ async function dispatchCommand(action, params) {
     }
 
     case "close_tab": {
-      await chrome.tabs.remove(Number(params.tabId));
-      return { closed: true, tabId: Number(params.tabId) };
+      const targetId = Number(params.tabId);
+      await chrome.tabs.remove(targetId);
+      aiTabIds.delete(targetId);
+      return { closed: true, tabId: targetId };
     }
 
     case "get_dom_snapshot":
@@ -516,6 +743,10 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       connect();
     }
   }
+});
+
+chrome.tabs?.onRemoved?.addListener?.((tabId) => {
+  aiTabIds.delete(tabId);
 });
 
 chrome.runtime.onStartup.addListener(async () => {

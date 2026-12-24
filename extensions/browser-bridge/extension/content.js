@@ -92,8 +92,39 @@
     return true;
   }
 
-  function isClippedByAncestor(el, rect) {
-    let cur = el.parentElement || (el.getRootNode() instanceof ShadowRoot ? el.getRootNode().host : null);
+  function isPasswordField(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag !== "INPUT" && tag !== "TEXTAREA") return false;
+    const type = String(el.getAttribute?.("type") || el.type || "").trim().toLowerCase();
+    if (tag === "INPUT" && type === "password") return true;
+    const autocomplete = String(el.getAttribute?.("autocomplete") || "").trim().toLowerCase();
+    if (autocomplete.includes("current-password") || autocomplete.includes("new-password") || autocomplete.includes("password")) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasScrollableAncestor(el) {
+    let cur = el.parentElement || (typeof ShadowRoot !== "undefined" && el.getRootNode?.() instanceof ShadowRoot ? el.getRootNode().host : null);
+    let depth = 0;
+    while (cur && cur !== document.documentElement && cur !== document.body && depth < 25) {
+      depth++;
+      const style = window.getComputedStyle(cur);
+      if (style) {
+        const ovx = style.overflowX;
+        const ovy = style.overflowY;
+        if (ovx === "auto" || ovx === "scroll" || ovy === "auto" || ovy === "scroll") {
+          return true;
+        }
+      }
+      cur = cur.parentElement || (typeof ShadowRoot !== "undefined" && cur.getRootNode?.() instanceof ShadowRoot ? cur.getRootNode().host : null);
+    }
+    return false;
+  }
+
+  function isClippedByAncestor(el, rect, includeViewportOnly = false) {
+    let cur = el.parentElement || (typeof ShadowRoot !== "undefined" && el.getRootNode?.() instanceof ShadowRoot ? el.getRootNode().host : null);
     let left = rect.left;
     let right = rect.right;
     let top = rect.top;
@@ -106,31 +137,37 @@
         if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
           return true;
         }
-        if (cur.hasAttribute("inert")) return true;
+        if (cur.hasAttribute?.("inert")) return true;
         const ovx = style.overflowX;
         const ovy = style.overflowY;
         if (ovx === "hidden" || ovx === "clip" || ovy === "hidden" || ovy === "clip") {
           const cr = cur.getBoundingClientRect();
-          left = Math.max(left, cr.left);
-          right = Math.min(right, cr.right);
-          top = Math.max(top, cr.top);
-          bottom = Math.min(bottom, cr.bottom);
-          if (right - left < 3 || bottom - top < 3) return true;
+          // Always reject collapsed / sr-only hidden wrappers even when scanning off-viewport elements
+          if (cr.width < 3 || cr.height < 3) return true;
+          // Only apply viewport/scroll-container clipping intersection when includeViewportOnly is true
+          if (includeViewportOnly) {
+            left = Math.max(left, cr.left);
+            right = Math.min(right, cr.right);
+            top = Math.max(top, cr.top);
+            bottom = Math.min(bottom, cr.bottom);
+            if (right - left < 3 || bottom - top < 3) return true;
+          }
         }
         const clipPath = style.clipPath;
         if (clipPath && (clipPath.includes("inset(50%") || clipPath.includes("inset(100%") || clipPath === "circle(0px)" || clipPath === "polygon(0px 0px)")) {
           return true;
         }
       }
-      cur = cur.parentElement || (cur.getRootNode() instanceof ShadowRoot ? cur.getRootNode().host : null);
+      cur = cur.parentElement || (typeof ShadowRoot !== "undefined" && cur.getRootNode?.() instanceof ShadowRoot ? cur.getRootNode().host : null);
     }
     return false;
   }
 
   // 5-layer anti-honeypot visibility & occlusion funnel
-  function isElementVisible(el) {
+  function isElementVisible(el, options = {}) {
     if (!el || !el.isConnected) return false;
-    if (el.hasAttribute("inert")) return false;
+    if (el.hasAttribute?.("inert")) return false;
+    const includeViewportOnly = Boolean(options.includeViewportOnly);
 
     // Layer 1: Native Chromium checkVisibility (handles display, visibility, ancestor opacity, content-visibility)
     if (typeof el.checkVisibility === "function") {
@@ -148,7 +185,8 @@
     if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
       return false;
     }
-    if (style.pointerEvents === "none") return false;
+    const isDisabledControl = Boolean(el.disabled) || el.getAttribute?.("aria-disabled") === "true";
+    if (style.pointerEvents === "none" && !isDisabledControl) return false;
     const clip = style.clip;
     if (clip && (clip === "rect(0px, 0px, 0px, 0px)" || clip === "rect(1px, 1px, 1px, 1px)")) return false;
     const clipPath = style.clipPath;
@@ -157,9 +195,11 @@
     // Layer 2: Minimum effective size & off-document negative-coordinate trap (-9999px honeypots)
     const rect = el.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 4) return false;
-    const docRight = rect.right + window.scrollX;
-    const docBottom = rect.bottom + window.scrollY;
-    if (docRight <= 2 || docBottom <= 2) return false;
+    const docRight = rect.right + (window.scrollX || 0);
+    const docBottom = rect.bottom + (window.scrollY || 0);
+    const inScrollContainer = !includeViewportOnly && hasScrollableAncestor(el);
+    if (!inScrollContainer && (docRight <= 2 || docBottom <= 2)) return false;
+    if (inScrollContainer && (rect.left < -5000 || rect.top < -5000)) return false;
 
     // Layer 3: Anti-honeypot semantic shield on form inputs
     const tag = el.tagName;
@@ -171,12 +211,37 @@
     }
 
     // Layer 4: Ancestor overflow/clip-path intersection check
-    if (isClippedByAncestor(el, rect)) return false;
+    if (isClippedByAncestor(el, rect, includeViewportOnly)) return false;
 
-    // Layer 5: Viewport hit-test occlusion check (blocks z-index:-1 / covered honeypots & modal-covered forms)
-    if (isOccludedInViewport(el, rect)) return false;
+    // Layer 5: Viewport hit-test occlusion check (only when includeViewportOnly is enabled)
+    if (includeViewportOnly && isOccludedInViewport(el, rect)) return false;
 
     return true;
+  }
+
+  const INTERACTIVE_ANCESTOR_SELECTOR =
+    "a, button, [role='button'], [role='link'], [role='option'], [role='menuitem'], [role='tab'], [data-action], [aria-disabled], summary, label";
+  const NESTED_INTERACTIVE_SELECTOR =
+    "a, button, input, textarea, select, [role='button'], [role='link'], [data-action]";
+
+  function hasInteractiveCursorAncestor(el) {
+    let cur = el.parentElement;
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 6) {
+      depth++;
+      const ps = window.getComputedStyle(cur);
+      if (ps && ps.cursor === "pointer" && cur.childElementCount <= 12) {
+        if (!cur.querySelector?.(NESTED_INTERACTIVE_SELECTOR)) {
+          const pTxt = normalizeText(
+            cur.innerText || cur.textContent || cur.getAttribute?.("aria-label") || cur.getAttribute?.("title") || "",
+            60
+          );
+          if (pTxt.length > 0) return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
   function isInteractive(el) {
@@ -192,13 +257,31 @@
     const tabIndex = el.getAttribute("tabindex");
     if (tabIndex !== null && tabIndex !== "-1") return true;
     if (typeof el.onclick === "function" || el.hasAttribute("onclick")) return true;
+    if (el.hasAttribute("data-action")) {
+      if (el.parentElement?.closest?.(INTERACTIVE_ANCESTOR_SELECTOR)) return false;
+      return true;
+    }
+    if ((tag === "DIV" || tag === "SPAN") && el.hasAttribute("aria-disabled")) {
+      if (el.parentElement?.closest?.(INTERACTIVE_ANCESTOR_SELECTOR)) return false;
+      return true;
+    }
     const style = window.getComputedStyle(el);
-    if (style && style.cursor === "pointer" && el.childElementCount <= 3) {
+    if (style && style.cursor === "pointer" && el.childElementCount <= 12) {
       // Avoid duplicating inner <span>/<mark>/<div> that merely inherit cursor:pointer from an interactive ancestor
-      if (el.parentElement?.closest("a, button, [role='button'], [role='link'], [role='option'], [role='menuitem'], [role='tab'], summary, label")) {
+      if (el.parentElement?.closest?.(INTERACTIVE_ANCESTOR_SELECTOR)) {
         return false;
       }
-      const txt = normalizeText(el.innerText || el.textContent || "", 60);
+      if (hasInteractiveCursorAncestor(el)) {
+        return false;
+      }
+      // Avoid matching a broad clickable container that already wraps a real interactive control
+      if (el.querySelector?.(NESTED_INTERACTIVE_SELECTOR)) {
+        return false;
+      }
+      const txt = normalizeText(
+        el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || "",
+        60
+      );
       if (txt.length > 0) return true;
     }
     return false;
@@ -348,7 +431,7 @@
         const tag = node.tagName;
         if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
 
-        if (isInteractive(node) && isElementVisible(node)) {
+        if (isInteractive(node) && isElementVisible(node, { includeViewportOnly })) {
           const rect = node.getBoundingClientRect();
           const inViewport = rect.bottom >= -50 && rect.top <= vh + 50 && rect.right >= -50 && rect.left <= vw + 50;
           if (!includeViewportOnly || inViewport) {
@@ -361,6 +444,7 @@
 
             const role = node.getAttribute("role");
             const type = node.getAttribute("type");
+            const typeLower = (type || "").toLowerCase();
             const tagDesc = type ? `${tag.toLowerCase()}[${type}]` : role ? `${tag.toLowerCase()}(${role})` : tag.toLowerCase();
             const label = normalizeText(
               node.getAttribute("aria-label") ||
@@ -372,11 +456,15 @@
             const extras = [];
             if (node.id) extras.push(`#${node.id}`);
             if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-              const val = normalizeText(node.value || "", 60);
-              if (val) extras.push(`val="${val}"`);
-              if (type === "checkbox" || type === "radio") extras.push(node.checked ? "checked" : "unchecked");
+              if (isPasswordField(node)) {
+                if (node.value) extras.push('val="[REDACTED]"');
+              } else {
+                const val = normalizeText(node.value || "", 60);
+                if (val) extras.push(`val="${val}"`);
+              }
+              if (typeLower === "checkbox" || typeLower === "radio") extras.push(node.checked ? "checked" : "unchecked");
             }
-            if (node.disabled || node.getAttribute("aria-disabled") === "true") extras.push("disabled");
+            if (node.disabled || node.getAttribute("aria-disabled") === "true") extras.push("[disabled]");
             if (node.getAttribute("aria-expanded") !== null) extras.push(`expanded=${node.getAttribute("aria-expanded")}`);
             if (node.getAttribute("aria-selected") === "true") extras.push("selected");
             if (tag === "A" && node.getAttribute("href")) {
@@ -599,12 +687,18 @@
       }
     }
 
-    return {
+    const isSensitive = Boolean(params.sensitive) || isPasswordField(el);
+    const rawVal = el.isContentEditable ? normalizeText(el.innerText || "", 80) : normalizeText(el.value || "", 80);
+    const result = {
       typed: true,
       tag: el.tagName.toLowerCase(),
-      value: el.isContentEditable ? normalizeText(el.innerText || "", 80) : normalizeText(el.value || "", 80),
+      value: isSensitive ? "[REDACTED]" : rawVal,
       submitted: Boolean(params.submit)
     };
+    if (isSensitive) {
+      result.sensitive = true;
+    }
+    return result;
   }
 
   function selectOption(params = {}) {

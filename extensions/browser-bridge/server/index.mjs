@@ -13,10 +13,82 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 const PORT = Number.parseInt(process.env.BROWSER_BRIDGE_PORT || "18923", 10);
 const HOST = "127.0.0.1";
 const SERVER_INFO = { name: "computer-mcp-browser-bridge", version: "0.1.0" };
+
+const CONTENT_SCRIPT_ACTIONS = new Set([
+  "get_dom_snapshot",
+  "click",
+  "type",
+  "select_option",
+  "press_key",
+  "scroll",
+  "wait_for",
+  "get_text",
+  "eval"
+]);
+
+export const DIALOG_BLOCKED_CODE = "DIALOG_BLOCKED";
+export const DIALOG_BLOCKED_HINT =
+  "A native modal alert/confirm/prompt dialog or main-thread block may be holding the tab. Dismiss the dialog manually or retry with dialogPolicy ('auto_accept' or 'auto_dismiss').";
+
+export function isContentCommandAction(action) {
+  return CONTENT_SCRIPT_ACTIONS.has(String(action || ""));
+}
+
+export function createDialogBlockedError(action, timeoutMs, hint = DIALOG_BLOCKED_HINT) {
+  const err = new Error(
+    `[${DIALOG_BLOCKED_CODE}] Tab command '${action}' timed out after ${timeoutMs}ms. ${hint}`
+  );
+  err.code = DIALOG_BLOCKED_CODE;
+  err.hint = hint;
+  return err;
+}
+
+export function isSensitiveTypeArgs(args = {}) {
+  if (!args || typeof args !== "object") return false;
+  if (args.sensitive === true) return true;
+  const selector = String(args.selector || "").toLowerCase();
+  if (
+    selector.includes("password") ||
+    selector.includes("current-password") ||
+    selector.includes("new-password")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeToolArgsForLog(toolName, args = {}) {
+  if (!args || typeof args !== "object") return args;
+  if (toolName === "type" && isSensitiveTypeArgs(args)) {
+    return { ...args, text: "[REDACTED]", sensitive: true };
+  }
+  return { ...args };
+}
+
+export function maskTypeResult(result, args = {}) {
+  if (!result || typeof result !== "object") return result;
+  if (isSensitiveTypeArgs(args) || result.sensitive === true) {
+    return { ...result, value: "[REDACTED]", sensitive: true };
+  }
+  return result;
+}
+
+export function formatToolError(err) {
+  if (err && err.code === DIALOG_BLOCKED_CODE) {
+    return JSON.stringify({
+      ok: false,
+      code: DIALOG_BLOCKED_CODE,
+      error: String(err.message || err),
+      hint: err.hint || DIALOG_BLOCKED_HINT
+    });
+  }
+  return String(err?.message || err);
+}
 
 function getConfigDir() {
   if (process.env.BROWSER_BRIDGE_DATA_DIR) {
@@ -50,7 +122,8 @@ function loadOrCreateToken() {
   return { token, tokenPath };
 }
 
-const { token: BRIDGE_TOKEN, tokenPath: TOKEN_PATH } = loadOrCreateToken();
+let BRIDGE_TOKEN = "";
+let TOKEN_PATH = "";
 
 function logErr(msg) {
   process.stderr.write(`[browser-bridge] ${msg}\n`);
@@ -203,6 +276,10 @@ function sendExtensionCommand(action, params = {}, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingCommands.delete(id);
+      if (isContentCommandAction(action)) {
+        reject(createDialogBlockedError(action, timeoutMs));
+        return;
+      }
       reject(new Error(`浏览器扩展执行超时 (${timeoutMs}ms): ${action}`));
     }, timeoutMs);
     pendingCommands.set(id, { resolve, reject, timer });
@@ -345,7 +422,10 @@ httpServer.on("upgrade", (req, socket) => {
           if (msg.ok) {
             entry.resolve(msg.data);
           } else {
-            entry.reject(new Error(msg.error || "扩展执行失败"));
+            const err = new Error(msg.error || "扩展执行失败");
+            if (msg.code) err.code = String(msg.code);
+            if (msg.hint) err.hint = String(msg.hint);
+            entry.reject(err);
           }
         }
       },
@@ -361,13 +441,15 @@ httpServer.on("error", (err) => {
   logErr(`HTTP/WS server error on ${HOST}:${PORT}: ${err.message}`);
 });
 
-httpServer.listen(PORT, HOST, () => {
-  logErr(`Listening on ws://${HOST}:${PORT} (token file: ${TOKEN_PATH})`);
-});
+const DIALOG_POLICY_SCHEMA = {
+  type: "string",
+  enum: ["auto_accept", "auto_dismiss", "passthrough"],
+  description: "可选：在 MAIN world 注入原生 alert/confirm/prompt 拦截策略，防止模态弹窗阻塞标签页。"
+};
 
 // ---------- MCP Tool Definitions ----------
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: "browser_status",
     description: "查看非 CDP 浏览器扩展的桥接连接状态、浏览器元信息、端口与 Token 文件路径（不输出明文 Token）。",
@@ -375,11 +457,12 @@ const TOOLS = [
   },
   {
     name: "list_tabs",
-    description: "列出浏览器当前打开的标签页（tabId、title、url、active、status、windowId）。",
+    description: "列出浏览器打开的标签页（默认仅返回 ComputerMcp AI 标签组内的标签页；传 includeAllTabs=true 可查看全部）。",
     inputSchema: {
       type: "object",
       properties: {
-        currentWindowOnly: { type: "boolean", description: "是否仅列出当前焦点窗口的标签页（默认 false）。" }
+        currentWindowOnly: { type: "boolean", description: "是否仅列出当前焦点窗口的标签页（默认 false）。" },
+        includeAllTabs: { type: "boolean", description: "是否包含非 AI 标签组的用户标签页（默认 false，仅返回 ComputerMcp AI 标签组）。" }
       }
     }
   },
@@ -446,7 +529,12 @@ const TOOLS = [
         includeViewportOnly: { type: "boolean", description: "是否仅保留当前视口附近元素（默认 false，保留整个页面可见元素）。" },
         clusterRepeated: { type: "boolean", description: "是否自动折叠 6 个以上同构重复列表项（保留前 3 项 + 末 1 项，默认 true）。" },
         diffFromLast: { type: "boolean", description: "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 增量差异。" },
-        includeTextSummary: { type: "boolean", description: "是否附带页面正文前 1200 字摘要（默认 false）。" }
+        includeTextSummary: { type: "boolean", description: "是否附带页面正文前 1200 字摘要（默认 false）。" },
+        dialogPolicy: {
+          type: "string",
+          enum: ["auto_accept", "auto_dismiss", "passthrough"],
+          description: "可选：在 MAIN world 注入原生 alert/confirm/prompt 拦截策略，防止模态弹窗阻塞标签页。"
+        }
       }
     }
   },
@@ -459,7 +547,12 @@ const TOOLS = [
         tabId: { type: "integer", description: "可选标签页 ID。" },
         ref: { type: "string", description: "get_dom_snapshot 返回的元素短 ID（如 'b3'）。" },
         selector: { type: "string", description: "CSS 选择器（ref 未传时使用，支持 >>> 穿透 Shadow DOM）。" },
-        doubleClick: { type: "boolean", description: "是否双击（默认 false）。" }
+        doubleClick: { type: "boolean", description: "是否双击（默认 false）。" },
+        dialogPolicy: {
+          type: "string",
+          enum: ["auto_accept", "auto_dismiss", "passthrough"],
+          description: "可选：在 MAIN world 注入原生 alert/confirm/prompt 拦截策略，防止模态弹窗阻塞标签页。"
+        }
       }
     }
   },
@@ -474,8 +567,14 @@ const TOOLS = [
         ref: { type: "string", description: "元素短 ID（如 'b5'）。" },
         selector: { type: "string", description: "CSS 选择器（ref 未传时使用）。" },
         text: { type: "string", description: "要输入的文本。" },
+        sensitive: { type: "boolean", description: "是否为敏感输入（如密码、Token、验证码）；为 true 时响应与日志均脱敏为 [REDACTED]。" },
         clearFirst: { type: "boolean", description: "输入前是否清空原有内容（默认 true）。" },
-        submit: { type: "boolean", description: "输入后是否派发 Enter 并尝试提交表单（默认 false）。" }
+        submit: { type: "boolean", description: "输入后是否派发 Enter 并尝试提交表单（默认 false）。" },
+        dialogPolicy: {
+          type: "string",
+          enum: ["auto_accept", "auto_dismiss", "passthrough"],
+          description: "可选：在 MAIN world 注入原生 alert/confirm/prompt 拦截策略，防止模态弹窗阻塞标签页。"
+        }
       }
     }
   },
@@ -489,7 +588,8 @@ const TOOLS = [
         ref: { type: "string", description: "元素短 ID。" },
         selector: { type: "string", description: "CSS 选择器。" },
         value: { type: "string", description: "按 option.value 匹配。" },
-        label: { type: "string", description: "按 option 可见文本匹配。" }
+        label: { type: "string", description: "按 option 可见文本匹配。" },
+        dialogPolicy: DIALOG_POLICY_SCHEMA
       }
     }
   },
@@ -503,7 +603,8 @@ const TOOLS = [
         tabId: { type: "integer", description: "可选标签页 ID。" },
         ref: { type: "string", description: "可选元素短 ID。" },
         selector: { type: "string", description: "可选 CSS 选择器。" },
-        key: { type: "string", description: "KeyboardEvent.key 名称（如 'Enter'、'Escape'、'ArrowDown'）。" }
+        key: { type: "string", description: "KeyboardEvent.key 名称（如 'Enter'、'Escape'、'ArrowDown'）。" },
+        dialogPolicy: DIALOG_POLICY_SCHEMA
       }
     }
   },
@@ -519,7 +620,8 @@ const TOOLS = [
         deltaY: { type: "integer", description: "垂直滚动像素（正数向下、负数向上，默认 600）。" },
         deltaX: { type: "integer", description: "水平滚动像素（默认 0）。" },
         toBottom: { type: "boolean", description: "为 true 时直接滚到底部。" },
-        toTop: { type: "boolean", description: "为 true 时直接滚到顶部。" }
+        toTop: { type: "boolean", description: "为 true 时直接滚到顶部。" },
+        dialogPolicy: DIALOG_POLICY_SCHEMA
       }
     }
   },
@@ -536,7 +638,8 @@ const TOOLS = [
         goneText: { type: "string", description: "等待指定文本消失（如 '加载中...'）。" },
         urlContains: { type: "string", description: "等待 SPA URL 包含指定子串。" },
         idleMs: { type: "integer", description: "等待 DOM 连续无变更的静默毫秒数（如 400）。" },
-        timeoutMs: { type: "integer", description: "最大等待毫秒数（默认 10000，上限 30000）。" }
+        timeoutMs: { type: "integer", description: "最大等待毫秒数（默认 10000，上限 30000）。" },
+        dialogPolicy: DIALOG_POLICY_SCHEMA
       }
     }
   },
@@ -549,7 +652,8 @@ const TOOLS = [
         tabId: { type: "integer", description: "可选标签页 ID。" },
         ref: { type: "string", description: "可选元素短 ID。" },
         selector: { type: "string", description: "可选 CSS 选择器。" },
-        maxChars: { type: "integer", description: "最大返回字符数（默认 6000，最大 30000）。" }
+        maxChars: { type: "integer", description: "最大返回字符数（默认 6000，最大 30000）。" },
+        dialogPolicy: DIALOG_POLICY_SCHEMA
       }
     }
   }
@@ -567,8 +671,16 @@ async function handleToolCall(name, args = {}) {
       browserMeta: activeClient?.meta || null
     };
   }
+  const safeArgsForLog = sanitizeToolArgsForLog(name, args);
+  if (process.env.BROWSER_BRIDGE_DEBUG === "1") {
+    logErr(`tool=${name} args=${JSON.stringify(safeArgsForLog)}`);
+  }
   const timeoutMs = Math.min(Math.max(Number(args.timeoutMs || 15000) + 5000, 10000), 40000);
-  return await sendExtensionCommand(name, args, timeoutMs);
+  const result = await sendExtensionCommand(name, args, timeoutMs);
+  if (name === "type") {
+    return maskTypeResult(result, args);
+  }
+  return result;
 }
 
 // ---------- STDIO JSON-RPC 2.0 Loop ----------
@@ -577,105 +689,121 @@ function writeJsonRpc(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+export function startServer() {
+  const tokenInfo = loadOrCreateToken();
+  BRIDGE_TOKEN = tokenInfo.token;
+  TOKEN_PATH = tokenInfo.tokenPath;
 
-rl.on("line", async (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let req;
-  try {
-    req = JSON.parse(trimmed);
-  } catch {
-    return;
-  }
+  httpServer.listen(PORT, HOST, () => {
+    logErr(`Listening on ws://${HOST}:${PORT} (token file: ${TOKEN_PATH})`);
+  });
 
-  const { id, method, params } = req;
-  if (id === undefined || id === null) {
-    // Notification (e.g. notifications/initialized)
-    return;
-  }
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-  try {
-    if (method === "initialize") {
-      writeJsonRpc({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: params?.protocolVersion || "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: SERVER_INFO
-        }
-      });
+  rl.on("line", async (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let req;
+    try {
+      req = JSON.parse(trimmed);
+    } catch {
       return;
     }
 
-    if (method === "ping") {
-      writeJsonRpc({ jsonrpc: "2.0", id, result: {} });
+    const { id, method, params } = req;
+    if (id === undefined || id === null) {
+      // Notification (e.g. notifications/initialized)
       return;
     }
 
-    if (method === "tools/list") {
-      writeJsonRpc({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
-      return;
-    }
-
-    if (method === "tools/call") {
-      const toolName = params?.name;
-      const toolArgs = params?.arguments || {};
-      const exists = TOOLS.some((t) => t.name === toolName);
-      if (!exists) {
+    try {
+      if (method === "initialize") {
         writeJsonRpc({
           jsonrpc: "2.0",
           id,
           result: {
-            isError: true,
-            content: [{ type: "text", text: `未知工具: ${toolName}` }]
+            protocolVersion: params?.protocolVersion || "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: SERVER_INFO
           }
         });
         return;
       }
-      try {
-        const result = await handleToolCall(toolName, toolArgs);
-        const text = typeof result === "string" ? result : JSON.stringify(result);
-        writeJsonRpc({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text }]
-          }
-        });
-      } catch (err) {
-        writeJsonRpc({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: String(err?.message || err) }]
-          }
-        });
+
+      if (method === "ping") {
+        writeJsonRpc({ jsonrpc: "2.0", id, result: {} });
+        return;
       }
-      return;
+
+      if (method === "tools/list") {
+        writeJsonRpc({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+        return;
+      }
+
+      if (method === "tools/call") {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments || {};
+        const exists = TOOLS.some((t) => t.name === toolName);
+        if (!exists) {
+          writeJsonRpc({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: `未知工具: ${toolName}` }]
+            }
+          });
+          return;
+        }
+        try {
+          const result = await handleToolCall(toolName, toolArgs);
+          const text = typeof result === "string" ? result : JSON.stringify(result);
+          writeJsonRpc({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text }]
+            }
+          });
+        } catch (err) {
+          writeJsonRpc({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: formatToolError(err) }]
+            }
+          });
+        }
+        return;
+      }
+
+      writeJsonRpc({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` }
+      });
+    } catch (err) {
+      writeJsonRpc({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32603, message: String(err?.message || err) }
+      });
     }
+  });
 
-    writeJsonRpc({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` }
-    });
-  } catch (err) {
-    writeJsonRpc({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32603, message: String(err?.message || err) }
-    });
-  }
-});
+  rl.on("close", () => {
+    try {
+      httpServer.close();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  });
+}
 
-rl.on("close", () => {
-  try {
-    httpServer.close();
-  } catch {
-    // ignore
-  }
-  process.exit(0);
-});
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMainModule) {
+  startServer();
+}
