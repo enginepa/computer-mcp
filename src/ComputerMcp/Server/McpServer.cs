@@ -383,6 +383,7 @@ public sealed class McpServer
                     _settings.TrustedWorkspaceRoots);
             }
 
+            using IDisposable fileSessionScope = FileTools.BeginSessionScope(sessionId);
             object payload = name switch
             {
                 "run_cmd" => await HandleRunCmdAsync(args, sessionId, safetyEnabled, attribution),
@@ -1478,7 +1479,7 @@ public sealed class McpServer
                     allowedPaths = new { type = "array", items = new { type = "string" } },
                     verifyCmd = new { type = "string" },
                     tier = new { type = "string", description = "Prefer coding|deep|free" },
-                    channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh-1214", "dsh", "opencode", "claude" } },
+                    channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh", "opencode", "claude" } },
                     model = new { type = "string" },
                     resumeSessionId = new { type = "string" },
                     binding = new { type = "string" },

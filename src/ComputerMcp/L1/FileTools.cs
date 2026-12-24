@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
@@ -20,6 +21,181 @@ public static class FileTools
     }
 
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> FileLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly AsyncLocal<string?> CurrentSessionId = new();
+    private static readonly ConcurrentDictionary<(string SessionId, string FullPath), ReadHashEntry> SessionReadHashes =
+        new(SessionFileKeyComparer.Instance);
+    private const int MaxSessionReadHashes = 4096;
+    private const int TrimTargetSessionReadHashes = 3072;
+    private static readonly object EvictionLock = new();
+    private static long _hashAccessSeq;
+
+    private sealed record ReadHashEntry(string Sha256Hex, long LastAccessSeq);
+
+    private sealed class SessionFileKeyComparer : IEqualityComparer<(string SessionId, string FullPath)>
+    {
+        public static readonly SessionFileKeyComparer Instance = new();
+
+        public bool Equals((string SessionId, string FullPath) x, (string SessionId, string FullPath) y) =>
+            string.Equals(x.SessionId, y.SessionId, StringComparison.Ordinal) &&
+            string.Equals(x.FullPath, y.FullPath, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string SessionId, string FullPath) obj) =>
+            HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(obj.SessionId),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FullPath));
+    }
+
+    private sealed class SessionScope : IDisposable
+    {
+        private readonly string? _previous;
+        private int _disposed;
+
+        public SessionScope(string? previous) => _previous = previous;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                CurrentSessionId.Value = _previous;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Opens an async-local session scope for optimistic read-before-write conflict detection.
+    /// Restores the previous session identifier when disposed.
+    /// </summary>
+    public static IDisposable BeginSessionScope(string? sessionId)
+    {
+        string? previous = CurrentSessionId.Value;
+        CurrentSessionId.Value = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId.Trim();
+        return new SessionScope(previous);
+    }
+
+    /// <summary>
+    /// Clears recorded read hashes for the specified session, or for all sessions when null/whitespace.
+    /// </summary>
+    public static void ClearSessionReadHashes(string? sessionId = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            SessionReadHashes.Clear();
+            return;
+        }
+
+        string target = sessionId.Trim();
+        foreach (var key in SessionReadHashes.Keys)
+        {
+            if (string.Equals(key.SessionId, target, StringComparison.Ordinal))
+            {
+                SessionReadHashes.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private static string? GetActiveSessionId()
+    {
+        string? sessionId = CurrentSessionId.Value;
+        return string.IsNullOrWhiteSpace(sessionId) ? null : sessionId;
+    }
+
+    private static string ComputeSha256Hex(byte[] bytes) =>
+        Convert.ToHexString(SHA256.HashData(bytes));
+
+    private static string ComputeFileSha256HexWithRetry(string fullPath)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+                return Convert.ToHexString(SHA256.HashData(fs));
+            }
+            catch (Exception ex) when (attempt < 8 && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(Math.Min(120, 5 * (1 << Math.Min(attempt, 4))));
+            }
+        }
+    }
+
+    private static void RecordSessionReadHash(string fullPath, string sha256Hex)
+    {
+        string? sessionId = GetActiveSessionId();
+        if (sessionId is null) return;
+
+        long seq = Interlocked.Increment(ref _hashAccessSeq);
+        SessionReadHashes[(sessionId, fullPath)] = new ReadHashEntry(sha256Hex, seq);
+
+        if (SessionReadHashes.Count > MaxSessionReadHashes)
+        {
+            EvictOldestReadHashes();
+        }
+    }
+
+    private static void RecordSessionReadHashFromBytes(string fullPath, byte[] bytes)
+    {
+        if (GetActiveSessionId() is null) return;
+        RecordSessionReadHash(fullPath, ComputeSha256Hex(bytes));
+    }
+
+    private static void EvictOldestReadHashes()
+    {
+        lock (EvictionLock)
+        {
+            if (SessionReadHashes.Count <= MaxSessionReadHashes) return;
+
+            var snapshot = SessionReadHashes.ToArray();
+            int removeCount = snapshot.Length - TrimTargetSessionReadHashes;
+            if (removeCount <= 0) return;
+
+            Array.Sort(snapshot, static (a, b) => a.Value.LastAccessSeq.CompareTo(b.Value.LastAccessSeq));
+            for (int i = 0; i < removeCount; i++)
+            {
+                SessionReadHashes.TryRemove(snapshot[i].Key, out _);
+            }
+        }
+    }
+
+    private static void VerifySessionOptimisticLock(string fullPath, byte[]? knownDiskBytes = null)
+    {
+        string? sessionId = GetActiveSessionId();
+        if (sessionId is null) return;
+
+        if (!SessionReadHashes.TryGetValue((sessionId, fullPath), out ReadHashEntry? recorded))
+        {
+            return;
+        }
+
+        string currentHash;
+        if (knownDiskBytes is not null)
+        {
+            currentHash = ComputeSha256Hex(knownDiskBytes);
+        }
+        else
+        {
+            if (!File.Exists(fullPath)) return;
+            currentHash = ComputeFileSha256HexWithRetry(fullPath);
+        }
+
+        if (!string.Equals(recorded.Sha256Hex, currentHash, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException(
+                $"CONFLICT: File was modified by another session or externally since last read; call read_file before writing. path={fullPath}");
+        }
+    }
+
+    private static byte[] EncodeWithPreamble(string content, Encoding encoding)
+    {
+        byte[] preamble = encoding.GetPreamble();
+        byte[] body = encoding.GetBytes(content);
+        if (preamble.Length == 0) return body;
+
+        byte[] result = new byte[preamble.Length + body.Length];
+        Buffer.BlockCopy(preamble, 0, result, 0, preamble.Length);
+        Buffer.BlockCopy(body, 0, result, preamble.Length, body.Length);
+        return result;
+    }
 
     private static SemaphoreSlim GetFileLock(string fullPath) =>
         FileLocks.GetOrAdd(fullPath, _ => new SemaphoreSlim(1, 1));
@@ -55,6 +231,7 @@ public static class FileTools
         if (ImageMimeTypes.TryGetValue(ext, out string? mime))
         {
             byte[] imgBytes = ReadAllBytesSharedWithRetry(fullPath);
+            RecordSessionReadHashFromBytes(fullPath, imgBytes);
             return new
             {
                 isImage = true,
@@ -73,7 +250,8 @@ public static class FileTools
             return ReadFileStreaming(fullPath, offset, length, lineNumbers);
         }
 
-        var (text, encodingName) = ReadTextSmart(fullPath);
+        var (rawBytes, text, encodingName, _) = ReadTextSmartWithEncodingAndBytes(fullPath);
+        RecordSessionReadHashFromBytes(fullPath, rawBytes);
         string[] lines = text.Replace("\r\n", "\n").Split('\n');
         int totalLines = lines.Length;
 
@@ -132,20 +310,26 @@ public static class FileTools
         if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
 
         SemaphoreSlim fileLock = GetFileLock(fullPath);
+        int bytesWritten;
         fileLock.Wait();
         try
         {
             if (append)
             {
+                bytesWritten = Utf8NoBom.GetByteCount(content);
                 File.AppendAllText(fullPath, content, Utf8NoBom);
             }
             else
             {
+                VerifySessionOptimisticLock(fullPath);
+                byte[] outBytes = Utf8NoBom.GetBytes(content);
+                bytesWritten = outBytes.Length;
                 string tmpPath = fullPath + $".tmp.{Guid.NewGuid():N}";
                 try
                 {
-                    File.WriteAllText(tmpPath, content, Utf8NoBom);
+                    File.WriteAllBytes(tmpPath, outBytes);
                     MoveOverwriteWithRetry(tmpPath, fullPath);
+                    RecordSessionReadHashFromBytes(fullPath, outBytes);
                 }
                 catch
                 {
@@ -164,7 +348,7 @@ public static class FileTools
         {
             path = fullPath,
             mode = append ? "append" : "rewrite",
-            bytesWritten = Utf8NoBom.GetByteCount(content),
+            bytesWritten,
             lines = lineCount,
         };
     }
@@ -219,6 +403,7 @@ public static class FileTools
         public required Encoding WriteEncoding { get; init; }
         public required bool UseCrlf { get; init; }
         public required string Working { get; set; }
+        public byte[]? WrittenBytes { get; set; }
         public int HunksApplied { get; set; }
         public int TotalReplacements { get; set; }
     }
@@ -318,6 +503,7 @@ public static class FileTools
                     }
 
                     var (origBytes, rawText, encName, writeEncoding) = ReadTextSmartWithEncodingAndBytes(fullPath);
+                    VerifySessionOptimisticLock(fullPath, origBytes);
                     state = new PreparedFileState
                     {
                         FullPath = fullPath,
@@ -367,11 +553,13 @@ public static class FileTools
                 foreach (PreparedFileState state in preparedOrder)
                 {
                     string finalContent = state.UseCrlf ? state.Working.Replace("\n", "\r\n") : state.Working;
+                    byte[] finalBytes = EncodeWithPreamble(finalContent, state.WriteEncoding);
                     string tmpPath = state.FullPath + $".tmp.{Guid.NewGuid():N}";
                     try
                     {
-                        File.WriteAllText(tmpPath, finalContent, state.WriteEncoding);
+                        File.WriteAllBytes(tmpPath, finalBytes);
                         MoveOverwriteWithRetry(tmpPath, state.FullPath);
+                        state.WrittenBytes = finalBytes;
                         writtenStates.Add(state);
                     }
                     catch
@@ -398,6 +586,17 @@ public static class FileTools
                     }
                 }
                 throw;
+            }
+
+            if (GetActiveSessionId() is not null)
+            {
+                foreach (PreparedFileState written in writtenStates)
+                {
+                    if (written.WrittenBytes is not null)
+                    {
+                        RecordSessionReadHashFromBytes(written.FullPath, written.WrittenBytes);
+                    }
+                }
             }
         }
         finally
@@ -762,6 +961,11 @@ public static class FileTools
                 }
 
                 var (content, truncated) = ProcessJobManager.TruncateOutput(sb.ToString().TrimEnd('\n'), 20_000);
+                if (GetActiveSessionId() is not null)
+                {
+                    fs.Position = 0;
+                    RecordSessionReadHash(fullPath, Convert.ToHexString(SHA256.HashData(fs)));
+                }
                 return new
                 {
                     path = fullPath,
