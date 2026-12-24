@@ -53,8 +53,8 @@ public sealed class OAuthStore
     public static readonly TimeSpan AccessTokenTtl = TimeSpan.FromHours(24);
     public static readonly TimeSpan RefreshTokenTtl = TimeSpan.FromDays(90);
 
-    private static readonly Regex Base64UrlChallengeRegex = new(@"^[A-Za-z0-9\-_]{43,128}$", RegexOptions.Compiled);
-    private static readonly Regex PkceVerifierRegex = new(@"^[A-Za-z0-9\-._~]{43,128}$", RegexOptions.Compiled);
+    private static readonly Regex Base64UrlChallengeRegex = new(@"^[A-Za-z0-9\-_]{43,128}\z", RegexOptions.Compiled);
+    private static readonly Regex PkceVerifierRegex = new(@"^[A-Za-z0-9\-._~]{43,128}\z", RegexOptions.Compiled);
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
@@ -120,21 +120,48 @@ public sealed class OAuthStore
     public static bool IsValidRedirectUri(string? rawUri)
     {
         if (string.IsNullOrWhiteSpace(rawUri)) return false;
+        // Reject leading/trailing whitespace, control characters, backslashes (browser authority confusion),
+        // and any '#' fragment (including empty trailing '#', which Uri.Fragment reports as "").
+        if (!string.Equals(rawUri, rawUri.Trim(), StringComparison.Ordinal)) return false;
+        if (rawUri.Contains('\\') || rawUri.Contains('#')) return false;
+        if (rawUri.Any(c => c < 0x20 || c == 0x7F)) return false;
+
+        int schemeSep = rawUri.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSep <= 0) return false;
+        int authStart = schemeSep + 3;
+        int authEnd = rawUri.IndexOfAny(['/', '?'], authStart);
+        string authority = authEnd < 0 ? rawUri[authStart..] : rawUri[authStart..authEnd];
+        // Reject embedded credentials including empty userinfo (e.g. "https://@host/cb"), which Uri.UserInfo omits.
+        if (authority.Contains('@')) return false;
+
         if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? uri)) return false;
-        // OAuth 2.1 / RFC 6749 §3.1.2: forbid fragments and embedded credentials
+        // OAuth 2.1 / RFC 6749 §3.1.2: forbid fragments, embedded credentials, and empty hosts
         if (!string.IsNullOrEmpty(uri.Fragment)) return false;
         if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+        if (string.IsNullOrWhiteSpace(uri.Host)) return false;
 
+        string authorityHost = ExtractAuthorityHost(authority);
         if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) return true;
         if (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
-            (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-             uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-             uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
-             uri.Host.Equals("[::1]", StringComparison.OrdinalIgnoreCase)))
+            (authorityHost.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+             authorityHost.Equals("127.0.0.1", StringComparison.Ordinal) ||
+             authorityHost.Equals("::1", StringComparison.Ordinal) ||
+             authorityHost.Equals("[::1]", StringComparison.Ordinal)))
         {
             return true;
         }
         return false;
+    }
+
+    private static string ExtractAuthorityHost(string authority)
+    {
+        if (authority.StartsWith('['))
+        {
+            int closeBracket = authority.IndexOf(']');
+            return closeBracket > 0 ? authority[..(closeBracket + 1)] : string.Empty;
+        }
+        int colon = authority.IndexOf(':');
+        return colon >= 0 ? authority[..colon] : authority;
     }
 
     public (OAuthClientRecord? Client, string? Error) RegisterClient(string? clientName, List<string> redirectUris)
@@ -162,15 +189,16 @@ public sealed class OAuthStore
 
     public bool ValidateClientRedirect(string? clientId, string? redirectUri)
     {
-        if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(redirectUri)) return false;
+        if (string.IsNullOrWhiteSpace(clientId) || !IsValidRedirectUri(redirectUri)) return false;
         if (!_clients.TryGetValue(clientId, out var client)) return false;
-        return client.RedirectUris.Contains(redirectUri, StringComparer.Ordinal);
+        return client.RedirectUris.Contains(redirectUri!, StringComparer.Ordinal);
     }
 
     public static bool IsValidPkceChallenge(string? challenge, string? method)
     {
         if (string.IsNullOrWhiteSpace(challenge) || !Base64UrlChallengeRegex.IsMatch(challenge)) return false;
-        return string.Equals(method, "S256", StringComparison.OrdinalIgnoreCase);
+        // RFC 7636 §4.3: code_challenge_method is case-sensitive "S256" (reject "plain" and downgrades).
+        return string.Equals(method, "S256", StringComparison.Ordinal);
     }
 
     public static bool IsValidPkceVerifier(string? verifier) =>
@@ -561,15 +589,15 @@ public sealed class OAuthStore
         if (string.IsNullOrWhiteSpace(_stateFilePath)) return;
         try
         {
-            var snapshot = new PersistedOAuthState
-            {
-                Clients = new Dictionary<string, OAuthClientRecord>(_clients, StringComparer.Ordinal),
-                TokensByAccessHash = new Dictionary<string, StoredTokenRecord>(_tokensByAccessHash, StringComparer.Ordinal),
-                RefreshHashToAccessHash = new Dictionary<string, string>(_refreshHashToAccessHash, StringComparer.Ordinal),
-            };
-            string json = JsonSerializer.Serialize(snapshot, JsonOpts);
             lock (_persistLock)
             {
+                var snapshot = new PersistedOAuthState
+                {
+                    Clients = new Dictionary<string, OAuthClientRecord>(_clients, StringComparer.Ordinal),
+                    TokensByAccessHash = new Dictionary<string, StoredTokenRecord>(_tokensByAccessHash, StringComparer.Ordinal),
+                    RefreshHashToAccessHash = new Dictionary<string, string>(_refreshHashToAccessHash, StringComparer.Ordinal),
+                };
+                string json = JsonSerializer.Serialize(snapshot, JsonOpts);
                 string tmp = _stateFilePath + ".tmp";
                 File.WriteAllText(tmp, json, Utf8NoBom);
                 File.Move(tmp, _stateFilePath, overwrite: true);

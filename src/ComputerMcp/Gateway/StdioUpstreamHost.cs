@@ -18,23 +18,31 @@ public enum UpstreamState
 public sealed class StdioUpstreamHost : IMcpUpstream
 {
     private const int MaxResponseChars = 24_000;
+    private const int MaxStderrLineChars = 2_048;
+
+    private static readonly string[] SensitiveEnvKeyFragments =
+    [
+        "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "AUTH", "COOKIE", "CREDENTIAL",
+    ];
 
     private readonly ExternalRouteConfig _config;
     private readonly AuditLogger _auditLogger;
     private readonly SemaphoreSlim _startLock = new(1, 1);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonObject>> _pending = new();
+    private readonly string[] _sensitiveEnvValues;
 
     private Process? _process;
     private long _nextId = 1;
-    private bool _disposed;
-    private string? _lastError;
+    private volatile bool _disposed;
+    private volatile string? _lastError;
     private DateTimeOffset? _lastActivityUtc;
 
     public StdioUpstreamHost(ExternalRouteConfig config, AuditLogger auditLogger)
     {
         _config = config;
         _auditLogger = auditLogger;
+        _sensitiveEnvValues = CollectSensitiveEnvValues(config.Env);
     }
 
     public string Id => _config.Id;
@@ -46,12 +54,30 @@ public sealed class StdioUpstreamHost : IMcpUpstream
 
     public async Task EnsureStartedAsync(CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (State == UpstreamState.Connected && _process is { HasExited: false }) return;
 
         await _startLock.WaitAsync(ct);
+        Process? startedProc = null;
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (State == UpstreamState.Connected && _process is { HasExited: false }) return;
+            if (string.IsNullOrWhiteSpace(_config.Command))
+            {
+                State = UpstreamState.Offline;
+                _lastError = "Upstream command is empty.";
+                throw new InvalidOperationException(_lastError);
+            }
+
+            // Clean up any stale/dead previous process before spawning a replacement.
+            Process? stale = Interlocked.Exchange(ref _process, null);
+            if (stale is not null)
+            {
+                TerminateAndDisposeProcess(stale);
+                FailAllPending(new IOException($"Upstream [{Id}] restarted."));
+            }
+
             State = UpstreamState.Starting;
 
             var psi = new ProcessStartInfo
@@ -81,6 +107,12 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             {
                 psi.Environment.Remove(secretKey);
             }
+            foreach (string key in psi.Environment.Keys
+                .Where(k => k.StartsWith("COMPUTER_MCP_NOTIFY_", StringComparison.OrdinalIgnoreCase))
+                .ToList())
+            {
+                psi.Environment.Remove(key);
+            }
 
             // Properly forward configured env vars to child process
             if (_config.Env is not null)
@@ -94,23 +126,20 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             proc.Exited += (_, _) =>
             {
+                if (!ReferenceEquals(_process, proc)) return;
                 State = _disposed ? UpstreamState.Stopped : UpstreamState.Offline;
-                foreach (var kv in _pending)
-                {
-                    if (_pending.TryRemove(kv.Key, out var tcs))
-                    {
-                        tcs.TrySetException(new IOException($"Upstream [{Id}] exited unexpectedly."));
-                    }
-                }
+                FailAllPending(new IOException($"Upstream [{Id}] exited unexpectedly."));
             };
 
             if (!proc.Start())
             {
+                proc.Dispose();
                 State = UpstreamState.Offline;
-                _lastError = $"Failed to start process: {_config.Command}";
+                _lastError = $"Failed to start process: {SanitizeText(_config.Command)}";
                 throw new InvalidOperationException(_lastError);
             }
 
+            startedProc = proc;
             _process = proc;
             _ = Task.Run(() => ReadStdoutLoopAsync(proc));
             _ = Task.Run(() => ReadStderrLoopAsync(proc));
@@ -130,13 +159,27 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             await SendInternalAsync(initReq, timeoutMs: 20_000, ct);
             await SendNotificationAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/initialized", ["params"] = new JsonObject() }, ct);
 
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(StdioUpstreamHost));
+            }
+
             State = UpstreamState.Connected;
             _lastError = null;
         }
         catch (Exception ex)
         {
-            State = UpstreamState.Offline;
-            _lastError = ex.Message;
+            if (startedProc is not null)
+            {
+                if (ReferenceEquals(_process, startedProc))
+                {
+                    Interlocked.CompareExchange(ref _process, null, startedProc);
+                }
+                TerminateAndDisposeProcess(startedProc);
+                FailAllPending(new IOException($"Upstream [{Id}] startup failed."));
+            }
+            State = _disposed ? UpstreamState.Stopped : UpstreamState.Offline;
+            _lastError = SanitizeText(ex.Message);
             throw;
         }
         finally
@@ -213,17 +256,18 @@ public sealed class StdioUpstreamHost : IMcpUpstream
         }
         catch (Exception ex)
         {
-            _lastError = ex.Message;
+            string safeErr = SanitizeText(ex.Message);
+            _lastError = safeErr;
             if (isToolCall)
             {
                 sw.Stop();
-                _auditLogger.LogDone(toolName, toolArgs, sw.ElapsedMilliseconds, ok: false, tier: Id, error: ex.Message, originOverride: "remote");
+                _auditLogger.LogDone(toolName, toolArgs, sw.ElapsedMilliseconds, ok: false, tier: Id, error: safeErr, originOverride: "remote");
             }
             return new JsonObject
             {
                 ["jsonrpc"] = "2.0",
                 ["id"] = clientId!.DeepClone(),
-                ["error"] = new JsonObject { ["code"] = -32000, ["message"] = $"Upstream [{Id}] error: {ex.Message}" }
+                ["error"] = new JsonObject { ["code"] = -32000, ["message"] = $"Upstream [{Id}] error: {safeErr}" }
             };
         }
     }
@@ -305,6 +349,14 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             }
         }
         catch { }
+        finally
+        {
+            if (ReferenceEquals(_process, proc))
+            {
+                State = _disposed ? UpstreamState.Stopped : UpstreamState.Offline;
+                FailAllPending(new IOException($"Upstream [{Id}] stdout stream closed."));
+            }
+        }
     }
 
     private async Task ReadStderrLoopAsync(Process proc)
@@ -316,7 +368,12 @@ public sealed class StdioUpstreamHost : IMcpUpstream
             {
                 if (!string.IsNullOrWhiteSpace(line))
                 {
-                    Console.Error.WriteLine($"[upstream:{Id}] {line}");
+                    string safeLine = SanitizeText(line);
+                    if (safeLine.Length > MaxStderrLineChars)
+                    {
+                        safeLine = safeLine[..MaxStderrLineChars] + "...";
+                    }
+                    Console.Error.WriteLine($"[upstream:{Id}] {safeLine}");
                 }
             }
         }
@@ -369,18 +426,68 @@ public sealed class StdioUpstreamHost : IMcpUpstream
         }
     }
 
+    private string SanitizeText(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        string safe = AuditLogger.RedactSensitiveText(text);
+        foreach (string secret in _sensitiveEnvValues)
+        {
+            safe = safe.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+        }
+        return safe;
+    }
+
+    private static string[] CollectSensitiveEnvValues(Dictionary<string, string>? env)
+    {
+        if (env is null || env.Count == 0) return [];
+        var values = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var kv in env)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Value) || kv.Value.Length < 6) continue;
+            if (SensitiveEnvKeyFragments.Any(f => kv.Key.Contains(f, StringComparison.OrdinalIgnoreCase)))
+            {
+                values.Add(kv.Value);
+            }
+        }
+        return [.. values];
+    }
+
+    private void FailAllPending(Exception ex)
+    {
+        foreach (var kv in _pending)
+        {
+            if (_pending.TryRemove(kv.Key, out var tcs))
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+    }
+
+    private static void TerminateAndDisposeProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+        }
+        catch { }
+        finally
+        {
+            try { proc.Dispose(); } catch { }
+        }
+    }
+
     public void Dispose()
     {
         _disposed = true;
         State = UpstreamState.Stopped;
-        try
+        Process? proc = Interlocked.Exchange(ref _process, null);
+        if (proc is not null)
         {
-            if (_process is { HasExited: false })
-            {
-                _process.Kill(entireProcessTree: true);
-            }
-            _process?.Dispose();
+            TerminateAndDisposeProcess(proc);
         }
-        catch { }
+        FailAllPending(new ObjectDisposedException(nameof(StdioUpstreamHost)));
     }
 }

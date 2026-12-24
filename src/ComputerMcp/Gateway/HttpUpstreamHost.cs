@@ -39,6 +39,8 @@ public sealed class HttpUpstreamHost : IMcpUpstream
         "fd00:ec2::254",
     };
 
+    private static readonly IPAddress AwsIpv6MetadataIp = IPAddress.Parse("fd00:ec2::254");
+
     private readonly ExternalRouteConfig _config;
     private readonly AuditLogger _auditLogger;
     private readonly HttpClient _http;
@@ -90,9 +92,27 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             error = "Upstream URL is empty.";
             return false;
         }
-        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out Uri? parsed))
+        string trimmed = rawUrl.Trim();
+        if (trimmed.Contains('\\') || trimmed.Any(c => c < 0x20 || c == 0x7F))
         {
-            error = $"Invalid upstream URL: '{rawUrl}'.";
+            error = "Upstream URL contains disallowed control characters or backslashes.";
+            return false;
+        }
+        int schemeSep = trimmed.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSep > 0)
+        {
+            int authStart = schemeSep + 3;
+            int authEnd = trimmed.IndexOfAny(['/', '?', '#'], authStart);
+            string authority = authEnd < 0 ? trimmed[authStart..] : trimmed[authStart..authEnd];
+            if (authority.Contains('@'))
+            {
+                error = "Upstream URL must not embed credentials (user:pass@host).";
+                return false;
+            }
+        }
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? parsed))
+        {
+            error = $"Invalid upstream URL: '{AuditLogger.RedactSensitiveText(trimmed)}'.";
             return false;
         }
         if (!parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
@@ -107,7 +127,7 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             return false;
         }
 
-        string host = parsed.Host.Trim('[', ']');
+        string host = parsed.Host.Trim('[', ']').TrimEnd('.');
         if (BlockedMetadataHosts.Contains(host))
         {
             error = $"Blocked cloud metadata upstream host '{host}' (SSRF protection).";
@@ -131,6 +151,12 @@ public sealed class HttpUpstreamHost : IMcpUpstream
                     error = $"Blocked link-local metadata IP '{ip}' (SSRF protection).";
                     return false;
                 }
+            }
+            // Block IPv6 link-local (fe80::/10) and expanded AWS IPv6 metadata address (fd00:ec2::254)
+            if (ip.IsIPv6LinkLocal || ip.Equals(AwsIpv6MetadataIp))
+            {
+                error = $"Blocked cloud metadata IPv6 address '{ip}' (SSRF protection).";
+                return false;
             }
         }
 
@@ -159,6 +185,7 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             _auditLogger.LogStart(toolName, tier: "UPSTREAM_HTTP", arguments: toolArgs);
         }
 
+        string? activeToken = null;
         try
         {
             State = State == UpstreamState.Connected ? UpstreamState.Connected : UpstreamState.Starting;
@@ -168,10 +195,10 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
 
-            string? token = ResolveBearerToken();
-            if (!string.IsNullOrWhiteSpace(token))
+            activeToken = ResolveBearerToken();
+            if (!string.IsNullOrWhiteSpace(activeToken))
             {
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", activeToken);
             }
             if (!string.IsNullOrWhiteSpace(_upstreamSessionId))
             {
@@ -185,11 +212,18 @@ public sealed class HttpUpstreamHost : IMcpUpstream
 
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
 
-            // Explicitly reject redirects so credentials are never leaked to redirect targets.
+            // Explicitly reject redirects (including if an injected handler followed one cross-origin)
+            // so credentials are never leaked to redirect targets.
             int statusCode = (int)resp.StatusCode;
-            if (statusCode is >= 300 and < 400)
+            bool crossOriginRedirect = resp.RequestMessage?.RequestUri is Uri finalUri &&
+                (!string.Equals(upstreamUri!.Scheme, finalUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                 !string.Equals(upstreamUri.Host, finalUri.Host, StringComparison.OrdinalIgnoreCase) ||
+                 upstreamUri.Port != finalUri.Port);
+            if (statusCode is >= 300 and < 400 || crossOriginRedirect)
             {
-                string errText = $"Upstream HTTP redirect ({statusCode}) rejected to prevent SSRF/header leakage.";
+                string errText = crossOriginRedirect && statusCode is < 300 or >= 400
+                    ? "Upstream cross-origin redirect rejected to prevent SSRF/header leakage."
+                    : $"Upstream HTTP redirect ({statusCode}) rejected to prevent SSRF/header leakage.";
                 State = UpstreamState.Offline;
                 _lastError = errText;
                 if (!string.IsNullOrEmpty(toolName))
@@ -222,7 +256,8 @@ public sealed class HttpUpstreamHost : IMcpUpstream
 
             if (!resp.IsSuccessStatusCode)
             {
-                string errText = $"Upstream HTTP {statusCode}: {Truncate(raw, 400)}";
+                string safeBody = SanitizeErrorText(Truncate(raw, 400), activeToken);
+                string errText = $"Upstream HTTP {statusCode}: {safeBody}";
                 State = UpstreamState.Offline;
                 _lastError = errText;
                 if (!string.IsNullOrEmpty(toolName))
@@ -243,7 +278,8 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             JsonObject? parsed = ParseJsonOrSse(raw);
             if (parsed is null)
             {
-                string errText = $"Upstream returned non-JSON payload: {Truncate(raw, 300)}";
+                string safeBody = SanitizeErrorText(Truncate(raw, 300), activeToken);
+                string errText = $"Upstream returned non-JSON payload: {safeBody}";
                 if (!string.IsNullOrEmpty(toolName))
                 {
                     _auditLogger.LogDone(toolName, ok: false, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: errText, arguments: toolArgs);
@@ -256,20 +292,22 @@ public sealed class HttpUpstreamHost : IMcpUpstream
             {
                 bool ok = !parsed.ContainsKey("error") && !(parsed["result"]?["isError"]?.GetValue<bool>() ?? false);
                 string? err = parsed["error"]?["message"]?.GetValue<string>();
-                _auditLogger.LogDone(toolName, ok: ok, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: err, arguments: toolArgs);
+                string? safeErr = err is null ? null : SanitizeErrorText(err, activeToken);
+                _auditLogger.LogDone(toolName, ok: ok, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: safeErr, arguments: toolArgs);
             }
 
             return parsed;
         }
         catch (Exception ex)
         {
+            string safeEx = SanitizeErrorText(ex.Message, activeToken);
             State = UpstreamState.Offline;
-            _lastError = ex.Message;
+            _lastError = safeEx;
             if (!string.IsNullOrEmpty(toolName))
             {
-                _auditLogger.LogDone(toolName, ok: false, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: ex.Message, arguments: toolArgs);
+                _auditLogger.LogDone(toolName, ok: false, elapsedMs: sw.ElapsedMilliseconds, tier: "UPSTREAM_HTTP", error: safeEx, arguments: toolArgs);
             }
-            return hasId ? BuildError(message["id"], -32603, $"HTTP upstream '{Id}' error: {ex.Message}") : null;
+            return hasId ? BuildError(message["id"], -32603, $"HTTP upstream '{Id}' error: {safeEx}") : null;
         }
     }
 
@@ -387,6 +425,17 @@ public sealed class HttpUpstreamHost : IMcpUpstream
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
+
+    private static string SanitizeErrorText(string? text, string? activeToken = null)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        string safe = AuditLogger.RedactSensitiveText(text);
+        if (!string.IsNullOrWhiteSpace(activeToken) && activeToken.Length >= 6)
+        {
+            safe = safe.Replace(activeToken, "[REDACTED]", StringComparison.Ordinal);
+        }
+        return safe;
+    }
 
     private static JsonObject BuildError(JsonNode? id, int code, string message) => new()
     {
