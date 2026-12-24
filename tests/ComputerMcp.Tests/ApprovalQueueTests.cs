@@ -409,6 +409,180 @@ public sealed class ApprovalQueueTests
         }
     }
 
+    [Fact]
+    public async Task ApprovalRefactor_ShortHoldApprovedWithinWindow_ExecutesInSameTurn()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp_apr_sync_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settings = new RuntimeSettings(Path.Combine(tempDir, "settings.json"), persistOnChange: false);
+            settings.ApplyPatch(new RuntimeSettingsPatch
+            {
+                HighRiskConfirmEnabled = true,
+                ApprovalSyncWaitMs = 5_000,
+            });
+            var queue = new ApprovalQueue(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(5));
+            var server = new McpServer(settings: settings, approvalQueue: queue);
+
+            // Start high-risk call; approve out-of-band while short-hold is active
+            Task<JsonObject?> callTask = server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 101,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "run_cmd",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["command"] = "echo HKLM same_turn_ok",
+                        ["shell"] = OperatingSystem.IsWindows() ? "cmd" : "sh",
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-sync-ok");
+
+            ApprovalRecord? rec = null;
+            for (int i = 0; i < 40 && rec is null; i++)
+            {
+                rec = queue.ListAll().FirstOrDefault(r => r.SessionId == "sess-sync-ok");
+                if (rec is null) await Task.Delay(25);
+            }
+            Assert.NotNull(rec);
+            Assert.True(queue.TryDecide(rec!.Id, approve: true, decidedBy: "toast"));
+
+            JsonObject? resp = await callTask;
+            Assert.NotNull(resp);
+            Assert.True(resp!["result"]?["isError"]?.GetValue<bool>() != true, resp.ToJsonString());
+            Assert.Contains("HKLM same_turn_ok", resp.ToJsonString());
+            Assert.Equal(ApprovalStatus.Consumed, queue.GetById(rec.Id)!.Status);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ApprovalRefactor_TimeoutFallbackToJobId_AutoExecutesAndEnforcesPollingGate()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp_apr_defer_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settings = new RuntimeSettings(Path.Combine(tempDir, "settings.json"), persistOnChange: false);
+            settings.ApplyPatch(new RuntimeSettingsPatch
+            {
+                HighRiskConfirmEnabled = true,
+                ApprovalSyncWaitMs = 50,
+            });
+            var queue = new ApprovalQueue(
+                TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(50),
+                approveUrlBuilder: r => $"https://gw.test/ui/approve/{r.Id}?sig={r.Signature}");
+            var server = new McpServer(settings: settings, approvalQueue: queue);
+
+            // 1. Short-hold times out -> returns awaiting_approval + jobId + approveUrl
+            var firstResp = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 201,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "run_cmd",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["command"] = "echo HKLM auto_exec_ok",
+                        ["shell"] = OperatingSystem.IsWindows() ? "cmd" : "sh",
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-defer-1");
+
+            JsonNode? structured = firstResp!["result"]?["structuredContent"];
+            Assert.NotNull(structured);
+            Assert.Equal("awaiting_approval", structured!["status"]!.GetValue<string>());
+            string approvalId = structured["approvalId"]!.GetValue<string>();
+            string jobId = structured["jobId"]!.GetValue<string>();
+            Assert.Equal("job-" + approvalId, jobId);
+            Assert.Contains("/ui/approve/", structured["approveUrl"]!.GetValue<string>());
+
+            // 2. Poll job_ctl(status) while pending: polls 1 & 2 allow wait, poll 3 trips stopPolling hard gate
+            for (int poll = 1; poll <= 3; poll++)
+            {
+                var pollResp = await server.HandleMessageAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = 210 + poll,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = "job_ctl",
+                        ["arguments"] = new JsonObject
+                        {
+                            ["action"] = "status",
+                            ["jobId"] = jobId,
+                        },
+                    },
+                }, sessionId: "sess-defer-1");
+
+                string text = pollResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+                using var doc = JsonDocument.Parse(text);
+                Assert.Equal("awaiting_approval", doc.RootElement.GetProperty("status").GetString());
+                Assert.Equal(poll, doc.RootElement.GetProperty("pollCount").GetInt32());
+                if (poll <= 2)
+                {
+                    Assert.False(doc.RootElement.GetProperty("stopPolling").GetBoolean());
+                }
+                else
+                {
+                    Assert.True(doc.RootElement.GetProperty("stopPolling").GetBoolean());
+                    Assert.Equal("hand_off_approve_url_to_user", doc.RootElement.GetProperty("nextAction").GetString());
+                }
+            }
+
+            // 3. Approve out-of-band -> server auto-executes snapshot without confirmToken retry
+            Assert.True(queue.TryDecide(approvalId, approve: true, decidedBy: "mobile-link"));
+
+            string finalText = "";
+            for (int i = 0; i < 40; i++)
+            {
+                var statusResp = await server.HandleMessageAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = 230 + i,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = "job_ctl",
+                        ["arguments"] = new JsonObject
+                        {
+                            ["action"] = "status",
+                            ["jobId"] = jobId,
+                        },
+                    },
+                }, sessionId: "sess-defer-1");
+                finalText = statusResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+                if (finalText.Contains("HKLM auto_exec_ok", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+
+            Assert.Contains("HKLM auto_exec_ok", finalText);
+            using var finalDoc = JsonDocument.Parse(finalText);
+            Assert.Equal("completed", finalDoc.RootElement.GetProperty("status").GetString());
+            Assert.Equal(0, finalDoc.RootElement.GetProperty("exitCode").GetInt32());
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

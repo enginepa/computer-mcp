@@ -2281,9 +2281,14 @@ public sealed class McpGatewayHost
             }
             bool approve = string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase);
             bool ok = _approvalQueue.TryDecide(id, approve, decidedBy: "mobile-link", signature: sig, requireSignature: true);
+            ApprovalRecord? decidedRec = _approvalQueue.GetById(id);
             string title = ok ? (approve ? "已允许执行（单次有效）" : "已拒绝该操作") : "审批单已失效或已处理";
             string body = ok
-                ? (approve ? $"审批单 {id} 已批准，AI 重试原请求后将单次放行。" : $"审批单 {id} 已拒绝，AI 无法执行该操作。")
+                ? (approve
+                    ? (decidedRec?.HasDeferredExecutor == true
+                        ? $"审批单 {id} 已批准，服务端已自动启动后台任务 {decidedRec.DeferredJobId} 执行。"
+                        : $"审批单 {id} 已批准，AI 重试原请求后将单次放行。")
+                    : $"审批单 {id} 已拒绝，AI 无法执行该操作。")
                 : $"审批单 {id} 当前状态不可再次修改。";
             return Results.Content(RenderApprovalHtml(title, body, null, null, ok ? (approve ? ApprovalStatus.Approved : ApprovalStatus.Denied) : null), "text/html; charset=utf-8");
         });

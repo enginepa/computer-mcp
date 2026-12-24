@@ -435,14 +435,18 @@ public sealed class McpServer
         {
             sw.Stop();
             ApprovalCheckResult apr = aprEx.Result;
+            bool hasDeferredJob = !string.IsNullOrWhiteSpace(apr.JobId);
             var pendingPayload = new
             {
                 status = "awaiting_approval",
                 code = apr.Code ?? "ERR_APPROVAL_REQUIRED",
+                jobId = apr.JobId,
                 approvalId = apr.ApprovalId,
                 approveUrl = apr.ApproveUrl,
                 expiresAt = apr.ExpiresAtUtc?.ToString("O"),
-                hint = $"Approve in /ui/approve then retry with confirmToken=\"approval:{apr.ApprovalId}\"",
+                hint = hasDeferredJob
+                    ? $"Hand approveUrl to the user. Once approved, the server auto-executes jobId=\"{apr.JobId}\" in background (inspect with job_ctl status; do not poll more than twice). Legacy fallback: confirmToken=\"approval:{apr.ApprovalId}\"."
+                    : $"Approve in /ui/approve then retry with confirmToken=\"approval:{apr.ApprovalId}\"",
             };
             JsonObject aprResp = Ok(idNode, new
             {
@@ -618,16 +622,23 @@ public sealed class McpServer
 
         string? cwd = GetString(args, "cwd");
         string effectiveCwd = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd;
-        if (safetyEnabled)
-        {
-            await EnsureHighRiskApprovedAsync("run_cmd", command, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
-        }
-
         string? explicitShell = GetString(args, "shell");
         string shell = string.IsNullOrWhiteSpace(explicitShell) ? _settings.DefaultShell : explicitShell;
         int defaultTimeout = _settings.DefaultRunCmdTimeoutMs > 0 ? _settings.DefaultRunCmdTimeoutMs : ProcessJobManager.DefaultTimeoutMs;
         int timeoutMs = ResolveEffectiveSyncTimeoutMs(args, sessionId, defaultTimeout, isWorker: false);
         bool background = GetBool(args, "background", false);
+
+        if (safetyEnabled)
+        {
+            await EnsureHighRiskApprovedAsync(
+                "run_cmd",
+                command,
+                GetString(args, "confirmToken"),
+                sessionId,
+                effectiveCwd,
+                attribution,
+                deferredExecutor: async () => await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution));
+        }
 
         return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution);
     }
@@ -653,13 +664,20 @@ public sealed class McpServer
     private TimeSpan ResolveApprovalWaitTimeout(string sessionId)
     {
         ClientTimeoutOverride? ov = _settings.MatchClientTimeoutOverride(GetClientName(sessionId));
-        int capMs = ApprovalQueue.DefaultWaitTimeoutMs;
+        int capMs = Math.Clamp(_settings.ApprovalSyncWaitMs, 0, 60_000);
         if (ov?.RunCmdTimeoutMs is int rc && rc > 0) capMs = Math.Min(capMs, rc);
         if (ov?.WorkerTimeoutMs is int wk && wk > 0) capMs = Math.Min(capMs, wk);
         return TimeSpan.FromMilliseconds(capMs);
     }
 
-    private async Task EnsureHighRiskApprovedAsync(string tool, string targetOrCommand, string? confirmToken, string sessionId, string? cwd, CallerAttribution? attribution = null)
+    private async Task EnsureHighRiskApprovedAsync(
+        string tool,
+        string targetOrCommand,
+        string? confirmToken,
+        string sessionId,
+        string? cwd,
+        CallerAttribution? attribution = null,
+        Func<Task<object>>? deferredExecutor = null)
     {
         if (!_settings.HighRiskConfirmEnabled) return;
 
@@ -676,7 +694,8 @@ public sealed class McpServer
                 sessionId,
                 cwd,
                 attribution: attribution,
-                waitTimeoutOverride: ResolveApprovalWaitTimeout(sessionId));
+                waitTimeoutOverride: ResolveApprovalWaitTimeout(sessionId),
+                deferredExecutor: deferredExecutor);
             if (!apr.Allowed)
             {
                 if (string.Equals(apr.Status, "awaiting_approval", StringComparison.OrdinalIgnoreCase))
@@ -709,19 +728,158 @@ public sealed class McpServer
             {
                 throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
             }
+            bool appendNewline = GetBool(args, "appendNewline", true);
+            int waitMs = GetInt(args, "waitMs", 500);
+            int tailLines = GetInt(args, "tailLines", 80);
             if (safetyEnabled)
             {
-                await EnsureHighRiskApprovedAsync("job_ctl:send_input", input, GetString(args, "confirmToken"), sessionId, null, attribution);
+                await EnsureHighRiskApprovedAsync(
+                    "job_ctl:send_input",
+                    input,
+                    GetString(args, "confirmToken"),
+                    sessionId,
+                    null,
+                    attribution,
+                    deferredExecutor: () => _jobManager.SendInputAsync(jobId, input, appendNewline, waitMs, tailLines));
             }
-            return await _jobManager.SendInputAsync(jobId, input, GetBool(args, "appendNewline", true), GetInt(args, "waitMs", 500), GetInt(args, "tailLines", 80));
+            return await _jobManager.SendInputAsync(jobId, input, appendNewline, waitMs, tailLines);
+        }
+
+        if (action is "status" or "read_output")
+        {
+            string jobId = RequireString(args, "jobId");
+            int tailLines = GetInt(args, "tailLines", 80);
+            if (_approvalQueue?.GetByJobId(jobId) is ApprovalRecord aprRec)
+            {
+                return BuildApprovalJobStatusPayload(aprRec, tailLines);
+            }
+            return _jobManager.GetJobStatus(jobId, tailLines);
+        }
+
+        if (action == "kill")
+        {
+            string jobId = RequireString(args, "jobId");
+            if (_approvalQueue?.GetByJobId(jobId) is ApprovalRecord aprRec)
+            {
+                if (aprRec.Status == ApprovalStatus.Pending)
+                {
+                    _approvalQueue.TryDecide(aprRec.Id, approve: false, decidedBy: "job_ctl:kill");
+                    return new { jobId = aprRec.DeferredJobId, approvalId = aprRec.Id, killed = true, status = "denied" };
+                }
+                if (!string.IsNullOrWhiteSpace(aprRec.SpawnedProcessJobId))
+                {
+                    return _jobManager.KillJob(aprRec.SpawnedProcessJobId);
+                }
+                return new { jobId = aprRec.DeferredJobId, approvalId = aprRec.Id, killed = false, status = aprRec.ExecutionStatus };
+            }
+            return _jobManager.KillJob(jobId);
         }
 
         return action switch
         {
             "list" => _jobManager.ListJobs(),
-            "status" or "read_output" => _jobManager.GetJobStatus(RequireString(args, "jobId"), GetInt(args, "tailLines", 80)),
-            "kill" => _jobManager.KillJob(RequireString(args, "jobId")),
             _ => throw new ArgumentException($"不支持的 job_ctl action: {action}（允许: list | status | read_output | send_input | kill）"),
+        };
+    }
+
+    private object BuildApprovalJobStatusPayload(ApprovalRecord rec, int tailLines)
+    {
+        if (rec.Status == ApprovalStatus.Pending)
+        {
+            int pollCount = rec.IncrementPollCount();
+            bool stopPolling = pollCount > 2;
+            return new
+            {
+                jobId = rec.DeferredJobId,
+                approvalId = rec.Id,
+                tool = rec.Tool,
+                riskLabel = rec.RiskLabel,
+                status = "awaiting_approval",
+                approveUrl = _approvalQueue!.BuildApproveUrl(rec),
+                expiresAt = rec.ExpiresAtUtc.ToString("O"),
+                pollCount,
+                stopPolling,
+                nextAction = stopPolling ? "hand_off_approve_url_to_user" : "wait_for_user_approval",
+                hint = stopPolling
+                    ? "已轮询待审批任务超过 2 次，请立即停止轮询并将 approveUrl 交给用户审批；用户批准后服务端会自动在后台执行。"
+                    : "任务正在等待用户审批；用户批准后服务端会自动执行，请勿高频轮询。",
+            };
+        }
+
+        if (rec.Status is ApprovalStatus.Denied or ApprovalStatus.Expired)
+        {
+            return new
+            {
+                jobId = rec.DeferredJobId,
+                approvalId = rec.Id,
+                tool = rec.Tool,
+                status = rec.Status.ToString().ToLowerInvariant(),
+                stopPolling = true,
+                nextAction = "inform_user",
+                decidedBy = rec.DecidedBy,
+                decidedAt = rec.DecidedAtUtc?.ToString("O"),
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(rec.SpawnedProcessJobId))
+        {
+            return _jobManager.GetJobStatus(rec.SpawnedProcessJobId, tailLines);
+        }
+
+        if (string.Equals(rec.ExecutionStatus, "completed", StringComparison.OrdinalIgnoreCase))
+        {
+            if (rec.ExecutionResult is CommandRunResult cmdRes)
+            {
+                return new
+                {
+                    jobId = rec.DeferredJobId,
+                    approvalId = rec.Id,
+                    tool = rec.Tool,
+                    status = cmdRes.Status,
+                    exitCode = cmdRes.ExitCode,
+                    stdout = cmdRes.Stdout,
+                    stderr = cmdRes.Stderr,
+                    durationMs = cmdRes.DurationMs,
+                    truncated = cmdRes.Truncated,
+                    shellUsed = cmdRes.ShellUsed,
+                    startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
+                    endedAt = rec.ExecutionEndedAtUtc?.ToString("O"),
+                };
+            }
+
+            return new
+            {
+                jobId = rec.DeferredJobId,
+                approvalId = rec.Id,
+                tool = rec.Tool,
+                status = "completed",
+                startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
+                endedAt = rec.ExecutionEndedAtUtc?.ToString("O"),
+                result = rec.ExecutionResult,
+            };
+        }
+
+        if (string.Equals(rec.ExecutionStatus, "failed", StringComparison.OrdinalIgnoreCase))
+        {
+            return new
+            {
+                jobId = rec.DeferredJobId,
+                approvalId = rec.Id,
+                tool = rec.Tool,
+                status = "failed",
+                error = rec.ExecutionError,
+                startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
+                endedAt = rec.ExecutionEndedAtUtc?.ToString("O"),
+            };
+        }
+
+        return new
+        {
+            jobId = rec.DeferredJobId,
+            approvalId = rec.Id,
+            tool = rec.Tool,
+            status = "running",
+            startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
         };
     }
 
@@ -881,7 +1039,14 @@ public sealed class McpServer
         bool recursive = GetBool(args, "recursive", false);
         if (safetyEnabled && string.Equals(action, "delete", StringComparison.OrdinalIgnoreCase) && recursive)
         {
-            await EnsureHighRiskApprovedAsync("fs_ops:delete_recursive", path, GetString(args, "confirmToken"), sessionId, null, attribution);
+            await EnsureHighRiskApprovedAsync(
+                "fs_ops:delete_recursive",
+                path,
+                GetString(args, "confirmToken"),
+                sessionId,
+                null,
+                attribution,
+                deferredExecutor: () => Task.FromResult(FileTools.FsOps(action, path, destination, recursive)));
         }
         return FileTools.FsOps(action, path, destination, recursive);
     }

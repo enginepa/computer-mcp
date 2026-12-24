@@ -456,6 +456,7 @@ public sealed class RuntimeSettingsData
     public int DefaultClickHoldMs { get; set; } = 35;
     public int DefaultRunCmdTimeoutMs { get; set; } = 15_000;
     public int DefaultWorkerTimeoutMs { get; set; } = 12_000;
+    public int ApprovalSyncWaitMs { get; set; } = ApprovalQueue.DefaultWaitTimeoutMs;
     public Dictionary<string, ClientTimeoutOverride> ClientTimeoutOverrides { get; set; } = CreateDefaultClientTimeoutOverrides();
     public List<string> GlobalRuleFilenames { get; set; } = ["GEMINI.md", "AGENTS.md"];
     public bool RequireLoginOnLoopback { get; set; } = false;
@@ -494,6 +495,7 @@ public sealed class RuntimeSettingsData
         DefaultClickHoldMs = DefaultClickHoldMs,
         DefaultRunCmdTimeoutMs = DefaultRunCmdTimeoutMs,
         DefaultWorkerTimeoutMs = DefaultWorkerTimeoutMs,
+        ApprovalSyncWaitMs = ApprovalSyncWaitMs,
         ClientTimeoutOverrides = ClientTimeoutOverrides is null
             ? CreateDefaultClientTimeoutOverrides()
             : ClientTimeoutOverrides
@@ -530,6 +532,7 @@ public sealed class RuntimeSettingsPatch
     public int? DefaultClickHoldMs { get; set; }
     public int? DefaultRunCmdTimeoutMs { get; set; }
     public int? DefaultWorkerTimeoutMs { get; set; }
+    public int? ApprovalSyncWaitMs { get; set; }
     public Dictionary<string, ClientTimeoutOverride>? ClientTimeoutOverrides { get; set; }
     public List<string>? GlobalRuleFilenames { get; set; }
     public bool? RequireLoginOnLoopback { get; set; }
@@ -668,6 +671,11 @@ public sealed class RuntimeSettings
     public int DefaultWorkerTimeoutMs
     {
         get { lock (_gate) return _data.DefaultWorkerTimeoutMs; }
+    }
+
+    public int ApprovalSyncWaitMs
+    {
+        get { lock (_gate) return _data.ApprovalSyncWaitMs; }
     }
 
     public IReadOnlyDictionary<string, ClientTimeoutOverride> ClientTimeoutOverrides
@@ -835,6 +843,11 @@ public sealed class RuntimeSettings
                 next.DefaultWorkerTimeoutMs = Math.Clamp(patch.DefaultWorkerTimeoutMs.Value, 1_000, 300_000);
             }
 
+            if (patch.ApprovalSyncWaitMs.HasValue)
+            {
+                next.ApprovalSyncWaitMs = Math.Clamp(patch.ApprovalSyncWaitMs.Value, 0, 60_000);
+            }
+
             if (patch.ClientTimeoutOverrides is not null)
             {
                 next.ClientTimeoutOverrides = NormalizeClientTimeoutOverrides(patch.ClientTimeoutOverrides);
@@ -954,6 +967,7 @@ public sealed class RuntimeSettings
             DefaultClickHoldMs = Math.Clamp(data.DefaultClickHoldMs, 0, 500),
             DefaultRunCmdTimeoutMs = data.DefaultRunCmdTimeoutMs <= 0 ? 15_000 : Math.Clamp(data.DefaultRunCmdTimeoutMs, 1_000, 300_000),
             DefaultWorkerTimeoutMs = data.DefaultWorkerTimeoutMs <= 0 ? 12_000 : Math.Clamp(data.DefaultWorkerTimeoutMs, 1_000, 300_000),
+            ApprovalSyncWaitMs = data.ApprovalSyncWaitMs < 0 ? ApprovalQueue.DefaultWaitTimeoutMs : Math.Clamp(data.ApprovalSyncWaitMs, 0, 60_000),
             ClientTimeoutOverrides = data.ClientTimeoutOverrides is null
                 ? RuntimeSettingsData.CreateDefaultClientTimeoutOverrides()
                 : NormalizeClientTimeoutOverrides(data.ClientTimeoutOverrides),

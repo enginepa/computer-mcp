@@ -352,10 +352,12 @@ public sealed class V161StabilityAndGuiTests
             }, sessionId: "sess-apr-1");
             Assert.Equal("awaiting_approval", pendingRetry!["result"]!["structuredContent"]!["status"]!.GetValue<string>());
 
-            // Approve out-of-band
+            // Approve out-of-band: server auto-executes the deferred jobId from snapshot (eliminating confirmToken replay)
+            string deferredJobId = structured["jobId"]!.GetValue<string>();
+            Assert.Equal("job-" + approvalId, deferredJobId);
             Assert.True(queue.TryDecide(approvalId, approve: true, decidedBy: "human-ui"));
 
-            // Mismatched session must be rejected
+            // Mismatched session must still be rejected if someone tries to replay confirmToken
             var mismatchResp = await server.HandleMessageAsync(new JsonObject
             {
                 ["jsonrpc"] = "2.0",
@@ -375,28 +377,35 @@ public sealed class V161StabilityAndGuiTests
             }, sessionId: "sess-other-user");
             Assert.Contains("ERR_APPROVAL_MISMATCH", mismatchResp!.ToJsonString());
 
-            // Matching retry with approval:<id> consumes once and executes
-            var okResp = await server.HandleMessageAsync(new JsonObject
+            // Auto-executed job completes in background and is readable via job_ctl(status)
+            string statusText = "";
+            for (int i = 0; i < 40; i++)
             {
-                ["jsonrpc"] = "2.0",
-                ["id"] = 5,
-                ["method"] = "tools/call",
-                ["params"] = new JsonObject
+                var statusResp = await server.HandleMessageAsync(new JsonObject
                 {
-                    ["name"] = "run_cmd",
-                    ["arguments"] = new JsonObject
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = 50 + i,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
                     {
-                        ["command"] = cmd,
-                        ["shell"] = "cmd",
-                        ["cwd"] = tempDir,
-                        ["confirmToken"] = $"approval:{approvalId}",
+                        ["name"] = "job_ctl",
+                        ["arguments"] = new JsonObject
+                        {
+                            ["action"] = "status",
+                            ["jobId"] = deferredJobId,
+                        },
                     },
-                },
-            }, sessionId: "sess-apr-1");
-            Assert.True(okResp!["result"]?["isError"]?.GetValue<bool>() != true, okResp.ToJsonString());
-            Assert.Contains("HKLM test_v161", okResp.ToJsonString());
+                }, sessionId: "sess-apr-1");
+                statusText = statusResp!.ToJsonString();
+                if (statusText.Contains("HKLM test_v161", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+            Assert.Contains("HKLM test_v161", statusText);
 
-            // Replaying consumed token must fail
+            // Replaying already-consumed token must fail
             var replayResp = await server.HandleMessageAsync(new JsonObject
             {
                 ["jsonrpc"] = "2.0",
