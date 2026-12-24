@@ -187,11 +187,13 @@ public static class WorkerTools
             }
         }
 
+        string? specFile = null;
+        bool specOwnershipTransferred = false;
         try
         {
         string tempRoot = Environment.GetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR") ?? Path.GetTempPath();
         Directory.CreateDirectory(tempRoot);
-        string specFile = Path.Combine(tempRoot, $"worker-spec-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Random.Shared.Next(1000, 9999)}.md");
+        specFile = Path.Combine(tempRoot, $"worker-spec-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Random.Shared.Next(1000, 9999)}.md");
 
         var fullSpec = new StringBuilder();
         fullSpec.AppendLine(taskSpec.Trim());
@@ -299,6 +301,8 @@ public static class WorkerTools
             // If started in background or still running after timeoutMs, immediately return background handle so caller can track via job_ctl
             if (run.Status == "running" && run.JobId is not null)
             {
+                RegisterBackgroundSpecCleanup(jobManager, run.JobId, specFile);
+                specOwnershipTransferred = true;
                 return new
                 {
                     status = "running",
@@ -545,6 +549,76 @@ public static class WorkerTools
         finally
         {
             bindingLease?.Dispose();
+            if (!specOwnershipTransferred && specFile is not null)
+            {
+                TryDeleteTempSpecFile(specFile);
+            }
+        }
+    }
+
+    internal static void TryDeleteTempSpecFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            string fileName = Path.GetFileName(path);
+            if (!IsTempWorkerSpecFileName(fileName)) return;
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static bool IsTempWorkerSpecFileName(string? fileName)
+    {
+        if (string.IsNullOrEmpty(fileName)) return false;
+        return fileName.StartsWith("worker-spec-", StringComparison.OrdinalIgnoreCase)
+            && fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+            && fileName.Length > "worker-spec-.md".Length;
+    }
+
+    private static void RegisterBackgroundSpecCleanup(ProcessJobManager jobManager, string jobId, string specFile)
+    {
+        int cleaned = 0;
+        void CleanupOnce()
+        {
+            if (Interlocked.Exchange(ref cleaned, 1) == 0)
+            {
+                TryDeleteTempSpecFile(specFile);
+            }
+        }
+
+        Action<JobCompletionInfo>? handler = null;
+        handler = info =>
+        {
+            if (!string.Equals(info.JobId, jobId, StringComparison.Ordinal)) return;
+            jobManager.OnJobCompleted -= handler;
+            CleanupOnce();
+        };
+        jobManager.OnJobCompleted += handler;
+
+        // Guard against the narrow race where the background job exited before subscribing
+        try
+        {
+            object statusObj = jobManager.GetJobStatus(jobId, tailLines: 1);
+            string? status = statusObj.GetType().GetProperty("status")?.GetValue(statusObj) as string;
+            if (!string.Equals(status, "running", StringComparison.OrdinalIgnoreCase))
+            {
+                jobManager.OnJobCompleted -= handler;
+                CleanupOnce();
+            }
+        }
+        catch
+        {
+            jobManager.OnJobCompleted -= handler;
+            CleanupOnce();
         }
     }
 

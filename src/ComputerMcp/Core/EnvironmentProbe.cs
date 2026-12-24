@@ -40,6 +40,11 @@ public sealed record EnvironmentReport(
     string CompactSummary,
     string OsSummary = "");
 
+public sealed record EnvironmentDelta(
+    long PreviousEpoch,
+    long CurrentEpoch,
+    string Summary);
+
 /// <summary>
 /// Three-layer local environment probe:
 /// 1) Shells (execution carriers + preferred script runtimes)
@@ -48,39 +53,292 @@ public sealed record EnvironmentReport(
 /// </summary>
 public sealed class EnvironmentProbe
 {
+    public static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromMinutes(5);
+    private const int MaxEpochHistory = 16;
+
     private static readonly Regex VersionRegex = new(@"\d+\.\d+(?:\.\d+)?", RegexOptions.Compiled);
     private static readonly Lazy<EnvironmentProbe> SharedInstance = new(() => new EnvironmentProbe());
 
     private readonly Func<EnvironmentReport> _probeFunc;
+    private readonly TimeSpan _cacheTtl;
+    private readonly Func<DateTimeOffset> _clock;
     private readonly object _gate = new();
+    private readonly Dictionary<long, EnvironmentReport> _epochHistory = new();
+    private readonly Queue<long> _epochOrder = new();
     private EnvironmentReport? _cached;
+    private string? _cachedFingerprint;
+    private long _lastProbedAtUtcTicks;
+    private long _envEpoch;
 
     public static EnvironmentProbe Current => SharedInstance.Value;
 
-    public EnvironmentProbe(Func<EnvironmentReport>? customProbe = null)
+    public long EnvEpoch => Interlocked.Read(ref _envEpoch);
+
+    public EnvironmentProbe(
+        Func<EnvironmentReport>? customProbe = null,
+        TimeSpan? cacheTtl = null,
+        Func<DateTimeOffset>? clock = null)
     {
         _probeFunc = customProbe ?? RunSystemProbe;
+        _cacheTtl = cacheTtl ?? DefaultCacheTtl;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
     public EnvironmentReport GetReport()
     {
         EnvironmentReport? snap = Volatile.Read(ref _cached);
-        if (snap is not null) return snap;
+        if (snap is not null && !IsExpired(Volatile.Read(ref _lastProbedAtUtcTicks)))
+        {
+            return snap;
+        }
+
         lock (_gate)
         {
-            _cached ??= _probeFunc();
-            return _cached;
+            if (_cached is not null && !IsExpired(_lastProbedAtUtcTicks))
+            {
+                return _cached;
+            }
+
+            EnvironmentReport fresh = _probeFunc();
+            ApplyProbeResultLocked(fresh);
+            return fresh;
         }
     }
 
     public EnvironmentReport Refresh()
     {
-        EnvironmentReport fresh = _probeFunc();
         lock (_gate)
         {
-            _cached = fresh;
+            EnvironmentReport fresh = _probeFunc();
+            ApplyProbeResultLocked(fresh);
             return fresh;
         }
+    }
+
+    public EnvironmentDelta? CheckDrift(long lastKnownEpoch)
+    {
+        long currentEpoch = EnvEpoch;
+        if (lastKnownEpoch == currentEpoch) return null;
+
+        EnvironmentReport? current;
+        EnvironmentReport? previous = null;
+        lock (_gate)
+        {
+            current = _cached;
+            if (lastKnownEpoch > 0)
+            {
+                _epochHistory.TryGetValue(lastKnownEpoch, out previous);
+            }
+        }
+
+        if (current is null) return null;
+
+        string summary = lastKnownEpoch == 0
+            ? BuildCompactSummaryForReport(current)
+            : ComputeDeltaSummary(previous, current);
+
+        return new EnvironmentDelta(lastKnownEpoch, currentEpoch, summary);
+    }
+
+    public static string ComputeDeltaSummary(EnvironmentReport? previous, EnvironmentReport current)
+    {
+        if (previous is null)
+        {
+            return BuildCompactSummaryForReport(current);
+        }
+
+        var parts = new List<string>();
+
+        string prevOs = (previous.OsSummary ?? string.Empty).Trim();
+        string currOs = (current.OsSummary ?? string.Empty).Trim();
+        if (!string.Equals(prevOs, currOs, StringComparison.Ordinal))
+        {
+            parts.Add($"os:{prevOs}->{currOs}");
+        }
+
+        AppendEntryDiffs(
+            parts,
+            "shell",
+            previous.Shells.Select(s => (s.Name, s.Available, s.Version)),
+            current.Shells.Select(s => (s.Name, s.Available, s.Version)));
+        AppendEntryDiffs(
+            parts,
+            "script",
+            previous.ScriptRuntimes.Select(s => (s.Name, s.Available, s.Version)),
+            current.ScriptRuntimes.Select(s => (s.Name, s.Available, s.Version)));
+        AppendEntryDiffs(
+            parts,
+            "cli",
+            previous.Clis.Select(c => (c.Name, c.Available, c.Version)),
+            current.Clis.Select(c => (c.Name, c.Available, c.Version)));
+        AppendEntryDiffs(
+            parts,
+            "tool",
+            previous.Tools.Select(t => (t.Name, t.Available, t.Version)),
+            current.Tools.Select(t => (t.Name, t.Available, t.Version)));
+
+        var prevPools = NormalizeWorkerPools(previous.AvailableWorkerPools);
+        var currPools = NormalizeWorkerPools(current.AvailableWorkerPools);
+        if (!prevPools.SequenceEqual(currPools, StringComparer.Ordinal))
+        {
+            parts.Add($"pools=[{string.Join(",", currPools)}]");
+        }
+
+        return parts.Count == 0 ? "unchanged" : string.Join(" ", parts);
+    }
+
+    private bool IsExpired(long lastProbedUtcTicks)
+    {
+        if (_cacheTtl <= TimeSpan.Zero) return false;
+        return _clock().UtcTicks - lastProbedUtcTicks >= _cacheTtl.Ticks;
+    }
+
+    private void ApplyProbeResultLocked(EnvironmentReport fresh)
+    {
+        string fingerprint = ComputeFingerprint(fresh);
+        Volatile.Write(ref _lastProbedAtUtcTicks, _clock().UtcTicks);
+        Volatile.Write(ref _cached, fresh);
+
+        if (_cachedFingerprint is null || !string.Equals(_cachedFingerprint, fingerprint, StringComparison.Ordinal))
+        {
+            _cachedFingerprint = fingerprint;
+            long epoch = Interlocked.Increment(ref _envEpoch);
+            _epochHistory[epoch] = fresh;
+            _epochOrder.Enqueue(epoch);
+            while (_epochOrder.Count > MaxEpochHistory)
+            {
+                long oldest = _epochOrder.Dequeue();
+                _epochHistory.Remove(oldest);
+            }
+        }
+    }
+
+    private static string ComputeFingerprint(EnvironmentReport report)
+    {
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append("os\u001f").Append((report.OsSummary ?? string.Empty).Trim());
+        AppendFingerprintSection(sb, "shells", report.Shells.Select(s => (s.Name, s.Available, s.Version)));
+        AppendFingerprintSection(sb, "scripts", report.ScriptRuntimes.Select(s => (s.Name, s.Available, s.Version)));
+        AppendFingerprintSection(sb, "clis", report.Clis.Select(c => (c.Name, c.Available, c.Version)));
+        AppendFingerprintSection(sb, "tools", report.Tools.Select(t => (t.Name, t.Available, t.Version)));
+
+        sb.Append("\u001epools\u001f");
+        var pools = NormalizeWorkerPools(report.AvailableWorkerPools);
+        for (int i = 0; i < pools.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(pools[i]);
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendFingerprintSection(
+        System.Text.StringBuilder sb,
+        string section,
+        IEnumerable<(string Name, bool Available, string? Version)> entries)
+    {
+        sb.Append('\u001e').Append(section).Append('\u001f');
+        var ordered = entries
+            .Select(e => (
+                Name: (e.Name ?? string.Empty).Trim().ToLowerInvariant(),
+                e.Available,
+                Version: e.Available ? (e.Version ?? string.Empty).Trim() : string.Empty))
+            .OrderBy(e => e.Name, StringComparer.Ordinal)
+            .ThenBy(e => e.Available)
+            .ThenBy(e => e.Version, StringComparer.Ordinal);
+
+        bool first = true;
+        foreach (var entry in ordered)
+        {
+            if (!first) sb.Append('\u001d');
+            first = false;
+            sb.Append(entry.Name)
+              .Append('\u001c')
+              .Append(entry.Available ? '1' : '0')
+              .Append('\u001c')
+              .Append(entry.Version);
+        }
+    }
+
+    private static List<string> NormalizeWorkerPools(IReadOnlyList<string> pools) =>
+        pools
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+
+    private static void AppendEntryDiffs(
+        List<string> parts,
+        string dimensionPrefix,
+        IEnumerable<(string Name, bool Available, string? Version)> previous,
+        IEnumerable<(string Name, bool Available, string? Version)> current)
+    {
+        var prevMap = BuildAvailabilityMap(previous);
+        var currMap = BuildAvailabilityMap(current);
+
+        var allNames = prevMap.Keys
+            .Union(currMap.Keys, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase);
+
+        foreach (string name in allNames)
+        {
+            bool hadPrev = prevMap.TryGetValue(name, out var prevState);
+            bool hasCurr = currMap.TryGetValue(name, out var currState);
+
+            bool prevAvail = hadPrev && prevState.Available;
+            bool currAvail = hasCurr && currState.Available;
+            string displayName = hasCurr ? currState.DisplayName : prevState.DisplayName;
+
+            if (!prevAvail && currAvail)
+            {
+                parts.Add($"+{dimensionPrefix}:{displayName}");
+            }
+            else if (prevAvail && !currAvail)
+            {
+                parts.Add($"-{dimensionPrefix}:{displayName}");
+            }
+            else if (prevAvail && currAvail && !string.Equals(prevState.Version, currState.Version, StringComparison.Ordinal))
+            {
+                string pv = string.IsNullOrEmpty(prevState.Version) ? "none" : prevState.Version;
+                string cv = string.IsNullOrEmpty(currState.Version) ? "none" : currState.Version;
+                parts.Add($"~{dimensionPrefix}:{displayName}:{pv}->{cv}");
+            }
+        }
+    }
+
+    private static Dictionary<string, (string DisplayName, bool Available, string Version)> BuildAvailabilityMap(
+        IEnumerable<(string Name, bool Available, string? Version)> entries)
+    {
+        var map = new Dictionary<string, (string DisplayName, bool Available, string Version)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries)
+        {
+            string name = (entry.Name ?? string.Empty).Trim();
+            if (name.Length == 0) continue;
+            string ver = entry.Available ? (entry.Version ?? string.Empty).Trim() : string.Empty;
+            map[name] = (name, entry.Available, ver);
+        }
+        return map;
+    }
+
+    private static string BuildCompactSummaryForReport(EnvironmentReport report)
+    {
+        if (!string.IsNullOrWhiteSpace(report.CompactSummary))
+        {
+            return report.CompactSummary;
+        }
+
+        string os = !string.IsNullOrWhiteSpace(report.OsSummary) ? report.OsSummary : DetectOsSummary();
+        return BuildCompactSummary(
+            report.Shells,
+            report.ScriptRuntimes,
+            report.Clis,
+            report.AvailableWorkerPools,
+            report.Tools,
+            os,
+            RuntimeSettings.Current.DefaultShell,
+            RuntimeSettings.Current.PreferredScriptRuntime);
     }
 
     public string OsSummary

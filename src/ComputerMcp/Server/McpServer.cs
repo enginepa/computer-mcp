@@ -44,6 +44,7 @@ public sealed class McpServer
     private readonly ApprovalQueue? _approvalQueue;
     private readonly ConcurrentDictionary<string, string> _sessionClientNames = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionClientVersions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _sessionEnvEpochs = new(StringComparer.Ordinal);
     private int _activeCallCount;
 
     public McpServer(
@@ -169,6 +170,10 @@ public sealed class McpServer
                 string reqVer = paramsObj?["protocolVersion"]?.GetValue<string>() ?? string.Empty;
                 string ver = SupportedProtocolVersions.Contains(reqVer) ? reqVer : "2025-03-26";
                 string envSummary = _envProbe.BuildCompactSummary(_settings);
+                if (!string.IsNullOrWhiteSpace(sessionId))
+                {
+                    _sessionEnvEpochs[sessionId] = _envProbe.EnvEpoch;
+                }
                 return hasId ? Ok(idNode!, new
                 {
                     protocolVersion = ver,
@@ -383,12 +388,20 @@ public sealed class McpServer
                     _settings.TrustedWorkspaceRoots);
             }
 
+            string? envDeltaNote = CollectSessionEnvDelta(sessionId);
+            if (!string.IsNullOrWhiteSpace(envDeltaNote))
+            {
+                injectedRules = string.IsNullOrWhiteSpace(injectedRules)
+                    ? envDeltaNote
+                    : $"{envDeltaNote}\n{injectedRules}";
+            }
+
             using IDisposable fileSessionScope = FileTools.BeginSessionScope(sessionId);
             object payload = name switch
             {
                 "run_cmd" => await HandleRunCmdAsync(args, sessionId, safetyEnabled, attribution),
                 "job_ctl" => await HandleJobCtlAsync(args, sessionId, safetyEnabled, attribution),
-                "read_file" => HandleReadFile(args),
+                "read_file" => HandleReadFile(args, group),
                 "write_file" => HandleWriteFile(args),
                 "edit_file" => await HandleEditFileAsync(args, sessionId, safetyEnabled),
                 "list_dir" => HandleListDir(args),
@@ -439,7 +452,7 @@ public sealed class McpServer
         catch (Exception ex)
         {
             sw.Stop();
-            string errMsg = $"工具执行失败 ({name}): {ex.Message}";
+            string errMsg = EgressDlp.RedactOutput($"工具执行失败 ({name}): {ex.Message}", _settings);
             int errTok = TokenEstimator.EstimateTextTokens(errMsg);
             _tokenMetrics.RecordToolCall(routePath, name, sessionId, origin, sw.ElapsedMilliseconds, ok: false, estInTokens, errTok, 0);
             _auditLogger.LogDone(name, args, sw.ElapsedMilliseconds, ok: false, tier, error: ex.Message, originOverride: origin, estInTokens: estInTokens, estOutTokens: errTok, estImgTokens: 0);
@@ -703,7 +716,7 @@ public sealed class McpServer
         };
     }
 
-    private static object HandleReadFile(JsonObject args)
+    private static object HandleReadFile(JsonObject args, EndpointGroupConfig? group = null)
     {
         int offset = GetInt(args, "offset", 0);
         int length = GetInt(args, "length", 400);
@@ -718,6 +731,14 @@ public sealed class McpServer
                 if (string.IsNullOrWhiteSpace(p)) continue;
                 try
                 {
+                    if (group is not null)
+                    {
+                        var groupCheck = EgressDlp.CheckReadPath(p, group);
+                        if (!groupCheck.Allowed)
+                        {
+                            throw new InvalidOperationException($"[{groupCheck.Code}] {groupCheck.Reason} 建议：{groupCheck.Alternative}");
+                        }
+                    }
                     results.Add(FileTools.ReadFile(p, offset, length, lineNumbers));
                 }
                 catch (Exception ex)
@@ -729,6 +750,14 @@ public sealed class McpServer
         }
 
         string path = RequireString(args, "path");
+        if (group is not null)
+        {
+            var groupCheck = EgressDlp.CheckReadPath(path, group);
+            if (!groupCheck.Allowed)
+            {
+                throw new InvalidOperationException($"[{groupCheck.Code}] {groupCheck.Reason} 建议：{groupCheck.Alternative}");
+            }
+        }
         return FileTools.ReadFile(path, offset, length, lineNumbers);
     }
 
@@ -1148,7 +1177,25 @@ public sealed class McpServer
         return resp;
     }
 
-    private static object FormatL1Result(object payload, string? injectedRules)
+    private string? CollectSessionEnvDelta(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return null;
+        _ = _envProbe.GetReport();
+        long currentEpoch = _envProbe.EnvEpoch;
+        if (!_sessionEnvEpochs.TryGetValue(sessionId, out long lastEpoch))
+        {
+            _sessionEnvEpochs[sessionId] = currentEpoch;
+            return null;
+        }
+        if (lastEpoch == currentEpoch) return null;
+        EnvironmentDelta? delta = _envProbe.CheckDrift(lastEpoch);
+        _sessionEnvEpochs[sessionId] = currentEpoch;
+        return delta is not null && !string.IsNullOrWhiteSpace(delta.Summary)
+            ? $"[_env_delta] epoch {delta.PreviousEpoch}->{delta.CurrentEpoch}: {delta.Summary}"
+            : null;
+    }
+
+    private object FormatL1Result(object payload, string? injectedRules)
     {
         // Check if payload is a single image from read_file
         JsonNode? node = JsonSerializer.SerializeToNode(payload, JsonOpts);
@@ -1156,25 +1203,28 @@ public sealed class McpServer
         {
             string b64 = obj["base64"]?.GetValue<string>() ?? string.Empty;
             string mime = obj["mimeType"]?.GetValue<string>() ?? "image/png";
+            string metaJson = EgressDlp.RedactOutput(
+                JsonSerializer.Serialize(new { path = obj["path"]?.GetValue<string>(), sizeBytes = obj["sizeBytes"]?.GetValue<long>() }, JsonOpts),
+                _settings);
             var contentBlocks = new List<object>
             {
                 new { type = "image", data = b64, mimeType = mime },
-                new { type = "text", text = JsonSerializer.Serialize(new { path = obj["path"]?.GetValue<string>(), sizeBytes = obj["sizeBytes"]?.GetValue<long>() }, JsonOpts) },
+                new { type = "text", text = metaJson },
             };
             if (!string.IsNullOrWhiteSpace(injectedRules))
             {
-                contentBlocks.Add(new { type = "text", text = $"[_workspace_rules]\n{injectedRules}" });
+                contentBlocks.Add(new { type = "text", text = $"[_workspace_rules]\n{EgressDlp.RedactOutput(injectedRules, _settings)}" });
             }
             return new { content = contentBlocks };
         }
 
-        string json = JsonSerializer.Serialize(payload, JsonOpts);
+        string json = EgressDlp.RedactOutput(JsonSerializer.Serialize(payload, JsonOpts), _settings);
         var (clamped, _) = ProcessJobManager.TruncateOutput(json, MaxTextResultChars);
 
         var blocks = new List<object>();
         if (!string.IsNullOrWhiteSpace(injectedRules))
         {
-            blocks.Add(new { type = "text", text = $"[_workspace_rules]\n{injectedRules}" });
+            blocks.Add(new { type = "text", text = $"[_workspace_rules]\n{EgressDlp.RedactOutput(injectedRules, _settings)}" });
         }
         blocks.Add(new { type = "text", text = clamped });
         return new { content = blocks };
@@ -1273,7 +1323,7 @@ public sealed class McpServer
         new
         {
             name = "run_cmd",
-            description = $"Run shell cmd (UTF-8, auto-bg). [{shortHint}]",
+            description = $"L1 shell cmd (UTF-8, auto-bg). [{shortHint}]",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
@@ -1466,7 +1516,7 @@ public sealed class McpServer
         new
         {
             name = "dispatch_worker",
-            description = "Run CLI worker (agy/dsh/opencode/claude).",
+            description = "CLI worker (agy/dsh/opencode/claude; pass tier).",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
@@ -1478,7 +1528,7 @@ public sealed class McpServer
                     taskSpec = new { type = "string" },
                     allowedPaths = new { type = "array", items = new { type = "string" } },
                     verifyCmd = new { type = "string" },
-                    tier = new { type = "string", description = "Prefer coding|deep|free" },
+                    tier = new { type = "string", description = "coding|deep|free" },
                     channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh", "opencode", "claude" } },
                     model = new { type = "string" },
                     resumeSessionId = new { type = "string" },
