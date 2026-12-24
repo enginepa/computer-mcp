@@ -173,13 +173,14 @@ public static class Program
             cli = new
             {
                 gitBash = ProcessJobManager.ResolveGitBashPath(),
-                rg = ProcessJobManager.FindOnPath("rg.exe"),
-                fd = ProcessJobManager.FindOnPath("fd.exe"),
-                git = ProcessJobManager.FindOnPath("git.exe"),
-                gh = ProcessJobManager.FindOnPath("gh.exe"),
-                dsh = ProcessJobManager.FindOnPath("dsh.exe") ?? ProcessJobManager.FindOnPath("dsh.cmd"),
-                opencode = ProcessJobManager.FindOnPath("opencode.exe") ?? ProcessJobManager.FindOnPath("opencode.cmd"),
-                claude = ProcessJobManager.FindOnPath("claude.exe") ?? ProcessJobManager.FindOnPath("claude.cmd"),
+                sh = OperatingSystem.IsWindows() ? null : ProcessJobManager.ResolvePosixShellPath(),
+                rg = ProcessJobManager.FindExecutableOnPath("rg"),
+                fd = ProcessJobManager.FindExecutableOnPath("fd"),
+                git = ProcessJobManager.FindExecutableOnPath("git"),
+                gh = ProcessJobManager.FindExecutableOnPath("gh"),
+                dsh = ProcessJobManager.FindExecutableOnPath("dsh"),
+                opencode = ProcessJobManager.FindExecutableOnPath("opencode"),
+                claude = ProcessJobManager.FindExecutableOnPath("claude"),
             },
             auditLog = Environment.GetEnvironmentVariable("COMPUTER_MCP_AUDIT_LOG"),
         };

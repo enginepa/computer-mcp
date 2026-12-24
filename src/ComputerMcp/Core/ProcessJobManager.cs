@@ -113,6 +113,26 @@ public sealed class ProcessJobManager
         string? envPath = Environment.GetEnvironmentVariable("COMPUTER_MCP_BASH_PATH");
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath)) return envPath;
 
+        if (!OperatingSystem.IsWindows())
+        {
+            string? bashOnPath = FindOnPath("bash");
+            if (!string.IsNullOrWhiteSpace(bashOnPath)) return bashOnPath;
+
+            string[] unixCandidates =
+            [
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/usr/local/bin/bash",
+                "/opt/homebrew/bin/bash",
+                "/data/data/com.termux/files/usr/bin/bash",
+            ];
+            foreach (string c in unixCandidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            return null;
+        }
+
         // Discover bash.exe relative to git.exe in PATH (works for Scoop, Git for Windows, portable installs)
         string? gitExe = FindOnPath("git.exe");
         if (!string.IsNullOrWhiteSpace(gitExe))
@@ -137,6 +157,85 @@ public sealed class ProcessJobManager
 
         string programFilesBash = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
         if (File.Exists(programFilesBash)) return programFilesBash;
+
+        return null;
+    }
+
+    public static string? ResolvePosixShellPath()
+    {
+        if (OperatingSystem.IsWindows()) return ResolveGitBashPath();
+
+        string? shOnPath = FindOnPath("sh");
+        if (!string.IsNullOrWhiteSpace(shOnPath)) return shOnPath;
+
+        string[] candidates =
+        [
+            "/bin/sh",
+            "/usr/bin/sh",
+            "/system/bin/sh",
+            "/data/data/com.termux/files/usr/bin/sh",
+        ];
+        foreach (string c in candidates)
+        {
+            if (File.Exists(c)) return c;
+        }
+        return null;
+    }
+
+    public static string? ResolveZshPath()
+    {
+        if (OperatingSystem.IsWindows()) return null;
+
+        string? zshOnPath = FindOnPath("zsh");
+        if (!string.IsNullOrWhiteSpace(zshOnPath)) return zshOnPath;
+
+        string[] candidates = ["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh", "/opt/homebrew/bin/zsh"];
+        foreach (string c in candidates)
+        {
+            if (File.Exists(c)) return c;
+        }
+        return null;
+    }
+
+    public static string? FindExecutableOnPath(params string[] baseNames)
+    {
+        foreach (string rawName in baseNames)
+        {
+            if (string.IsNullOrWhiteSpace(rawName)) continue;
+            string name = rawName.Trim();
+
+            if (OperatingSystem.IsWindows())
+            {
+                if (Path.HasExtension(name))
+                {
+                    string? exact = FindOnPath(name);
+                    if (!string.IsNullOrWhiteSpace(exact)) return exact;
+                }
+                else
+                {
+                    string? found = FindOnPath(name + ".exe")
+                        ?? FindOnPath(name + ".cmd")
+                        ?? FindOnPath(name + ".bat")
+                        ?? FindOnPath(name);
+                    if (!string.IsNullOrWhiteSpace(found)) return found;
+                }
+            }
+            else
+            {
+                string unixName = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetFileNameWithoutExtension(name)
+                    : name;
+
+                string? found = FindOnPath(unixName);
+                if (!string.IsNullOrWhiteSpace(found)) return found;
+
+                // Optional Termux toolchain fallback when running as Android root
+                string termuxCandidate = "/data/data/com.termux/files/usr/bin/" + unixName;
+                if (File.Exists(termuxCandidate)) return termuxCandidate;
+            }
+        }
 
         return null;
     }
@@ -482,24 +581,66 @@ public sealed class ProcessJobManager
         {
             case "bash":
             {
-                string? gitBash = ResolveGitBashPath();
-                if (!string.IsNullOrEmpty(gitBash))
+                string? bashPath = ResolveGitBashPath();
+                if (!string.IsNullOrEmpty(bashPath))
                 {
-                    psi.FileName = gitBash;
+                    psi.FileName = bashPath;
                     psi.ArgumentList.Add("-lc");
                     psi.ArgumentList.Add(command);
-                    resolvedShell = "git-bash";
+                    resolvedShell = OperatingSystem.IsWindows() ? "git-bash" : "bash";
                 }
-                else
+                else if (OperatingSystem.IsWindows())
                 {
                     psi.FileName = "cmd.exe";
                     psi.Arguments = $"/d /s /c \"chcp 65001>nul && {command}\"";
                     resolvedShell = "cmd (bash-fallback)";
                 }
+                else
+                {
+                    string? shPath = ResolvePosixShellPath();
+                    if (string.IsNullOrEmpty(shPath))
+                    {
+                        throw new InvalidOperationException("未找到可用的 bash 或 POSIX sh 可执行文件");
+                    }
+                    psi.FileName = shPath;
+                    psi.ArgumentList.Add("-c");
+                    psi.ArgumentList.Add(command);
+                    resolvedShell = "sh (bash-fallback)";
+                }
+                break;
+            }
+            case "sh":
+            {
+                string? shPath = ResolvePosixShellPath();
+                if (string.IsNullOrEmpty(shPath))
+                {
+                    throw new InvalidOperationException("未找到可用的 POSIX sh 可执行文件");
+                }
+                psi.FileName = shPath;
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(command);
+                resolvedShell = "sh";
+                break;
+            }
+            case "zsh":
+            {
+                string? zshPath = ResolveZshPath();
+                if (string.IsNullOrEmpty(zshPath))
+                {
+                    throw new InvalidOperationException("未找到可用的 zsh 可执行文件");
+                }
+                psi.FileName = zshPath;
+                psi.ArgumentList.Add("-lc");
+                psi.ArgumentList.Add(command);
+                resolvedShell = "zsh";
                 break;
             }
             case "cmd":
             {
+                if (!OperatingSystem.IsWindows())
+                {
+                    throw new PlatformNotSupportedException("cmd 仅在 Windows 可用，请改用 bash / sh / zsh / direct");
+                }
                 psi.FileName = "cmd.exe";
                 psi.Arguments = $"/d /s /c \"chcp 65001>nul && {command}\"";
                 resolvedShell = "cmd";
@@ -507,7 +648,13 @@ public sealed class ProcessJobManager
             }
             case "pwsh":
             {
-                string pwsh = FindOnPath("pwsh.exe") ?? "powershell.exe";
+                string? pwsh = OperatingSystem.IsWindows()
+                    ? (FindOnPath("pwsh.exe") ?? "powershell.exe")
+                    : FindExecutableOnPath("pwsh");
+                if (string.IsNullOrEmpty(pwsh))
+                {
+                    throw new InvalidOperationException("pwsh 未在 PATH 中找到");
+                }
                 psi.FileName = pwsh;
                 psi.ArgumentList.Add("-NoProfile");
                 psi.ArgumentList.Add("-NonInteractive");
@@ -526,7 +673,7 @@ public sealed class ProcessJobManager
                 break;
             }
             default:
-                throw new ArgumentException($"不支持的 shell 模式: {shell}（允许: bash | cmd | direct | pwsh）");
+                throw new ArgumentException($"不支持的 shell 模式: {shell}（允许: bash | sh | zsh | cmd | direct | pwsh）");
         }
 
         return (psi, resolvedShell);

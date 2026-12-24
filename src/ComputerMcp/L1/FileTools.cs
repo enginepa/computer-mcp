@@ -101,7 +101,7 @@ public static class FileTools
     }
 
     private static string ComputeSha256Hex(byte[] bytes) =>
-        Convert.ToHexString(SHA256.HashData(bytes));
+        Convert.ToHexString(SafeSha256.HashData(bytes));
 
     private static string ComputeFileSha256HexWithRetry(string fullPath)
     {
@@ -110,7 +110,7 @@ public static class FileTools
             try
             {
                 using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
-                return Convert.ToHexString(SHA256.HashData(fs));
+                return Convert.ToHexString(SafeSha256.HashData(fs));
             }
             catch (Exception ex) when (attempt < 8 && (ex is IOException or UnauthorizedAccessException))
             {
@@ -970,7 +970,7 @@ public static class FileTools
                 if (GetActiveSessionId() is not null)
                 {
                     fs.Position = 0;
-                    RecordSessionReadHash(fullPath, Convert.ToHexString(SHA256.HashData(fs)));
+                    RecordSessionReadHash(fullPath, Convert.ToHexString(SafeSha256.HashData(fs)));
                 }
                 return new
                 {

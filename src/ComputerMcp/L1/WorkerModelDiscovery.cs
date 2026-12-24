@@ -57,9 +57,9 @@ public static class WorkerModelDiscovery
     {
         policy ??= new WorkerPolicySettings();
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string? dshExe = ProcessJobManager.FindOnPath("dsh.exe") ?? ProcessJobManager.FindOnPath("dsh.cmd");
-        string? opencodeExe = ProcessJobManager.FindOnPath("opencode.exe") ?? ProcessJobManager.FindOnPath("opencode.cmd");
-        string? claudeExe = ProcessJobManager.FindOnPath("claude.exe") ?? ProcessJobManager.FindOnPath("claude.cmd");
+        string? dshExe = ProcessJobManager.FindExecutableOnPath("dsh");
+        string? opencodeExe = ProcessJobManager.FindExecutableOnPath("opencode");
+        string? claudeExe = ProcessJobManager.FindExecutableOnPath("claude");
         string? agyExe = EnvironmentProbe.ResolveAgyPath();
 
         string opencodeDefault = Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL")
@@ -303,7 +303,7 @@ public static class WorkerModelDiscovery
             }
             case "opencode":
             {
-                string? exe = ProcessJobManager.FindOnPath("opencode.exe") ?? ProcessJobManager.FindOnPath("opencode.cmd");
+                string? exe = ProcessJobManager.FindExecutableOnPath("opencode");
                 if (string.IsNullOrWhiteSpace(exe))
                     return ([], "opencode CLI 未在 PATH 中找到");
 

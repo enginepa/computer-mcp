@@ -22,6 +22,19 @@
     <Compile Remove="Gui\**\*.cs" />
   </ItemGroup>
 
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('linux-bionic'))">
+    <!-- Workaround dotnet/runtime#136036: CoreLib EventSource QCall is null on linux-bionic; disable Server GC & ICU on Android -->
+    <EventSourceSupport>false</EventSourceSupport>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup Condition="$(RuntimeIdentifier.StartsWith('linux-bionic'))">
+    <!-- Microsoft.AspNetCore.App runtime pack is pure managed IL; allow RID fallback to linux-* on Android/Termux bionic -->
+    <KnownFrameworkReference Update="Microsoft.AspNetCore.App"
+                             RuntimePackExcludedRuntimeIdentifiers="" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
   </ItemGroup>

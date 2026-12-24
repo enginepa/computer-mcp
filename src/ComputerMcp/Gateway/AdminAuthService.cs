@@ -219,7 +219,7 @@ public sealed class AdminAuthService
     }
 
     public static string HashSessionToken(string rawToken) =>
-        Convert.ToHexString(SHA256.HashData(Utf8NoBom.GetBytes(rawToken)));
+        Convert.ToHexString(SafeSha256.HashData(Utf8NoBom.GetBytes(rawToken)));
 
     private bool IsLockedOut(out int retrySeconds)
     {

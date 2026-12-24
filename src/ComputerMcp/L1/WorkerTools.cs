@@ -759,14 +759,14 @@ public static class WorkerTools
                 return BuildAgyInvocation(prompt, model, resumeSessionId);
             case "dsh":
             {
-                if (ProcessJobManager.FindOnPath("dsh.exe") is null && ProcessJobManager.FindOnPath("dsh.cmd") is null)
+                if (ProcessJobManager.FindExecutableOnPath("dsh") is null)
                     return (string.Empty, new(), false, "dsh CLI 未在 PATH 中找到");
                 string cmd = $"dsh --profile headless --permission-mode workspace-write --approval-policy never \"{prompt}\"";
                 return (cmd, ClearProxyEnv(), true, null);
             }
             case "opencode":
             {
-                if (ProcessJobManager.FindOnPath("opencode.exe") is null && ProcessJobManager.FindOnPath("opencode.cmd") is null)
+                if (ProcessJobManager.FindExecutableOnPath("opencode") is null)
                     return (string.Empty, new(), false, "opencode CLI 未在 PATH 中找到");
                 string openCodeModel = !string.IsNullOrWhiteSpace(model)
                     ? model.Trim()
@@ -775,7 +775,8 @@ public static class WorkerTools
                 {
                     throw new ArgumentException($"非法 opencode model 名称: '{openCodeModel}'");
                 }
-                string cmd = $"opencode --standalone run -m {openCodeModel} --format json \"{prompt}\" < nul";
+                string nullDevice = OperatingSystem.IsWindows() ? "nul" : "/dev/null";
+                string cmd = $"opencode --standalone run -m {openCodeModel} --format json \"{prompt}\" < {nullDevice}";
                 var env = new Dictionary<string, string>
                 {
                     ["HTTP_PROXY"] = proxyUrl,
@@ -785,7 +786,7 @@ public static class WorkerTools
             }
             case "claude":
             {
-                if (ProcessJobManager.FindOnPath("claude.exe") is null && ProcessJobManager.FindOnPath("claude.cmd") is null)
+                if (ProcessJobManager.FindExecutableOnPath("claude") is null)
                     return (string.Empty, new(), false, "claude CLI 未在 PATH 中找到");
                 string cmd = $"claude -p \"{prompt}\"";
                 return (cmd, ClearProxyEnv(), true, null);

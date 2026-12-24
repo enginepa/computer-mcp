@@ -220,6 +220,100 @@ public sealed class Phase15CrossPlatformTests : IDisposable
         Assert.True(explicitServer.GuiBackend.IsAvailable);
     }
 
+    [Fact]
+    public void CrossPlatformShellDiscoveryAndValidShellsWorkAcrossPlatforms()
+    {
+        Assert.Contains("bash", RuntimeSettings.ValidShells);
+        Assert.Contains("sh", RuntimeSettings.ValidShells);
+        Assert.Contains("zsh", RuntimeSettings.ValidShells);
+        Assert.Contains("direct", RuntimeSettings.ValidShells);
+
+        if (OperatingSystem.IsWindows())
+        {
+            string? cmd = ProcessJobManager.FindExecutableOnPath("cmd");
+            Assert.False(string.IsNullOrWhiteSpace(cmd));
+            Assert.EndsWith(".exe", cmd, StringComparison.OrdinalIgnoreCase);
+        }
+        else
+        {
+            string? sh = ProcessJobManager.ResolvePosixShellPath();
+            Assert.False(string.IsNullOrWhiteSpace(sh));
+            Assert.True(File.Exists(sh));
+        }
+    }
+
+    [Fact]
+    public async Task RunCmdSchemaExposesPlatformAppropriateShellEnum()
+    {
+        var server = new McpServer(guiServer: new NullGuiBackend());
+        JsonObject? listResp = await server.HandleMessageAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = 1,
+            ["method"] = "tools/list",
+        });
+
+        JsonNode? runCmd = listResp!["result"]!["tools"]!.AsArray()
+            .FirstOrDefault(t => t?["name"]?.GetValue<string>() == "run_cmd");
+        Assert.NotNull(runCmd);
+
+        var shells = runCmd!["inputSchema"]!["properties"]!["shell"]!["enum"]!.AsArray()
+            .Select(n => n!.GetValue<string>())
+            .ToHashSet(StringComparer.Ordinal);
+
+        Assert.Contains("bash", shells);
+        Assert.Contains("direct", shells);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains("cmd", shells);
+            Assert.DoesNotContain("sh", shells);
+        }
+        else
+        {
+            Assert.Contains("sh", shells);
+            Assert.Contains("zsh", shells);
+            Assert.DoesNotContain("cmd", shells);
+        }
+    }
+
+    [Fact]
+    public void SystemProbeReportsOsSummaryAndAvailableShell()
+    {
+        EnvironmentReport report = EnvironmentProbe.RunSystemProbe();
+        Assert.False(string.IsNullOrWhiteSpace(report.OsSummary));
+        Assert.NotEmpty(report.Shells);
+        Assert.Contains(report.Shells, s => s.Available);
+    }
+
+    [Fact]
+    public void SafeSha256ManagedMatchesSystemSha256AndHmacAcrossBlockBoundaries()
+    {
+        int[] lengths = [0, 1, 3, 55, 56, 57, 63, 64, 65, 128, 1000, 70000];
+        foreach (int len in lengths)
+        {
+            byte[] data = new byte[len];
+            for (int i = 0; i < len; i++) data[i] = (byte)((i * 31 + 17) & 0xFF);
+
+            byte[] expected = System.Security.Cryptography.SHA256.HashData(data);
+            byte[] actualSpan = SafeSha256.ComputeManaged(data);
+            Assert.Equal(expected, actualSpan);
+
+            using var ms = new MemoryStream(data, writable: false);
+            byte[] actualStream = SafeSha256.ComputeManaged(ms);
+            Assert.Equal(expected, actualStream);
+        }
+
+        byte[][] keys = [[], new byte[16], new byte[64], new byte[100]];
+        byte[] msg = System.Text.Encoding.UTF8.GetBytes("computer-mcp-bionic-hmac-test");
+        foreach (byte[] key in keys)
+        {
+            for (int i = 0; i < key.Length; i++) key[i] = (byte)(i + 1);
+            byte[] expectedHmac = System.Security.Cryptography.HMACSHA256.HashData(key, msg);
+            byte[] actualHmac = SafeSha256.ComputeManagedHmac(key, msg);
+            Assert.Equal(expectedHmac, actualHmac);
+        }
+    }
+
     private sealed class StubUpstream(string id, string routePath) : IMcpUpstream
     {
         public string Id => id;

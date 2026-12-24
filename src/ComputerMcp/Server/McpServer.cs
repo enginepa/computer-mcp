@@ -1341,7 +1341,13 @@ public sealed class McpServer
                 properties = new
                 {
                     command = new { type = "string" },
-                    shell = new { type = "string", @enum = new[] { "bash", "cmd", "direct", "pwsh" } },
+                    shell = new
+                    {
+                        type = "string",
+                        @enum = OperatingSystem.IsWindows()
+                            ? new[] { "bash", "cmd", "direct", "pwsh" }
+                            : new[] { "bash", "sh", "zsh", "direct", "pwsh" },
+                    },
                     cwd = new { type = "string" },
                     timeoutMs = new { type = "integer" },
                     background = new { type = "boolean" },

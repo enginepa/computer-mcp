@@ -552,7 +552,7 @@ public sealed class WorkspaceRulesInjector
 
     private static string ComputeShortHash(string text)
     {
-        byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(text));
+        byte[] bytes = SafeSha256.HashData(Encoding.UTF8.GetBytes(text));
         return Convert.ToHexString(bytes, 0, 6);
     }
 }

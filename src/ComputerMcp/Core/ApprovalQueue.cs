@@ -450,7 +450,7 @@ public sealed class ApprovalQueue
 
     private string ComputeSignature(string id)
     {
-        byte[] mac = HMACSHA256.HashData(_hmacKey, Encoding.UTF8.GetBytes(id));
+        byte[] mac = SafeSha256.HmacHashData(_hmacKey, Encoding.UTF8.GetBytes(id));
         return Convert.ToHexString(mac, 0, 16).ToLowerInvariant();
     }
 

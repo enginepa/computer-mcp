@@ -112,8 +112,8 @@ public sealed class OAuthStore
     public bool VerifyPassword(string? input)
     {
         if (string.IsNullOrEmpty(_password) || string.IsNullOrEmpty(input)) return false;
-        byte[] expected = SHA256.HashData(Utf8NoBom.GetBytes(_password));
-        byte[] actual = SHA256.HashData(Utf8NoBom.GetBytes(input));
+        byte[] expected = SafeSha256.HashData(Utf8NoBom.GetBytes(_password));
+        byte[] actual = SafeSha256.HashData(Utf8NoBom.GetBytes(input));
         return CryptographicOperations.FixedTimeEquals(expected, actual);
     }
 
@@ -275,7 +275,7 @@ public sealed class OAuthStore
         if (!IsValidPkceVerifier(codeVerifier))
             return (null, "invalid_grant");
 
-        string computed = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier!)));
+        string computed = Base64UrlEncode(SafeSha256.HashData(Encoding.ASCII.GetBytes(codeVerifier!)));
         if (!FixedTimeEqualsUtf8(record.CodeChallenge, computed))
             return (null, "invalid_grant");
 
@@ -419,8 +419,8 @@ public sealed class OAuthStore
 
         if (!string.IsNullOrEmpty(_staticBearerToken))
         {
-            byte[] a = SHA256.HashData(Utf8NoBom.GetBytes(_staticBearerToken));
-            byte[] b = SHA256.HashData(Utf8NoBom.GetBytes(token));
+            byte[] a = SafeSha256.HashData(Utf8NoBom.GetBytes(_staticBearerToken));
+            byte[] b = SafeSha256.HashData(Utf8NoBom.GetBytes(token));
             if (CryptographicOperations.FixedTimeEquals(a, b)) return true;
         }
 
@@ -610,7 +610,7 @@ public sealed class OAuthStore
     }
 
     public static string HashToken(string rawToken) =>
-        Convert.ToHexString(SHA256.HashData(Utf8NoBom.GetBytes(rawToken)));
+        Convert.ToHexString(SafeSha256.HashData(Utf8NoBom.GetBytes(rawToken)));
 
     public static string GenerateRandomUrlToken(int numBytes)
     {

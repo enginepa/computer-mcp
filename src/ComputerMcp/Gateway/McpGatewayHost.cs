@@ -843,7 +843,7 @@ public sealed class McpGatewayHost
         string authHeader = ctx.Request.Headers.Authorization.FirstOrDefault() ?? string.Empty;
         if (!string.IsNullOrWhiteSpace(authHeader))
         {
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(authHeader));
+            byte[] hash = SafeSha256.HashData(Encoding.UTF8.GetBytes(authHeader));
             return "tok_" + Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
         }
 

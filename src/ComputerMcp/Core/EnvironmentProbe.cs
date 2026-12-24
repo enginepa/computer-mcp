@@ -391,7 +391,10 @@ public sealed class EnvironmentProbe
         }
         else if (OperatingSystem.IsLinux())
         {
-            osName = "Linux";
+            bool isAndroid = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ANDROID_ROOT"))
+                || File.Exists("/system/build.prop")
+                || RuntimeInformation.RuntimeIdentifier.Contains("bionic", StringComparison.OrdinalIgnoreCase);
+            osName = isAndroid ? "Android" : "Linux";
         }
         else if (OperatingSystem.IsMacOS())
         {
@@ -420,15 +423,35 @@ public sealed class EnvironmentProbe
         Func<string, bool>? fileExists = null)
     {
         Func<string, string?> finder = findOnPath ?? ProcessJobManager.FindOnPath;
-        string? onPath = finder("agy.exe") ?? finder("agy.cmd");
-        if (!string.IsNullOrWhiteSpace(onPath)) return onPath;
-
-        string appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrWhiteSpace(appData)) return null;
-
-        string fallback = Path.Combine(appData, "agy", "bin", "agy.exe");
         Func<string, bool> exists = fileExists ?? File.Exists;
-        return exists(fallback) ? fallback : null;
+
+        if (OperatingSystem.IsWindows() || localAppData is not null)
+        {
+            string? onPath = finder("agy.exe") ?? finder("agy.cmd");
+            if (!string.IsNullOrWhiteSpace(onPath)) return onPath;
+
+            string appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(appData)) return null;
+
+            string fallback = Path.Combine(appData, "agy", "bin", "agy.exe");
+            return exists(fallback) ? fallback : null;
+        }
+
+        string? unixOnPath = finder("agy");
+        if (!string.IsNullOrWhiteSpace(unixOnPath)) return unixOnPath;
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string[] unixFallbacks =
+        [
+            string.IsNullOrWhiteSpace(home) ? string.Empty : Path.Combine(home, ".local", "bin", "agy"),
+            "/data/local/tmp/agyd/bin/agy",
+            "/data/data/com.termux/files/usr/bin/agy",
+        ];
+        foreach (string c in unixFallbacks)
+        {
+            if (!string.IsNullOrWhiteSpace(c) && exists(c)) return c;
+        }
+        return null;
     }
 
     public static string BuildCompactSummary(
@@ -496,22 +519,27 @@ public sealed class EnvironmentProbe
 
     public static EnvironmentReport RunSystemProbe()
     {
+        bool isWindows = OperatingSystem.IsWindows();
         string? bashPath = ProcessJobManager.ResolveGitBashPath();
-        string? pwshPath = FindFirstOnPath("pwsh.exe");
-        string? cmdPath = FindFirstOnPath("cmd.exe");
-        string? gitPath = FindFirstOnPath("git.exe");
-        string? ghPath = FindFirstOnPath("gh.exe");
-        string? dotnetPath = FindFirstOnPath("dotnet.exe");
-        string? pythonPath = FindFirstOnPath("python.exe", "py.exe");
-        string? uvPath = FindFirstOnPath("uv.exe");
-        string? nodePath = FindFirstOnPath("node.exe");
+        string? shPath = isWindows ? null : ProcessJobManager.ResolvePosixShellPath();
+        string? zshPath = isWindows ? null : ProcessJobManager.ResolveZshPath();
+        string? pwshPath = ProcessJobManager.FindExecutableOnPath("pwsh");
+        string? cmdPath = isWindows ? ProcessJobManager.FindOnPath("cmd.exe") : null;
+        string? gitPath = ProcessJobManager.FindExecutableOnPath("git");
+        string? ghPath = ProcessJobManager.FindExecutableOnPath("gh");
+        string? dotnetPath = ProcessJobManager.FindExecutableOnPath("dotnet");
+        string? pythonPath = isWindows
+            ? ProcessJobManager.FindExecutableOnPath("python", "py")
+            : ProcessJobManager.FindExecutableOnPath("python3", "python");
+        string? uvPath = ProcessJobManager.FindExecutableOnPath("uv");
+        string? nodePath = ProcessJobManager.FindExecutableOnPath("node");
         string? agyPath = ResolveAgyPath();
-        string? dshPath = FindFirstOnPath("dsh.exe", "dsh.cmd");
-        string? opencodePath = FindFirstOnPath("opencode.exe", "opencode.cmd");
-        string? claudePath = FindFirstOnPath("claude.exe", "claude.cmd");
-        string? rgPath = FindFirstOnPath("rg.exe");
-        string? fdPath = FindFirstOnPath("fd.exe");
-        string? jqPath = FindFirstOnPath("jq.exe");
+        string? dshPath = ProcessJobManager.FindExecutableOnPath("dsh");
+        string? opencodePath = ProcessJobManager.FindExecutableOnPath("opencode");
+        string? claudePath = ProcessJobManager.FindExecutableOnPath("claude");
+        string? rgPath = ProcessJobManager.FindExecutableOnPath("rg");
+        string? fdPath = ProcessJobManager.FindExecutableOnPath("fd");
+        string? jqPath = ProcessJobManager.FindExecutableOnPath("jq");
 
         // Probe versions with bounded concurrency and generous timeout so cold runtimes (dotnet/node) never drop out
         var probeSemaphore = new SemaphoreSlim(4, 4);
@@ -519,6 +547,7 @@ public sealed class EnvironmentProbe
         var versionTasks = new Dictionary<string, Task<string?>>(StringComparer.OrdinalIgnoreCase)
         {
             ["bash"] = ProbeV(bashPath, "--version"),
+            ["zsh"] = ProbeV(zshPath, "--version"),
             ["pwsh"] = ProbeV(pwshPath, "--version"),
             ["git"] = ProbeV(gitPath, "--version"),
             ["gh"] = ProbeV(ghPath, "--version"),
@@ -538,13 +567,24 @@ public sealed class EnvironmentProbe
         Task.WhenAll(versionTasks.Values).GetAwaiter().GetResult();
         string? V(string key) => versionTasks.TryGetValue(key, out var t) ? t.Result : null;
 
-        var shells = new List<ShellProbeEntry>
+        var shells = new List<ShellProbeEntry>();
+        if (isWindows)
         {
-            new("bash", "Git Bash", !string.IsNullOrWhiteSpace(bashPath), bashPath, V("bash")),
-            new("pwsh", "PowerShell 7", !string.IsNullOrWhiteSpace(pwshPath), pwshPath, V("pwsh")),
-            new("cmd", "Command Prompt", !string.IsNullOrWhiteSpace(cmdPath), cmdPath, "system"),
-            new("direct", "Direct Process", true, null, "builtin"),
-        };
+            shells.Add(new("bash", "Git Bash", !string.IsNullOrWhiteSpace(bashPath), bashPath, V("bash")));
+            shells.Add(new("pwsh", "PowerShell 7", !string.IsNullOrWhiteSpace(pwshPath), pwshPath, V("pwsh")));
+            shells.Add(new("cmd", "Command Prompt", !string.IsNullOrWhiteSpace(cmdPath), cmdPath, "system"));
+            shells.Add(new("direct", "Direct Process", true, null, "builtin"));
+        }
+        else
+        {
+            if (!string.IsNullOrWhiteSpace(zshPath) || OperatingSystem.IsMacOS())
+                shells.Add(new("zsh", "Zsh", !string.IsNullOrWhiteSpace(zshPath), zshPath, V("zsh")));
+            shells.Add(new("bash", "Bash", !string.IsNullOrWhiteSpace(bashPath), bashPath, V("bash")));
+            shells.Add(new("sh", "POSIX sh", !string.IsNullOrWhiteSpace(shPath), shPath, "system"));
+            if (!string.IsNullOrWhiteSpace(pwshPath))
+                shells.Add(new("pwsh", "PowerShell 7", true, pwshPath, V("pwsh")));
+            shells.Add(new("direct", "Direct Process", true, null, "builtin"));
+        }
 
         var scriptRuntimes = new List<ShellProbeEntry>
         {
@@ -619,16 +659,6 @@ public sealed class EnvironmentProbe
             tools,
             summary,
             osSummary);
-    }
-
-    private static string? FindFirstOnPath(params string[] candidates)
-    {
-        foreach (string name in candidates)
-        {
-            string? found = ProcessJobManager.FindOnPath(name);
-            if (!string.IsNullOrWhiteSpace(found)) return found;
-        }
-        return null;
     }
 
     private static Task<string?> TryGetVersionAsync(string? executablePath, string args, SemaphoreSlim gate)

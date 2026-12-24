@@ -87,7 +87,7 @@ public static class SearchTools
             };
         }
 
-        string? rgExe = ProcessJobManager.FindOnPath("rg.exe");
+        string? rgExe = ProcessJobManager.FindExecutableOnPath("rg");
 
         if (!string.IsNullOrEmpty(rgExe))
         {
@@ -360,7 +360,7 @@ public static class SearchTools
         }
 
         int cap = Math.Clamp(maxResults, 1, 500);
-        string? fdExe = ProcessJobManager.FindOnPath("fd.exe");
+        string? fdExe = ProcessJobManager.FindExecutableOnPath("fd");
 
         if (!string.IsNullOrEmpty(fdExe))
         {

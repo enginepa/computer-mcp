@@ -546,7 +546,7 @@ public sealed class RuntimeSettingsPatch
 /// </summary>
 public sealed class RuntimeSettings
 {
-    public static readonly string[] ValidShells = ["bash", "pwsh", "cmd", "direct"];
+    public static readonly string[] ValidShells = ["bash", "sh", "zsh", "pwsh", "cmd", "direct"];
     public static readonly string[] ValidScriptRuntimes = ["python", "node"];
     public static readonly string[] ValidNotificationTypes = ["toast", "mcp", "webhook", "http"];
     public static readonly string[] ValidNotificationMethods = ["POST", "PUT"];
