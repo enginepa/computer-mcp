@@ -6,7 +6,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Gateway;
+#if WINDOWS_GUI
 using ComputerMcp.Gui;
+#endif
 using ComputerMcp.L1;
 
 namespace ComputerMcp.Server;
@@ -35,7 +37,7 @@ public sealed class McpServer
     private readonly WorkspaceRulesInjector _rulesInjector;
     private readonly Core.AuditLogger _auditLogger;
     private readonly TokenMetricsCollector _tokenMetrics;
-    private readonly GuiServer _guiServer;
+    private readonly IGuiBackend _guiBackend;
     private readonly HashSet<string> _guiToolNames;
     private readonly IReadOnlyDictionary<string, IMcpUpstream> _upstreams;
     private readonly EnvironmentProbe _envProbe;
@@ -51,7 +53,7 @@ public sealed class McpServer
         ProcessJobManager? jobManager = null,
         WorkspaceRulesInjector? rulesInjector = null,
         Core.AuditLogger? auditLogger = null,
-        GuiServer? guiServer = null,
+        IGuiBackend? guiServer = null,
         IReadOnlyDictionary<string, IMcpUpstream>? upstreams = null,
         TokenMetricsCollector? tokenMetrics = null,
         EnvironmentProbe? envProbe = null,
@@ -63,8 +65,12 @@ public sealed class McpServer
         _rulesInjector = rulesInjector ?? new WorkspaceRulesInjector();
         _auditLogger = auditLogger ?? new Core.AuditLogger();
         _tokenMetrics = tokenMetrics ?? new TokenMetricsCollector();
-        _guiServer = guiServer ?? new GuiServer();
-        _guiToolNames = ExtractGuiToolNames(_guiServer);
+#if WINDOWS_GUI
+        _guiBackend = guiServer ?? new GuiServer();
+#else
+        _guiBackend = guiServer ?? new NullGuiBackend();
+#endif
+        _guiToolNames = ExtractGuiToolNames(_guiBackend);
         _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
         _envProbe = envProbe ?? EnvironmentProbe.Current;
         _settings = settings ?? RuntimeSettings.Current;
@@ -82,7 +88,10 @@ public sealed class McpServer
 
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
     public int ActiveCallCount => Volatile.Read(ref _activeCallCount);
-    public StrategyCache StrategyCache => _guiServer.SnapshotEngine.StrategyCache;
+    public IGuiBackend GuiBackend => _guiBackend;
+#if WINDOWS_GUI
+    public StrategyCache? StrategyCache => (_guiBackend as GuiServer)?.SnapshotEngine.StrategyCache;
+#endif
     public WorkerBindingStore WorkerBindings => _workerBindings;
 
     public void ClearSession(string sessionId)
@@ -331,7 +340,7 @@ public sealed class McpServer
                         ["arguments"] = args.DeepClone(),
                     },
                 };
-                JsonObject? guiResp = await _guiServer.HandleMessageAsync(guiReq);
+                JsonObject? guiResp = await _guiBackend.HandleMessageAsync(guiReq);
                 sw.Stop();
                 JsonObject finalGuiResp = guiResp ?? Ok(idNode, MakeTextResult(new { ok = true }));
                 bool guiOk = finalGuiResp["error"] is null && finalGuiResp["result"]?["isError"]?.GetValue<bool>() != true;
@@ -1279,7 +1288,7 @@ public sealed class McpServer
             ["id"] = 0,
             ["method"] = "tools/list",
         };
-        JsonObject? guiResp = _guiServer.HandleMessage(guiListReq);
+        JsonObject? guiResp = _guiBackend.HandleMessage(guiListReq);
         if (guiResp?["result"]?["tools"] is JsonArray guiTools)
         {
             foreach (JsonNode? t in guiTools)
@@ -1293,10 +1302,10 @@ public sealed class McpServer
         return all;
     }
 
-    private static HashSet<string> ExtractGuiToolNames(GuiServer guiServer)
+    private static HashSet<string> ExtractGuiToolNames(IGuiBackend guiBackend)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
-        JsonObject? resp = guiServer.HandleMessage(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 0, ["method"] = "tools/list" });
+        JsonObject? resp = guiBackend.HandleMessage(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 0, ["method"] = "tools/list" });
         if (resp?["result"]?["tools"] is JsonArray arr)
         {
             foreach (JsonNode? t in arr)
