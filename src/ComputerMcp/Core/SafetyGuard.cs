@@ -161,6 +161,12 @@ public static class SafetyGuard
             }
         }
 
+        SafetyCheckResult dlpCheck = EgressDlp.CheckCommand(command);
+        if (!dlpCheck.Allowed)
+        {
+            return dlpCheck;
+        }
+
         return SafetyCheckResult.Ok();
     }
 
