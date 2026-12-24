@@ -13,6 +13,7 @@ using Xunit;
 
 namespace ComputerMcp.Tests;
 
+[Collection("RuntimeSettingsSerial")]
 public sealed class Phase5UiAndProbeTests : IDisposable
 {
     private readonly string _tempDir;

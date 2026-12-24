@@ -37,6 +37,7 @@ public sealed class EndpointGroupConfig
     public bool SafetyGuardEnabled { get; set; } = true;
     public bool InjectWorkspaceRules { get; set; } = true;
     public List<string> AllowedModelPools { get; set; } = [];
+    public List<string> AllowedReadRoots { get; set; } = [];
 
     public static string NormalizePath(string? rawPath)
     {
@@ -80,6 +81,7 @@ public sealed class EndpointGroupConfig
             SafetyGuardEnabled = true,
             InjectWorkspaceRules = true,
             AllowedModelPools = [],
+            AllowedReadRoots = [],
         },
         new EndpointGroupConfig
         {
@@ -91,6 +93,7 @@ public sealed class EndpointGroupConfig
             SafetyGuardEnabled = true,
             InjectWorkspaceRules = false,
             AllowedModelPools = [],
+            AllowedReadRoots = [],
         },
     ];
 
@@ -124,6 +127,7 @@ public sealed class EndpointGroupConfig
         SafetyGuardEnabled = SafetyGuardEnabled,
         InjectWorkspaceRules = InjectWorkspaceRules,
         AllowedModelPools = new List<string>(AllowedModelPools ?? []),
+        AllowedReadRoots = new List<string>(AllowedReadRoots ?? []),
     };
 }
 
@@ -440,6 +444,11 @@ public sealed class RuntimeSettingsData
     public string DefaultShell { get; set; } = "bash";
     public string PreferredScriptRuntime { get; set; } = "python";
     public bool HighRiskConfirmEnabled { get; set; } = true;
+    public bool EgressDlpEnabled { get; set; } = true;
+    public bool StripSensitiveChildEnvVars { get; set; } = true;
+    public List<string> SensitiveReadDenyPaths { get; set; } = [];
+    public List<string> CustomRedactionKeywords { get; set; } = [];
+    public List<string> PrivacyWindowBlocklist { get; set; } = [];
     public List<string> ProtectedDirectories { get; set; } = [];
     public bool DoubleEscStopEnabled { get; set; } = true;
     public bool EdgeGlowEnabled { get; set; } = true;
@@ -473,6 +482,11 @@ public sealed class RuntimeSettingsData
         DefaultShell = DefaultShell,
         PreferredScriptRuntime = PreferredScriptRuntime,
         HighRiskConfirmEnabled = HighRiskConfirmEnabled,
+        EgressDlpEnabled = EgressDlpEnabled,
+        StripSensitiveChildEnvVars = StripSensitiveChildEnvVars,
+        SensitiveReadDenyPaths = new List<string>(SensitiveReadDenyPaths ?? []),
+        CustomRedactionKeywords = new List<string>(CustomRedactionKeywords ?? []),
+        PrivacyWindowBlocklist = new List<string>(PrivacyWindowBlocklist ?? []),
         ProtectedDirectories = new List<string>(ProtectedDirectories ?? []),
         DoubleEscStopEnabled = DoubleEscStopEnabled,
         EdgeGlowEnabled = EdgeGlowEnabled,
@@ -504,6 +518,11 @@ public sealed class RuntimeSettingsPatch
     public string? DefaultShell { get; set; }
     public string? PreferredScriptRuntime { get; set; }
     public bool? HighRiskConfirmEnabled { get; set; }
+    public bool? EgressDlpEnabled { get; set; }
+    public bool? StripSensitiveChildEnvVars { get; set; }
+    public List<string>? SensitiveReadDenyPaths { get; set; }
+    public List<string>? CustomRedactionKeywords { get; set; }
+    public List<string>? PrivacyWindowBlocklist { get; set; }
     public List<string>? ProtectedDirectories { get; set; }
     public bool? DoubleEscStopEnabled { get; set; }
     public bool? EdgeGlowEnabled { get; set; }
@@ -589,6 +608,31 @@ public sealed class RuntimeSettings
     public bool HighRiskConfirmEnabled
     {
         get { lock (_gate) return _data.HighRiskConfirmEnabled; }
+    }
+
+    public bool EgressDlpEnabled
+    {
+        get { lock (_gate) return _data.EgressDlpEnabled; }
+    }
+
+    public bool StripSensitiveChildEnvVars
+    {
+        get { lock (_gate) return _data.StripSensitiveChildEnvVars; }
+    }
+
+    public IReadOnlyList<string> SensitiveReadDenyPaths
+    {
+        get { lock (_gate) return (_data.SensitiveReadDenyPaths ?? []).ToArray(); }
+    }
+
+    public IReadOnlyList<string> CustomRedactionKeywords
+    {
+        get { lock (_gate) return (_data.CustomRedactionKeywords ?? []).ToArray(); }
+    }
+
+    public IReadOnlyList<string> PrivacyWindowBlocklist
+    {
+        get { lock (_gate) return (_data.PrivacyWindowBlocklist ?? []).ToArray(); }
     }
 
     public IReadOnlyList<string> ProtectedDirectories
@@ -757,6 +801,20 @@ public sealed class RuntimeSettings
             }
 
             if (patch.HighRiskConfirmEnabled.HasValue) next.HighRiskConfirmEnabled = patch.HighRiskConfirmEnabled.Value;
+            if (patch.EgressDlpEnabled.HasValue) next.EgressDlpEnabled = patch.EgressDlpEnabled.Value;
+            if (patch.StripSensitiveChildEnvVars.HasValue) next.StripSensitiveChildEnvVars = patch.StripSensitiveChildEnvVars.Value;
+            if (patch.SensitiveReadDenyPaths is not null)
+            {
+                next.SensitiveReadDenyPaths = NormalizeStringList(patch.SensitiveReadDenyPaths);
+            }
+            if (patch.CustomRedactionKeywords is not null)
+            {
+                next.CustomRedactionKeywords = NormalizeStringList(patch.CustomRedactionKeywords);
+            }
+            if (patch.PrivacyWindowBlocklist is not null)
+            {
+                next.PrivacyWindowBlocklist = NormalizeStringList(patch.PrivacyWindowBlocklist);
+            }
             if (patch.DoubleEscStopEnabled.HasValue) next.DoubleEscStopEnabled = patch.DoubleEscStopEnabled.Value;
             if (patch.EdgeGlowEnabled.HasValue) next.EdgeGlowEnabled = patch.EdgeGlowEnabled.Value;
             if (patch.CoachOverlayEnabled.HasValue) next.CoachOverlayEnabled = patch.CoachOverlayEnabled.Value;
@@ -880,6 +938,11 @@ public sealed class RuntimeSettings
             DefaultShell = shell,
             PreferredScriptRuntime = rt,
             HighRiskConfirmEnabled = data.HighRiskConfirmEnabled,
+            EgressDlpEnabled = data.EgressDlpEnabled,
+            StripSensitiveChildEnvVars = data.StripSensitiveChildEnvVars,
+            SensitiveReadDenyPaths = NormalizeStringList(data.SensitiveReadDenyPaths),
+            CustomRedactionKeywords = NormalizeStringList(data.CustomRedactionKeywords),
+            PrivacyWindowBlocklist = NormalizeStringList(data.PrivacyWindowBlocklist),
             ProtectedDirectories = (data.ProtectedDirectories ?? [])
                 .Where(p => !string.IsNullOrWhiteSpace(p))
                 .Select(p => p.Trim())
@@ -947,6 +1010,16 @@ public sealed class RuntimeSettings
             if (seen.Add(name)) result.Add(name);
         }
         return result;
+    }
+
+    private static List<string> NormalizeStringList(IEnumerable<string>? raw)
+    {
+        if (raw is null) return [];
+        return raw
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private static List<string> NormalizeTrustedWorkspaceRoots(IEnumerable<string>? raw)
@@ -1039,6 +1112,8 @@ public sealed class RuntimeSettings
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            var allowedReadRoots = NormalizeTrustedWorkspaceRoots(item.AllowedReadRoots);
+
             string name = string.IsNullOrWhiteSpace(item.Name) ? normPath.TrimStart('/') : item.Name.Trim();
             result.Add(new EndpointGroupConfig
             {
@@ -1050,6 +1125,7 @@ public sealed class RuntimeSettings
                 SafetyGuardEnabled = item.SafetyGuardEnabled,
                 InjectWorkspaceRules = item.InjectWorkspaceRules,
                 AllowedModelPools = allowedPools,
+                AllowedReadRoots = allowedReadRoots,
             });
         }
 

@@ -464,6 +464,8 @@ public sealed class ProcessJobManager
         psi.Environment["LANG"] = "C.UTF-8";
         psi.Environment["NO_COLOR"] = "1";
 
+        EgressDlp.StripSensitiveEnvVars(psi.Environment, (IEnumerable<string>?)extraEnv?.Keys);
+
         if (extraEnv is not null)
         {
             foreach (var kv in extraEnv)

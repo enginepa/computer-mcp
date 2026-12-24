@@ -73,6 +73,20 @@ public static class SearchTools
 
         int cap = Math.Clamp(maxResults, 1, 500);
         int ctx = Math.Clamp(contextLines, 0, 10);
+
+        if (File.Exists(fullPath) && !EgressDlp.CheckReadPath(fullPath).Allowed)
+        {
+            return new
+            {
+                engine = "dlp-filtered",
+                path = fullPath,
+                pattern,
+                count = 0,
+                truncated = false,
+                matches = new List<string>(),
+            };
+        }
+
         string? rgExe = ProcessJobManager.FindOnPath("rg.exe");
 
         if (!string.IsNullOrEmpty(rgExe))
@@ -108,9 +122,35 @@ public static class SearchTools
             psi.ArgumentList.Add(fullPath);
 
             var (stdout, stderr, exitCode) = await RunQuickProcessAsync(psi, 15_000);
-            var lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                .Select(l => TruncateGrepMatchLine(l.TrimEnd('\r'), pattern, ignoreCase))
-                .ToList();
+            var rawLines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var lines = new List<string>();
+            bool lastSkipped = false;
+            foreach (string rawLine in rawLines)
+            {
+                string trimmed = rawLine.TrimEnd('\r');
+                if (trimmed == "--")
+                {
+                    if (!lastSkipped && lines.Count > 0 && lines[^1] != "--")
+                    {
+                        lines.Add("--");
+                    }
+                    continue;
+                }
+
+                string? matchedFile = ExtractGrepFilePath(trimmed, ctx > 0);
+                if (!string.IsNullOrEmpty(matchedFile) && !EgressDlp.CheckReadPath(matchedFile).Allowed)
+                {
+                    lastSkipped = true;
+                    continue;
+                }
+
+                lastSkipped = false;
+                lines.Add(TruncateGrepMatchLine(trimmed, pattern, ignoreCase));
+            }
+            if (lines.Count > 0 && lines[^1] == "--")
+            {
+                lines.RemoveAt(lines.Count - 1);
+            }
             bool truncated = lines.Count > cap;
             if (truncated) lines = lines.Take(cap).ToList();
 
@@ -150,6 +190,7 @@ public static class SearchTools
         foreach (string f in targetFiles)
         {
             if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
+            if (!EgressDlp.CheckReadPath(f).Allowed) continue;
             try
             {
                 if (ctx <= 0)
@@ -235,6 +276,20 @@ public static class SearchTools
     }
 
     private static readonly Regex GrepPrefixRegex = new(@"^(?:[A-Za-z]:)?[^:\r\n]*?(?::\d+:|-\d+-)", RegexOptions.Compiled);
+    private static readonly Regex GrepMatchPathRegex = new(@"^((?:[A-Za-z]:)?[^:\r\n]+?):\d+:", RegexOptions.Compiled);
+    private static readonly Regex GrepContextPathRegex = new(@"^((?:[A-Za-z]:)?[^:\r\n]+?)-\d+-", RegexOptions.Compiled);
+
+    private static string? ExtractGrepFilePath(string line, bool allowContextFormat)
+    {
+        Match m = GrepMatchPathRegex.Match(line);
+        if (m.Success) return m.Groups[1].Value;
+        if (allowContextFormat)
+        {
+            Match cm = GrepContextPathRegex.Match(line);
+            if (cm.Success) return cm.Groups[1].Value;
+        }
+        return null;
+    }
 
     /// <summary>
     /// Truncates overlong single-line grep matches (e.g., minified JS bundles) around the first match
@@ -341,6 +396,7 @@ public static class SearchTools
             var (stdout, stderr, exitCode) = await RunQuickProcessAsync(psi, 15_000);
             var files = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
                 .Select(l => l.TrimEnd('\r'))
+                .Where(f => EgressDlp.CheckReadPath(f).Allowed)
                 .ToList();
             bool truncated = files.Count > cap;
             if (truncated) files = files.Take(cap).ToList();
@@ -363,6 +419,7 @@ public static class SearchTools
         string? extNorm = string.IsNullOrWhiteSpace(extension) ? null : "." + extension.TrimStart('.');
         foreach (string f in EnumerateSafeFiles(fullPath, includeIgnored))
         {
+            if (!EgressDlp.CheckReadPath(f).Allowed) continue;
             if (extNorm is not null && !f.EndsWith(extNorm, StringComparison.OrdinalIgnoreCase)) continue;
             if (!string.IsNullOrWhiteSpace(pattern) && !f.Contains(pattern, StringComparison.OrdinalIgnoreCase)) continue;
             results.Add(f);

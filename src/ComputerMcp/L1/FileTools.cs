@@ -221,6 +221,12 @@ public static class FileTools
 
     public static object ReadFile(string path, int offset = 0, int length = 400, bool lineNumbers = true)
     {
+        var dlpCheck = EgressDlp.CheckReadPath(path);
+        if (!dlpCheck.Allowed)
+        {
+            throw new InvalidOperationException($"[{dlpCheck.Code}] {dlpCheck.Reason} 建议：{dlpCheck.Alternative}");
+        }
+
         string fullPath = Path.GetFullPath(path);
         if (!File.Exists(fullPath))
         {
