@@ -4,7 +4,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
 using ComputerMcp.Gateway;
+#if WINDOWS_GUI
 using ComputerMcp.Gui;
+#endif
 using ComputerMcp.Server;
 
 namespace ComputerMcp;
@@ -18,14 +20,18 @@ public static class Program
         WriteIndented = true,
     };
 
+#if WINDOWS_GUI
     [STAThread]
+#endif
     public static int Main(string[] args)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         Console.InputEncoding = Utf8NoBom;
         Console.OutputEncoding = Utf8NoBom;
+#if WINDOWS_GUI
         NativeInput.EnsureDpiAwareness();
         AppDomain.CurrentDomain.ProcessExit += (_, _) => InputGuard.ReleaseAllHeldInputs();
+#endif
 
         if (args.Contains("--probe", StringComparer.OrdinalIgnoreCase))
         {
@@ -63,13 +69,14 @@ public static class Program
             return 1;
         }
 
-        bool disableTray = args.Contains("--no-tray", StringComparer.OrdinalIgnoreCase)
-            || string.Equals(Environment.GetEnvironmentVariable("COMPUTER_MCP_NO_TRAY"), "1", StringComparison.OrdinalIgnoreCase)
-            || !Environment.UserInteractive;
-
         var host = new McpGatewayHost(cfg, password, staticToken, setGlobalSettings: true);
         var app = host.BuildWebApplication();
         Console.Error.WriteLine($"[ComputerMcp] Gateway v1.7.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
+
+#if WINDOWS_GUI
+        bool disableTray = args.Contains("--no-tray", StringComparer.OrdinalIgnoreCase)
+            || string.Equals(Environment.GetEnvironmentVariable("COMPUTER_MCP_NO_TRAY"), "1", StringComparison.OrdinalIgnoreCase)
+            || !Environment.UserInteractive;
 
         if (disableTray)
         {
@@ -79,8 +86,13 @@ public static class Program
 
         // Run synchronously on the calling [STAThread] main thread — never across an await!
         return RunGatewayWithTray(cfg, host, app);
+#else
+        await app.RunAsync();
+        return 0;
+#endif
     }
 
+#if WINDOWS_GUI
     private static int RunGatewayWithTray(GatewayConfig cfg, McpGatewayHost host, Microsoft.AspNetCore.Builder.WebApplication app)
     {
         using var cts = new CancellationTokenSource();
@@ -134,6 +146,7 @@ public static class Program
 
         return 0;
     }
+#endif
 
     private static int RunProbe()
     {

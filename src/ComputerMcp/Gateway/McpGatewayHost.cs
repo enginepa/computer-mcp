@@ -7,7 +7,9 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ComputerMcp.Core;
+#if WINDOWS_GUI
 using ComputerMcp.Gui;
+#endif
 using ComputerMcp.L1;
 using ComputerMcp.Server;
 using Microsoft.AspNetCore.Builder;
@@ -33,7 +35,9 @@ public sealed class McpGatewayHost
     private readonly TokenMetricsCollector _tokenMetrics;
     private readonly RuntimeSettings _settings;
     private readonly EnvironmentProbe _envProbe;
+#if WINDOWS_GUI
     private readonly StrategyCache _strategyCache;
+#endif
     private readonly ProcessJobManager _jobManager;
     private readonly JobNotifier _jobNotifier;
     private readonly ApprovalQueue _approvalQueue;
@@ -71,7 +75,9 @@ public sealed class McpGatewayHost
             RuntimeSettings.Current = _settings;
         }
         _envProbe = envProbe ?? EnvironmentProbe.Current;
+#if WINDOWS_GUI
         _strategyCache = new StrategyCache(stateStore: _stateStore);
+#endif
 
         foreach (var route in config.Routes.Where(r => r.Enabled && !string.IsNullOrWhiteSpace(r.Path)))
         {
@@ -112,7 +118,11 @@ public sealed class McpGatewayHost
             _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", sb.ToString(), eventName: "approval_required"));
         };
 
+#if WINDOWS_GUI
         var guiServer = new GuiServer(new SnapshotEngine(_strategyCache));
+#else
+        IGuiBackend guiServer = new NullGuiBackend();
+#endif
         _computerServer = new McpServer(
             jobManager: _jobManager,
             auditLogger: _auditLogger,
@@ -129,7 +139,9 @@ public sealed class McpGatewayHost
     public RuntimeSettings Settings => _settings;
     public EnvironmentProbe EnvProbe => _envProbe;
     public TokenMetricsCollector TokenMetrics => _tokenMetrics;
+#if WINDOWS_GUI
     public StrategyCache StrategyCache => _strategyCache;
+#endif
     public JobNotifier Notifier => _jobNotifier;
     public ApprovalQueue Approvals => _approvalQueue;
     internal ProcessJobManager JobManager => _jobManager;
@@ -1700,6 +1712,7 @@ public sealed class McpGatewayHost
         {
             if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             string? q = ctx.Request.Query["q"].FirstOrDefault();
             var items = _strategyCache.GetProfileViews(q);
             return Results.Json(new
@@ -1709,12 +1722,23 @@ public sealed class McpGatewayHost
                 knownMethods = StrategyCache.AllKnownMethods,
                 items,
             });
+#else
+            return Results.Json(new
+            {
+                count = 0,
+                total = 0,
+                knownMethods = Array.Empty<string>(),
+                items = Array.Empty<object>(),
+                available = false,
+            });
+#endif
         });
 
         app.MapPost("/api/strategy/pin", async (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             if (!HasJsonContentType(ctx))
             {
                 ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
@@ -1751,12 +1775,17 @@ public sealed class McpGatewayHost
                 ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
+#else
+            ctx.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "StrategyCache is unavailable in headless/non-Windows build" });
+#endif
         });
 
         app.MapPost("/api/strategy/reset", async (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             StrategyResetRequest? body = null;
             if (HasJsonContentType(ctx))
             {
@@ -1782,20 +1811,29 @@ public sealed class McpGatewayHost
                 int cleared = _strategyCache.Clear();
                 await ctx.Response.WriteAsJsonAsync(new { ok = true, cleared });
             }
+#else
+            ctx.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "StrategyCache is unavailable in headless/non-Windows build" });
+#endif
         });
 
         app.MapGet("/api/strategy/export", (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             ctx.Response.Headers["Content-Disposition"] = "attachment; filename=\"strategy-cache.json\"";
             return Results.Content(_strategyCache.ExportJson(), "application/json; charset=utf-8");
+#else
+            return Results.Json(new { ok = false, error = "StrategyCache is unavailable in headless/non-Windows build" }, statusCode: StatusCodes.Status501NotImplemented);
+#endif
         });
 
         app.MapPost("/api/strategy/import", async (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             if (!HasJsonContentType(ctx))
             {
                 ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
@@ -1832,6 +1870,10 @@ public sealed class McpGatewayHost
                 ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
+#else
+            ctx.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "StrategyCache is unavailable in headless/non-Windows build" });
+#endif
         });
 
         // --- v1.6.0: Recent Audit / Block Summary API (/api/audit/recent) ---
@@ -2027,18 +2069,28 @@ public sealed class McpGatewayHost
         {
             if (!AuthorizeControlPlane(ctx)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             var items = IconMatcher.ListIcons();
             return Results.Json(new
             {
                 count = items.Count,
                 items,
             });
+#else
+            return Results.Json(new
+            {
+                count = 0,
+                items = Array.Empty<object>(),
+                available = false,
+            });
+#endif
         });
 
         app.MapPost("/api/icons", async (HttpContext ctx) =>
         {
             if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
             ctx.Response.Headers["Cache-Control"] = "no-store";
+#if WINDOWS_GUI
             if (!HasJsonContentType(ctx))
             {
                 ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
@@ -2084,13 +2136,17 @@ public sealed class McpGatewayHost
                 ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
             }
+#else
+            ctx.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Icon library is unavailable in headless/non-Windows build" });
+#endif
         });
 
         app.MapDelete("/api/icons/{name}", (HttpContext ctx, string name) =>
         {
             if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return Results.Empty;
             ctx.Response.Headers["Cache-Control"] = "no-store";
-
+#if WINDOWS_GUI
             string decodedName = Uri.UnescapeDataString(name ?? string.Empty);
             if (string.IsNullOrWhiteSpace(decodedName))
             {
@@ -2114,6 +2170,9 @@ public sealed class McpGatewayHost
             {
                 return Results.BadRequest(new { ok = false, error = ex.Message });
             }
+#else
+            return Results.Json(new { ok = false, error = "Icon library is unavailable in headless/non-Windows build" }, statusCode: StatusCodes.Status501NotImplemented);
+#endif
         });
 
         app.MapGet("/api/overview", (HttpContext ctx) =>
@@ -2125,7 +2184,11 @@ public sealed class McpGatewayHost
 
             return Results.Json(new
             {
+#if WINDOWS_GUI
                 elevated = WindowTools.IsCurrentProcessElevated() == true,
+#else
+                elevated = false,
+#endif
                 activeCalls = _computerServer.ActiveCallCount,
                 health = new
                 {
@@ -2226,6 +2289,7 @@ public sealed class McpGatewayHost
         });
     }
 
+#if WINDOWS_GUI
     private const uint Th32csSnapProcess = 0x00000002;
     private static readonly IntPtr InvalidHandleValue = new(-1);
 
@@ -2256,10 +2320,12 @@ public sealed class McpGatewayHost
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
+#endif
 
     private HashSet<int> GetSpawnedDescendantPids()
     {
         int selfPid = Environment.ProcessId;
+#if WINDOWS_GUI
         var childrenMap = new Dictionary<int, List<int>>();
         IntPtr snap = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
         if (snap != InvalidHandleValue)
@@ -2322,6 +2388,17 @@ public sealed class McpGatewayHost
         }
 
         return result;
+#else
+        var result = new HashSet<int>();
+        foreach (int trackedPid in _jobManager.GetTrackedActivePids())
+        {
+            if (trackedPid > 4 && trackedPid != selfPid)
+            {
+                result.Add(trackedPid);
+            }
+        }
+        return result;
+#endif
     }
 
     private static string RenderApprovalHtml(string heading, string detail, string? id, string? sig, ApprovalStatus? status)
@@ -2761,6 +2838,7 @@ public sealed class McpGatewayHost
         public List<WorkerTierTarget>? Targets { get; set; }
     }
 
+#if WINDOWS_GUI
     private sealed class StrategyPinRequest
     {
         public string? Key { get; set; }
@@ -2775,6 +2853,7 @@ public sealed class McpGatewayHost
         public string? Key { get; set; }
         public bool All { get; set; }
     }
+#endif
 
     private sealed class NotifyRequest
     {
@@ -2791,6 +2870,7 @@ public sealed class McpGatewayHost
         public string? Password { get; set; }
     }
 
+#if WINDOWS_GUI
     private const int MaxIconPngBytes = 256 * 1024;
     private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -2864,6 +2944,7 @@ public sealed class McpGatewayHost
         pngBytes = decoded;
         return true;
     }
+#endif
 
     private object ReadLogTail(string source, int limit, string? filter)
     {
@@ -2951,12 +3032,14 @@ public sealed class McpGatewayHost
         return new { source = "audit", file = fileNameOnly, count = items.Count, items };
     }
 
+#if WINDOWS_GUI
     private sealed class IconUploadRequest
     {
         public string? Name { get; set; }
         public string? DataUri { get; set; }
         public string? Base64 { get; set; }
     }
+#endif
 
     private sealed class AdminPasswordChangeRequest
     {

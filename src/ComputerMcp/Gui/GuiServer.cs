@@ -13,8 +13,10 @@ namespace ComputerMcp.Gui;
 
 internal sealed record ForegroundWindowSummary(long Hwnd, string Title, string ProcessName, string WindowClass = "");
 
-public sealed class GuiServer
+public sealed class GuiServer : IGuiBackend
 {
+    public bool IsAvailable => true;
+    public string BackendName => "windows-uia-ocr";
     private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
     {
         "2025-11-25",
