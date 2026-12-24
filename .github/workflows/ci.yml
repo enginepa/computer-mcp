@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows (full + headless)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build solution (Release)
+        run: dotnet build ComputerMcp.slnx -c Release -v minimal
+
+      - name: Run unit tests
+        run: dotnet test ComputerMcp.slnx -c Release --no-build --logger "console;verbosity=minimal"
+
+      - name: Probe headless build
+        run: dotnet run --project src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release --no-build -- --probe
+
+  build-headless:
+    name: Headless (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build headless ComputerMcp (net11.0 Release)
+        run: dotnet build src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release -v minimal
+
+      - name: Probe headless build
+        run: dotnet run --project src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release --no-build -- --probe
