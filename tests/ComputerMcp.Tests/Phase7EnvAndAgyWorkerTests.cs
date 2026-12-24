@@ -29,7 +29,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             new("agy", true, "agy", "1.0", IsWorkerPool: true),
             new("dsh", true, "dsh", "1.0", IsWorkerPool: true),
         };
-        var pools = new List<string> { "dsh-1214", "dsh", "agy" };
+        var pools = new List<string> { "dsh", "agy" };
         var tools = new List<ToolProbeEntry>
         {
             new("rg", true, "rg", "14.1", "fallback", "scoop install ripgrep", "winget install BurntSushi.ripgrep.MSVC"),
@@ -86,7 +86,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
         Assert.Equal("Win11-x64", probe.OsSummary);
 
         string s1 = probe.BuildCompactSummary(settings);
-        Assert.Equal("Env[os:Win11-x64|sh:bash*(pwsh/cmd/direct)|script:python*(node)|cli:git|workers:dsh-1214/dsh/agy|tools:rg]", s1);
+        Assert.Equal("Env[os:Win11-x64|sh:bash*(pwsh/cmd/direct)|script:python*(node)|cli:git|workers:dsh/agy|tools:rg]", s1);
         Assert.Equal("Win11-x64; default sh=bash, script=python", probe.BuildShortRuntimeHint(settings));
 
         settings.ApplyPatch(new RuntimeSettingsPatch
@@ -96,7 +96,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
         });
 
         string s2 = probe.BuildCompactSummary(settings);
-        Assert.Equal("Env[os:Win11-x64|sh:pwsh*(bash/cmd/direct)|script:node*(python)|cli:git|workers:dsh-1214/dsh/agy|tools:rg]", s2);
+        Assert.Equal("Env[os:Win11-x64|sh:pwsh*(bash/cmd/direct)|script:node*(python)|cli:git|workers:dsh/agy|tools:rg]", s2);
         Assert.Equal("Win11-x64; default sh=pwsh, script=node", probe.BuildShortRuntimeHint(settings));
     }
 
@@ -118,7 +118,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
         string instr1 = init1!["result"]!["instructions"]!.GetValue<string>();
         Assert.Contains("os:Win11-x64", instr1);
         Assert.Contains("sh:bash*(pwsh/cmd/direct)|script:python*(node)", instr1);
-        Assert.Contains("workers:dsh-1214/dsh/agy", instr1);
+        Assert.Contains("workers:dsh/agy", instr1);
 
         var list1 = await server.HandleMessageAsync(new JsonObject
         {
@@ -668,7 +668,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             // 3. Auto mode skips disabled channels and records disabled_by_policy
             var autoPolicy = new WorkerPolicySettings
             {
-                DisabledChannels = ["dsh-1214", "dsh"],
+                DisabledChannels = ["dsh"],
             };
             object autoRes = await WorkerTools.DispatchWorkerCoreAsync(
                 workdir: tempDir,
@@ -696,17 +696,14 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Equal("completed", autoNode["status"]!.GetValue<string>());
             Assert.Equal("opencode", autoNode["channelUsed"]!.GetValue<string>());
             var attempts = autoNode["attempts"]!.AsArray();
-            Assert.Equal("dsh-1214", attempts[0]!["channel"]!.GetValue<string>());
+            Assert.Equal("dsh", attempts[0]!["channel"]!.GetValue<string>());
             Assert.True(attempts[0]!["skipped"]!.GetValue<bool>());
             Assert.Equal("disabled_by_policy", attempts[0]!["reason"]!.GetValue<string>());
-            Assert.Equal("dsh", attempts[1]!["channel"]!.GetValue<string>());
-            Assert.True(attempts[1]!["skipped"]!.GetValue<bool>());
-            Assert.Equal("disabled_by_policy", attempts[1]!["reason"]!.GetValue<string>());
 
             // 4. Auto mode throws ERR_WORKER_CHANNEL_DISABLED when all candidates are disabled
             var allDisabled = new WorkerPolicySettings
             {
-                DisabledChannels = ["agy", "dsh-1214", "dsh", "opencode", "claude"],
+                DisabledChannels = ["agy", "dsh", "opencode", "claude"],
             };
             var allEx = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
                 WorkerTools.DispatchWorkerCoreAsync(
@@ -745,12 +742,12 @@ public sealed class Phase7EnvAndAgyWorkerTests
         {
             var policy = new WorkerPolicySettings
             {
-                // Disable agy:gemini-helium-high (first in coding) and dsh-1214 (third in coding)
+                // Disable agy:gemini-helium-high (first in coding) and dsh (third in coding)
                 DisabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["agy"] = ["gemini-helium-high"],
                 },
-                DisabledChannels = ["dsh-1214"],
+                DisabledChannels = ["dsh"],
             };
 
             // 1. First candidate disabled by model policy -> second hits 429 -> third disabled by channel -> fourth (opencode) succeeds
@@ -797,7 +794,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Equal("agy", attempts[1]!["channel"]!.GetValue<string>());
             Assert.True(attempts[1]!["rateLimited"]!.GetValue<bool>());
 
-            Assert.Equal("dsh-1214", attempts[2]!["channel"]!.GetValue<string>());
+            Assert.Equal("dsh", attempts[2]!["channel"]!.GetValue<string>());
             Assert.True(attempts[2]!["skipped"]!.GetValue<bool>());
             Assert.Equal("disabled_by_policy", attempts[2]!["reason"]!.GetValue<string>());
 
@@ -858,10 +855,10 @@ public sealed class Phase7EnvAndAgyWorkerTests
 
         try
         {
-            // All candidates in 'free' tier (dsh, dsh-1214, opencode) disabled
+            // All candidates in 'free' tier (dsh, opencode) disabled
             var exhaustedPolicy = new WorkerPolicySettings
             {
-                DisabledChannels = ["dsh", "dsh-1214", "opencode"],
+                DisabledChannels = ["dsh", "opencode"],
             };
             var exExhausted = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
                 WorkerTools.DispatchWorkerCoreAsync(
@@ -947,7 +944,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                         [
                             new WorkerTierTarget("  ", "ignored"),
                             new WorkerTierTarget(" AGY ", " gemini-4-neon-high "),
-                            new WorkerTierTarget("DSH-1214", "  "),
+                            new WorkerTierTarget("DSH", "  "),
                         ]),
                         new WorkerTierRoute("free", "自定义免费",
                         [
@@ -964,7 +961,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Equal("自定义编码", coding.Description);
             Assert.Equal(2, coding.Targets.Count);
             Assert.Equal(new WorkerTierTarget("agy", "gemini-4-neon-high"), coding.Targets[0]);
-            Assert.Equal(new WorkerTierTarget("dsh-1214", null), coding.Targets[1]);
+            Assert.Equal(new WorkerTierTarget("dsh", null), coding.Targets[1]);
 
             var free = reloaded.WorkerPolicy.FindTier("free");
             Assert.NotNull(free);

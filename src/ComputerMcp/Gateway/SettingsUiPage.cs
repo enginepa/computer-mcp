@@ -1751,9 +1751,9 @@ internal static class SettingsUiPage
             // -------- Models & Pools Tab --------
             function defaultWorkerTiers() {
               return [
-                { name: 'coding', description: '主力编码', targets: [{ channel: 'agy', model: 'gemini-helium-high' }, { channel: 'dsh-1214', model: null }, { channel: 'opencode', model: null }] },
+                { name: 'coding', description: '主力编码', targets: [{ channel: 'agy', model: 'gemini-helium-high' }, { channel: 'dsh', model: null }, { channel: 'opencode', model: null }] },
                 { name: 'deep', description: '深度推理', targets: [{ channel: 'agy', model: 'gemini-4-hydrogen-high' }, { channel: 'agy', model: 'gemini-helium-xhigh' }] },
-                { name: 'free', description: '免费批处理', targets: [{ channel: 'dsh', model: null }, { channel: 'dsh-1214', model: null }, { channel: 'opencode', model: null }] }
+                { name: 'free', description: '免费批处理', targets: [{ channel: 'dsh', model: null }, { channel: 'opencode', model: null }] }
               ];
             }
             function syncDraftWorkerPolicy(policy) {
@@ -1842,7 +1842,7 @@ internal static class SettingsUiPage
             function renderPools() {
               const wrap = document.getElementById('poolsList');
               if (!wrap) return;
-              const knownCh = ['agy','dsh','dsh-1214','opencode','claude'];
+              const knownCh = ['agy','dsh','opencode','claude'];
               wrap.innerHTML = (draftWorkerPolicy.tiers || []).map((pool, pIdx) => {
                 const isDef = ['coding','deep','free'].includes(pool.name);
                 const rows = (pool.targets || []).map((tg, tIdx) => `

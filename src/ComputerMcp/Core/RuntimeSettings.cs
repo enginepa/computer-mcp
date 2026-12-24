@@ -244,7 +244,7 @@ public sealed class WorkerPolicySettings
             [
                 new WorkerTierTarget("agy", "gemini-helium-high"),
                 new WorkerTierTarget("agy", "gemini-4-neon-high"),
-                new WorkerTierTarget("dsh-1214"),
+                new WorkerTierTarget("dsh"),
                 new WorkerTierTarget("opencode"),
             ]),
         new WorkerTierRoute(
@@ -260,7 +260,6 @@ public sealed class WorkerPolicySettings
             "免费批处理",
             [
                 new WorkerTierTarget("dsh"),
-                new WorkerTierTarget("dsh-1214"),
                 new WorkerTierTarget("opencode"),
             ]),
     ];

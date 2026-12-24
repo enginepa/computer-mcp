@@ -37,16 +37,12 @@ public sealed record ModelRefreshResult(
 /// </summary>
 public static class WorkerModelDiscovery
 {
-    public static readonly string[] KnownChannels = ["agy", "dsh", "dsh-1214", "opencode", "claude"];
+    public static readonly string[] KnownChannels = ["agy", "dsh", "opencode", "claude"];
 
     private static readonly string[] ClaudeAliases = ["sonnet", "opus", "haiku"];
     private static readonly DiscoveredModelInfo[] DefaultDshFallbackModels =
     [
         new("deepseek-ai/DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1017"),
-        new("deepseek-ai/DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
-    ];
-    private static readonly DiscoveredModelInfo[] DefaultDsh1214FallbackModels =
-    [
         new("deepseek-ai/DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
     ];
 
@@ -66,12 +62,6 @@ public static class WorkerModelDiscovery
         string? claudeExe = ProcessJobManager.FindOnPath("claude.exe") ?? ProcessJobManager.FindOnPath("claude.cmd");
         string? agyExe = EnvironmentProbe.ResolveAgyPath();
 
-        string dshPatch1214 = Path.Combine(home, ".dsh", "profiles", "headless", "model-1214.yml");
-        bool dsh1214Avail = !string.IsNullOrWhiteSpace(dshExe) && File.Exists(dshPatch1214);
-        string? dsh1214Skip = string.IsNullOrWhiteSpace(dshExe)
-            ? "dsh CLI 未在 PATH 中找到"
-            : (!File.Exists(dshPatch1214) ? "未找到 model-1214.yml 配置" : null);
-
         string opencodeDefault = Environment.GetEnvironmentVariable("COMPUTER_MCP_OPENCODE_MODEL")
             ?? "opencode/deepseek-v4.1-flash-free";
         string? claudeDefault = TryReadClaudeDefaultModel(Path.Combine(home, ".claude", "settings.json"));
@@ -84,9 +74,6 @@ public static class WorkerModelDiscovery
             BuildChannelInfo("dsh", "DSH Headless", !string.IsNullOrWhiteSpace(dshExe), dshExe,
                 string.IsNullOrWhiteSpace(dshExe) ? "dsh CLI 未在 PATH 中找到" : null,
                 FirstCachedOrFallback(policy, "dsh", DefaultDshFallbackModels.First().Id), policy),
-            BuildChannelInfo("dsh-1214", "DSH 1214", dsh1214Avail, dshExe,
-                dsh1214Skip,
-                FirstCachedOrFallback(policy, "dsh-1214", DefaultDsh1214FallbackModels.First().Id), policy),
             BuildChannelInfo("opencode", "OpenCode", !string.IsNullOrWhiteSpace(opencodeExe), opencodeExe,
                 string.IsNullOrWhiteSpace(opencodeExe) ? "opencode CLI 未在 PATH 中找到" : null,
                 opencodeDefault, policy),
@@ -333,16 +320,6 @@ public static class WorkerModelDiscovery
                 if (models.Count == 0)
                 {
                     models.AddRange(DefaultDshFallbackModels);
-                }
-                return (models, null);
-            }
-            case "dsh-1214":
-            {
-                string patchPath = Path.Combine(home, ".dsh", "profiles", "headless", "model-1214.yml");
-                var models = TryParseYamlFile(patchPath);
-                if (models.Count == 0)
-                {
-                    models.AddRange(DefaultDsh1214FallbackModels);
                 }
                 return (models, null);
             }

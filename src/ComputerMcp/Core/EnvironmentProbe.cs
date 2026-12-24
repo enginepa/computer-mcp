@@ -309,11 +309,7 @@ public sealed class EnvironmentProbe
         };
 
         var workerPools = new List<string>();
-        if (!string.IsNullOrWhiteSpace(dshPath))
-        {
-            workerPools.Add("dsh-1214");
-            workerPools.Add("dsh");
-        }
+        if (!string.IsNullOrWhiteSpace(dshPath)) workerPools.Add("dsh");
         if (!string.IsNullOrWhiteSpace(opencodePath)) workerPools.Add("opencode");
         if (!string.IsNullOrWhiteSpace(claudePath)) workerPools.Add("claude");
         if (!string.IsNullOrWhiteSpace(agyPath)) workerPools.Add("agy");

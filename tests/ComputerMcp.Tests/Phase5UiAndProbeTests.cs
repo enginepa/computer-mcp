@@ -206,7 +206,7 @@ public sealed class Phase5UiAndProbeTests : IDisposable
                 new("git", true, "git", "2.48"),
                 new("dsh", true, "dsh", "1.0", IsWorkerPool: true),
             };
-            var pools = new List<string> { "dsh-1214", "dsh" };
+            var pools = new List<string> { "dsh", "opencode" };
             var tools = new List<ToolProbeEntry>
             {
                 new("rg", true, "rg", "14.1", "grep_code fallback", "scoop install ripgrep", "winget install BurntSushi.ripgrep.MSVC"),
@@ -220,7 +220,7 @@ public sealed class Phase5UiAndProbeTests : IDisposable
         Assert.Equal(1, calls);
         Assert.Contains("os:", r1.CompactSummary);
         Assert.Contains("sh:bash*(pwsh/cmd/direct)", r1.CompactSummary);
-        Assert.Contains("workers:dsh-1214/dsh", r1.CompactSummary);
+        Assert.Contains("workers:dsh/opencode", r1.CompactSummary);
         Assert.Contains("missing:fd", r1.CompactSummary);
 
         // Cached on subsequent read

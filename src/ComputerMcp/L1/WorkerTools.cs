@@ -142,14 +142,13 @@ public static class WorkerTools
             string normalizedChannel = (channel ?? "auto").Trim().ToLowerInvariant();
             string[] channelOrder = normalizedChannel switch
             {
-                "auto" when normalizedBinding is not null => ["agy", "dsh-1214", "dsh", "opencode", "claude"],
-                "auto" => ["dsh-1214", "dsh", "opencode", "claude"],
+                "auto" when normalizedBinding is not null => ["agy", "dsh", "opencode", "claude"],
+                "auto" => ["dsh", "opencode", "claude"],
                 "agy" => ["agy"],
                 "dsh" => ["dsh"],
-                "dsh-1214" => ["dsh-1214"],
                 "opencode" => ["opencode"],
                 "claude" => ["claude"],
-                _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | dsh-1214 | opencode | claude）"),
+                _ => throw new ArgumentException($"不支持的 worker channel: {channel}（允许: auto | agy | dsh | opencode | claude）"),
             };
 
             if (effectivePolicy is not null)
@@ -679,22 +678,11 @@ public static class WorkerTools
     {
         string prompt = $"Read and execute the complete task specification in `{specFile}` strictly.";
         string proxyUrl = Environment.GetEnvironmentVariable("COMPUTER_MCP_PROXY_URL") ?? "http://127.0.0.1:10808";
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
         switch (channel)
         {
             case "agy":
                 return BuildAgyInvocation(prompt, model, resumeSessionId);
-            case "dsh-1214":
-            {
-                if (ProcessJobManager.FindOnPath("dsh.exe") is null && ProcessJobManager.FindOnPath("dsh.cmd") is null)
-                    return (string.Empty, new(), false, "dsh CLI 未在 PATH 中找到");
-                string patchPath = Path.Combine(home, ".dsh", "profiles", "headless", "model-1214.yml");
-                if (!File.Exists(patchPath))
-                    return (string.Empty, new(), false, "未找到 model-1214.yml 配置");
-                string cmd = $"dsh --profile headless --patch \"{patchPath}\" --permission-mode workspace-write --approval-policy never \"{prompt}\"";
-                return (cmd, ClearProxyEnv(), true, null);
-            }
             case "dsh":
             {
                 if (ProcessJobManager.FindOnPath("dsh.exe") is null && ProcessJobManager.FindOnPath("dsh.cmd") is null)
