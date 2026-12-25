@@ -379,6 +379,7 @@ public sealed class McpGatewayHost
             string state = ctx.Request.Query["state"].ToString();
             string challenge = ctx.Request.Query["code_challenge"].ToString();
             string method = ctx.Request.Query["code_challenge_method"].ToString();
+            string lang = ResolveAuthorizeLang(ctx, ctx.Request.Query["lang"].ToString());
 
             if (!_oauth.ValidateClientRedirect(clientId, redirectUri))
             {
@@ -399,17 +400,19 @@ public sealed class McpGatewayHost
                 MaxAge = TimeSpan.FromMinutes(10),
             });
 
-            string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, csrfToken, error: null);
+            string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, csrfToken, lang, error: null);
             return Results.Content(html, "text/html; charset=utf-8");
         });
 
         app.MapPost("/authorize", async (HttpContext ctx) =>
         {
             ApplyOAuthSecurityHeaders(ctx);
+            string headerLang = ResolveAuthorizeLang(ctx);
             if (IsLoginLockedOut(out int retrySec) || !AllowRate("authorize", maxRequests: 20, window: TimeSpan.FromMinutes(1)))
             {
                 ctx.Response.Headers["Retry-After"] = Math.Max(retrySec, 60).ToString();
-                return Results.Content("Too many attempts. Please retry later.", "text/plain; charset=utf-8", statusCode: StatusCodes.Status429TooManyRequests);
+                string rateMsg = headerLang == "zh" ? "尝试次数过多，请稍后重试。" : "Too many attempts. Please retry later.";
+                return Results.Content(rateMsg, "text/plain; charset=utf-8", statusCode: StatusCodes.Status429TooManyRequests);
             }
 
             var form = await ctx.Request.ReadFormAsync();
@@ -419,6 +422,7 @@ public sealed class McpGatewayHost
             string challenge = form["code_challenge"].ToString();
             string method = form["code_challenge_method"].ToString();
             string csrfForm = form["csrf_token"].ToString();
+            string lang = ResolveAuthorizeLang(ctx, form["lang"].ToString());
             string password = form["password"].ToString();
 
             if (!_oauth.ValidateClientRedirect(clientId, redirectUri))
@@ -434,13 +438,19 @@ public sealed class McpGatewayHost
             if (string.IsNullOrEmpty(csrfCookie) || string.IsNullOrEmpty(csrfForm) ||
                 !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(csrfCookie), Encoding.UTF8.GetBytes(csrfForm)))
             {
-                return Results.Content("Invalid or expired CSRF token. Reload /authorize.", "text/plain; charset=utf-8", statusCode: StatusCodes.Status403Forbidden);
+                string csrfMsg = lang == "zh"
+                    ? "CSRF 校验已过期或无效，请刷新 /authorize 页面重试。"
+                    : "Invalid or expired CSRF token. Reload /authorize.";
+                return Results.Content(csrfMsg, "text/plain; charset=utf-8", statusCode: StatusCodes.Status403Forbidden);
             }
 
             if (!_oauth.VerifyPassword(password))
             {
                 RecordFailedLogin();
-                string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, csrfCookie, error: "Invalid password.");
+                string errText = lang == "zh"
+                    ? "密码错误，请核对 COMPUTER_MCP_GATEWAY_PASSWORD 后重试。"
+                    : "Invalid password. Check COMPUTER_MCP_GATEWAY_PASSWORD and try again.";
+                string html = BuildAuthorizeHtml(clientId, redirectUri, state, challenge, method, csrfCookie, lang, error: errText);
                 return Results.Content(html, "text/html; charset=utf-8", statusCode: StatusCodes.Status401Unauthorized);
             }
 
@@ -2692,16 +2702,64 @@ public sealed class McpGatewayHost
         bearer_methods_supported = new[] { "header" },
     });
 
-    private static string BuildAuthorizeHtml(string clientId, string redirectUri, string state, string challenge, string method, string csrfToken, string? error)
+    private static string ResolveAuthorizeLang(HttpContext ctx, string? explicitLang = null)
     {
-        string errBlock = string.IsNullOrEmpty(error) ? string.Empty : $"<p style='color:#dc2626'>{WebUtility.HtmlEncode(error)}</p>";
+        if (!string.IsNullOrWhiteSpace(explicitLang))
+        {
+            string norm = explicitLang.Trim().ToLowerInvariant();
+            if (norm.StartsWith("zh", StringComparison.Ordinal)) return "zh";
+            if (norm.StartsWith("en", StringComparison.Ordinal)) return "en";
+        }
+
+        string accept = ctx.Request.Headers.AcceptLanguage.ToString();
+        if (!string.IsNullOrWhiteSpace(accept) &&
+            accept.Contains("zh", StringComparison.OrdinalIgnoreCase))
+        {
+            return "zh";
+        }
+        return "en";
+    }
+
+    private static string BuildAuthorizeHtml(string clientId, string redirectUri, string state, string challenge, string method, string csrfToken, string lang, string? error)
+    {
+        bool zh = string.Equals(lang, "zh", StringComparison.OrdinalIgnoreCase);
+        string htmlLang = zh ? "zh-CN" : "en";
+        string otherLang = zh ? "en" : "zh";
+        string toggleLabel = zh ? "English" : "中文";
+        string toggleHref =
+            $"/authorize?client_id={Uri.EscapeDataString(clientId)}" +
+            $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
+            $"&state={Uri.EscapeDataString(state)}" +
+            $"&code_challenge={Uri.EscapeDataString(challenge)}" +
+            $"&code_challenge_method={Uri.EscapeDataString(method)}" +
+            $"&lang={otherLang}";
+
+        string pageTitle = zh ? "ComputerMcp 网关授权" : "ComputerMcp Gateway Auth";
+        string heading = zh ? "ComputerMcp 网关授权" : "ComputerMcp Gateway";
+        string subtitle = zh
+            ? $"授权 MCP 客户端 <code>{WebUtility.HtmlEncode(clientId)}</code> 访问本机网关"
+            : $"Authorize MCP client <code>{WebUtility.HtmlEncode(clientId)}</code> to access this gateway";
+        string pwLabel = zh ? "MCP 网关授权密码" : "MCP Gateway Auth Password";
+        string pwHint = zh
+            ? "对应环境变量 <code>COMPUTER_MCP_GATEWAY_PASSWORD</code>（保存在 <code>.env.local</code>），与 <code>/ui</code> 控制台管理员密码不同。"
+            : "Matches <code>COMPUTER_MCP_GATEWAY_PASSWORD</code> (in <code>.env.local</code>), separate from the <code>/ui</code> console admin password.";
+        string submitLabel = zh ? "确认授权" : "Authorize";
+
+        string errBlock = string.IsNullOrEmpty(error) ? string.Empty : $"<p style='color:#dc2626;margin:12px 0;font-size:14px'>{WebUtility.HtmlEncode(error)}</p>";
         return $"""
             <!doctype html>
-            <html lang="en">
-            <head><meta charset="utf-8"><title>ComputerMcp Gateway Auth</title></head>
-            <body style="font-family:system-ui,sans-serif;max-width:420px;margin:64px auto;padding:24px;border:1px solid #e5e7eb;border-radius:10px">
-              <h2>ComputerMcp Gateway</h2>
-              <p>Authorize MCP client <code>{WebUtility.HtmlEncode(clientId)}</code></p>
+            <html lang="{htmlLang}">
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width,initial-scale=1">
+              <title>{pageTitle}</title>
+            </head>
+            <body style="font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:64px auto;padding:24px;border:1px solid #e5e7eb;border-radius:12px;color:#111827">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+                <h2 style="margin:0;font-size:20px">{heading}</h2>
+                <a href="{WebUtility.HtmlEncode(toggleHref)}" style="font-size:13px;color:#2563eb;text-decoration:none;border:1px solid #d1d5db;border-radius:6px;padding:3px 9px">{toggleLabel}</a>
+              </div>
+              <p style="margin:12px 0 16px;font-size:14px;color:#374151">{subtitle}</p>
               {errBlock}
               <form method="post" action="/authorize">
                 <input type="hidden" name="client_id" value="{WebUtility.HtmlEncode(clientId)}" />
@@ -2710,9 +2768,11 @@ public sealed class McpGatewayHost
                 <input type="hidden" name="code_challenge" value="{WebUtility.HtmlEncode(challenge)}" />
                 <input type="hidden" name="code_challenge_method" value="{WebUtility.HtmlEncode(method)}" />
                 <input type="hidden" name="csrf_token" value="{WebUtility.HtmlEncode(csrfToken)}" />
-                <label>Gateway Password</label><br/>
-                <input type="password" name="password" autofocus required style="width:100%;padding:8px;margin:8px 0 16px" />
-                <button type="submit" style="padding:8px 18px">Authorize</button>
+                <input type="hidden" name="lang" value="{(zh ? "zh" : "en")}" />
+                <label style="display:block;font-weight:600;font-size:14px">{pwLabel}</label>
+                <p style="margin:4px 0 10px;font-size:12px;color:#6b7280;line-height:1.5">{pwHint}</p>
+                <input type="password" name="password" autofocus required style="box-sizing:border-box;width:100%;padding:9px 10px;margin:0 0 16px;border:1px solid #d1d5db;border-radius:8px;font-size:14px" />
+                <button type="submit" style="padding:9px 18px;border:none;border-radius:8px;background:#111827;color:#ffffff;font-size:14px;font-weight:600;cursor:pointer">{submitLabel}</button>
               </form>
             </body>
             </html>

@@ -778,4 +778,89 @@ public sealed class Phase2GatewayTests : IDisposable
         int count = System.Text.RegularExpressions.Regex.Matches(injected!, "demo-skill: Demo junction dedup skill").Count;
         Assert.Equal(1, count);
     }
+
+    [Fact]
+    public async Task AuthorizePage_SupportsBilingualI18nAndClearPasswordHint()
+    {
+        int port = GetFreePort();
+        string baseUrl = $"http://127.0.0.1:{port}";
+        var cfg = new GatewayConfig
+        {
+            Listen = $"127.0.0.1:{port}",
+            ExternalUrl = baseUrl,
+            DataDir = Path.Combine(_tempDir, "data-i18n"),
+            AuditLogPath = Path.Combine(_tempDir, "audit-i18n.jsonl"),
+            ComputerRoutePath = "/computer",
+            Routes = [],
+        };
+
+        var host = new McpGatewayHost(cfg, password: "i18n-test-pw");
+        var app = host.BuildWebApplication();
+        await app.StartAsync();
+
+        try
+        {
+            var cookies = new CookieContainer();
+            using var handler = new HttpClientHandler { CookieContainer = cookies, AllowAutoRedirect = false };
+            using var client = new HttpClient(handler) { BaseAddress = new Uri(baseUrl) };
+
+            var regResp = await client.PostAsJsonAsync("/register", new
+            {
+                client_name = "i18n-client",
+                redirect_uris = new[] { "http://127.0.0.1/cb" },
+            });
+            regResp.EnsureSuccessStatusCode();
+            string clientId = JsonNode.Parse(await regResp.Content.ReadAsStringAsync())!["client_id"]!.GetValue<string>();
+            string challenge = Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes("i18n-verifier-0123456789abcdefghijklmnopqrstuvwxyz")))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            string authUrl = $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString("http://127.0.0.1/cb")}&state=s1&code_challenge={Uri.EscapeDataString(challenge)}&code_challenge_method=S256";
+
+            // 1. Accept-Language: zh-CN -> renders Chinese page with clear password hint
+            using var zhReq = new HttpRequestMessage(HttpMethod.Get, authUrl);
+            zhReq.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
+            var zhResp = await client.SendAsync(zhReq);
+            zhResp.EnsureSuccessStatusCode();
+            string zhHtml = await zhResp.Content.ReadAsStringAsync();
+            Assert.Contains("lang=\"zh-CN\"", zhHtml);
+            Assert.Contains("MCP 网关授权密码", zhHtml);
+            Assert.Contains("COMPUTER_MCP_GATEWAY_PASSWORD", zhHtml);
+            Assert.Contains("/ui", zhHtml);
+            Assert.Contains("&amp;lang=en", zhHtml);
+            string csrf = ExtractCsrfToken(zhHtml);
+
+            // 2. Explicit ?lang=en overrides Accept-Language
+            using var enReq = new HttpRequestMessage(HttpMethod.Get, authUrl + "&lang=en");
+            enReq.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
+            var enResp = await client.SendAsync(enReq);
+            enResp.EnsureSuccessStatusCode();
+            string enHtml = await enResp.Content.ReadAsStringAsync();
+            Assert.Contains("lang=\"en\"", enHtml);
+            Assert.Contains("MCP Gateway Auth Password", enHtml);
+            Assert.Contains("&amp;lang=zh", enHtml);
+
+            // 3. Wrong password POST with lang=zh keeps Chinese error message
+            // Refresh CSRF from zh page first
+            var zhPage2 = await client.GetStringAsync(authUrl + "&lang=zh");
+            csrf = ExtractCsrfToken(zhPage2);
+            var badPost = await client.PostAsync("/authorize", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["redirect_uri"] = "http://127.0.0.1/cb",
+                ["state"] = "s1",
+                ["code_challenge"] = challenge,
+                ["code_challenge_method"] = "S256",
+                ["csrf_token"] = csrf,
+                ["lang"] = "zh",
+                ["password"] = "wrong-pw",
+            }));
+            Assert.Equal(HttpStatusCode.Unauthorized, badPost.StatusCode);
+            string errHtml = await badPost.Content.ReadAsStringAsync();
+            Assert.Contains("密码错误", errHtml);
+            Assert.Contains("lang=\"zh-CN\"", errHtml);
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
 }

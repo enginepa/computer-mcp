@@ -72,7 +72,7 @@ if ([string]::IsNullOrWhiteSpace($PackageType)) {
     } else {
         Write-Host "1) 选择发行包类型 / Select package variant:"
         Write-Host "   [1] 内置运行时 (self-contained) — 免装 .NET 11，解压即用 [默认]"
-        Write-Host "   [2] 不内置运行时 (framework-dependent) — 体积更小，需本机已装 .NET 11 Desktop Runtime"
+        Write-Host "   [2] 不内置运行时 (framework-dependent) — 体积更小，需同时已装 .NET 11 Desktop Runtime + ASP.NET Core 11 Runtime（或 .NET 11 SDK）"
         $choice = (Read-Host "请输入 1 或 2 (默认 1)").Trim()
         $PackageType = if ($choice -eq '2') { 'framework-dependent' } else { 'self-contained' }
     }
@@ -133,7 +133,9 @@ if ([string]::IsNullOrWhiteSpace($Password) -and -not $hasExistingEnv) {
     if ($Unattended) {
         $Password = New-RandomPassword
     } else {
-        $pwInput = (Read-Host "5) 网关访问密码 (留空则自动生成 20 位强随机密码)").Trim()
+        Write-Host "   说明：此密码用于远程 MCP 客户端（Gemini / Claude / Cursor 等）在 /authorize 页面的 OAuth 授权，写入 .env.local 的 COMPUTER_MCP_GATEWAY_PASSWORD；" -ForegroundColor DarkGray
+        Write-Host "         不是 /ui 控制台管理员密码（本机访问 /ui 默认免密，远程访问 /ui 时单独在界面初始化）。" -ForegroundColor DarkGray
+        $pwInput = (Read-Host "5) MCP 网关 OAuth 授权密码 (留空则自动生成 20 位强随机密码)").Trim()
         $Password = if ([string]::IsNullOrWhiteSpace($pwInput)) { New-RandomPassword } else { $pwInput }
     }
 }
@@ -339,6 +341,6 @@ Write-Host "安装目录 : $InstallDir"
 Write-Host "运行权限 : $Privilege"
 Write-Host "控制台   : $uiUrl"
 if ($generatedNewPassword) {
-    Write-Host "网关密码 : $Password  (已保存至 .env.local)" -ForegroundColor Yellow
+    Write-Host "MCP 授权密码 : $Password  (写入 .env.local，用于 MCP 客户端 /authorize 授权；非 /ui 管理员密码)" -ForegroundColor Yellow
 }
 Write-Host "----------------------------------------" -ForegroundColor Green

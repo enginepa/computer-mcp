@@ -184,7 +184,7 @@ jobs:
 
           ### Package Variants / 发行包说明
           - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
-          - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需 .NET 11 Desktop Runtime）。
+          - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需同时安装 **.NET 11 Desktop Runtime + ASP.NET Core 11 Runtime**，或直接安装 **.NET 11 SDK**；Linux/macOS 需 ASP.NET Core 11 Runtime）。
           - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**但未经 macOS 实机测试（Untested on macOS hardware）**。
           - **\`linux-bionic-arm64\` (Android Root)**：无头 L1 自包含目录包（KernelSU / Magisk 模块与原生 Android GUI 计划在 \`v1.8\` 随包发布）。
 
