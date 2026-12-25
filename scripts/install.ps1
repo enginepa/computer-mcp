@@ -266,11 +266,22 @@ $cfg = Join-Path $root 'gateway.json'
 '@
 [IO.File]::WriteAllText($launcherPath, $launcherContent, (New-Object Text.UTF8Encoding($false)))
 
+# 8b. Write zero-flash VBScript wrapper so logon tasks never flash a console window
+$vbsPath = Join-Path $InstallDir 'start-gateway.vbs'
+$vbsContent = @'
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set sh = CreateObject("WScript.Shell")
+root = fso.GetParentFolderName(WScript.ScriptFullName)
+sh.CurrentDirectory = root
+sh.Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & root & "\start-gateway.ps1""", 0, False
+'@
+[IO.File]::WriteAllText($vbsPath, $vbsContent, (New-Object Text.UTF8Encoding($false)))
+
 # 9. Register Scheduled Task according to privilege choice
 function Register-GatewayTask([string]$RunLevel) {
-    $psExe = (Get-Command powershell.exe).Source
-    $action = New-ScheduledTaskAction -Execute $psExe -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcherPath`"" -WorkingDirectory $InstallDir
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbsPath`"" -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $trigger.Delay = 'PT5S'
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel $RunLevel
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
@@ -287,8 +298,9 @@ if ($Privilege -eq 'admin') {
         Write-Warn "注册管理员权限计划任务需要提权，正在弹出 UAC 请求..."
         $elevatedScript = @"
 `$ErrorActionPreference = 'Stop'
-`$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$launcherPath"' -WorkingDirectory '$InstallDir'
+`$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '"$vbsPath"' -WorkingDirectory '$InstallDir'
 `$trigger = New-ScheduledTaskTrigger -AtLogOn -User '$env:USERNAME'
+`$trigger.Delay = 'PT5S'
 `$principal = New-ScheduledTaskPrincipal -UserId '$env:USERNAME' -LogonType Interactive -RunLevel Highest
 `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName '$TaskName' -Action `$action -Trigger `$trigger -Principal `$principal -Settings `$settings -Force | Out-Null
@@ -310,7 +322,7 @@ $(if (-not $NoLaunch) { "Start-ScheduledTask -TaskName '$TaskName'" })
 } else {
     Write-Info "纯便携模式：未创建计划任务。"
     if (-not $NoLaunch) {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcherPath`"" -WorkingDirectory $InstallDir
+        Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$vbsPath`"" -WorkingDirectory $InstallDir
     }
 }
 
