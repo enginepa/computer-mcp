@@ -20,8 +20,17 @@ ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时�
 
 ### 安全边界与规划
 
-- **当前定位**：ComputerMcp 提供的是**应用层防误操作与常规越权防护栏**，而非操作系统或容器级强隔离沙箱。当前高危确认采用绑定会话与目录的带内 `confirmToken`。
-- **后续规划**：个人多设备网关轻量聚合与后续 MCP 协议演进适配。带外 `/ui/approve`、动态多分组路由（`/computer`、`/gui` 与自定义 `/<slug>`）及跨平台无头构建（`IGuiBackend` / `NullGuiBackend`，覆盖 Linux、macOS 与 Android Root `linux-bionic-arm64`）均已落地。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+- **当前定位**：ComputerMcp 提供的是**应用层防误操作与常规越权防护栏**，而非操作系统或容器级强隔离沙箱。高危操作默认走带外 `/ui/approve`（可配 15s 同步短挂起，超时降级为带入参快照的 `jobId` 并在用户批准后由服务端自动后台执行，配套 `job_ctl` 确定性防轮询硬门禁），同时集成 Egress DLP（拦截文件与 Shell 读取私钥正文，精细放行公钥/配置及 `ssh`/`scp`/`rsync -i`、出站脱敏与子进程环境变量清洗）、单管理员 PBKDF2 控制面鉴权与 SQLite WAL 状态库（`computermcp.db`）。
+- **后续规划**：个人多设备轻量网关聚合（`v2.0`）、MCP `2026-07-28` `server/discover` 适配，以及实验性 Android Root 原生 L2–L4 后端。版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+## 实测 Token 与耗时基线
+
+| 能力面 / 路径 | 实测基线 | 对比与说明 |
+| :--- | :---: | :--- |
+| **`tools/list`（Windows L1–L4，25 工具）** | **4,959 tokens** | 较精简前 14,307 tokens 下降 65%（仅占 200k 上下文的 2.48%）。 |
+| **`tools/list`（无头 `net11.0`，10 个 L1 工具）** | **1,619 tokens** | 已在 Linux / macOS / Android Root `linux-bionic-arm64` `--probe` 实测。 |
+| **L2 `get_screen_snapshot`（UIA + OCR 文本）** | **0 图像 tokens** | 短元素 ID + `diffFromLast` 增量差分，避免反复传全屏截图。 |
+| **L1 `run_cmd` / 审批短挂起** | **15s 同步 → 自动后台** | 短指令同轮返回；长任务或超时审批自动降级为 `jobId`，不撞 20s 网关超时。 |
 
 ## 核心能力
 
@@ -57,7 +66,7 @@ ComputerMcp --stdio
 ComputerMcp --gateway --config gateway.json
 ```
 
-网关配置模板请参考 [`gateway.example.json`](gateway.example.json)，内含 `extensions/browser-bridge/server/index.mjs` 等 `stdio` 与 `http` 上游示例。
+网关配置模板请参考 [`gateway.example.json`](gateway.example.json)，内含 `extensions/browser-bridge/server/index.mjs` 等 `stdio` 与 `http` 上游示例。启动后访问 `http://127.0.0.1:18765/ui` 可一键复制 **Gemini / Claude / Cursor** 客户端接入配置。
 
 ## 许可证
 

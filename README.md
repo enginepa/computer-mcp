@@ -20,8 +20,17 @@ ComputerMcp treats the local workstation as one managed runtime. Execution, desk
 
 ### Security Scope & Roadmap
 
-- **Current Scope**: ComputerMcp provides **application-layer guardrails** against accidental damage and common misuse; it is not an OS or container isolation sandbox. High-risk confirmation currently uses a session- and directory-scoped in-band `confirmToken`.
-- **Planned**: Stricter control-plane vs. data-plane auth separation and multi-device gateway aggregation. Out-of-band `/ui/approve`, dynamic endpoint groups (`/computer`, `/gui`, custom `/<slug>`), and cross-platform headless builds (`IGuiBackend` / `NullGuiBackend` on `net11.0` for Linux, macOS, and rooted Android `linux-bionic-arm64`) are now live. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+- **Current Scope**: ComputerMcp provides **application-layer guardrails** against accidental damage and common misuse; it is not an OS or container isolation sandbox. High-risk operations route through out-of-band `/ui/approve` (15s configurable sync short-hold, fallback to deferred `jobId` with server-side auto-execution on approval, and a deterministic `job_ctl` polling hard gate), paired with Egress DLP (read/shell private-key blocking while permitting `ssh`/`scp`/`rsync -i`, output redaction, child env stripping), single-admin PBKDF2 control-plane auth, and SQLite WAL persistence (`computermcp.db`).
+- **Roadmap**: Personal multi-device lightweight gateway aggregation (`v2.0`), MCP `2026-07-28` `server/discover`, and optional experimental Android Root L2–L4 GUI backend. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+
+## Measured Token & Latency Baseline
+
+| Surface / Path | Measured Baseline | Comparison / Note |
+| :--- | :---: | :--- |
+| **`tools/list` (Windows L1–L4, 25 tools)** | **4,959 tokens** | Down 65% from 14,307 tokens pre-slimming (2.48% of a 200k context). |
+| **`tools/list` (Headless `net11.0`, 10 L1 tools)** | **1,619 tokens** | Verified on Linux / macOS / rooted Android `linux-bionic-arm64` via `--probe`. |
+| **L2 `get_screen_snapshot` (UIA + OCR text)** | **0 image tokens** | Short element IDs + `diffFromLast` deltas instead of repeated full-screen PNGs. |
+| **L1 `run_cmd` / Approval short-hold** | **15s sync → auto-bg** | Short commands finish in 1 turn; long jobs or pending approvals degrade cleanly to `jobId` without hitting 20s gateway timeouts. |
 
 ## Capabilities
 
@@ -57,7 +66,7 @@ ComputerMcp --stdio
 ComputerMcp --gateway --config gateway.json
 ```
 
-See [`gateway.example.json`](gateway.example.json) for a sanitized gateway configuration template supporting `stdio` upstreams such as `extensions/browser-bridge/server/index.mjs` and `http` upstreams.
+See [`gateway.example.json`](gateway.example.json) for a sanitized gateway configuration template supporting `stdio` upstreams such as `extensions/browser-bridge/server/index.mjs` and `http` upstreams. Once running, open `http://127.0.0.1:18765/ui` to copy ready-to-use **Gemini / Claude / Cursor** client snippets.
 
 ## License
 

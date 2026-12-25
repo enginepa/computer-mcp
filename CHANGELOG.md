@@ -2,12 +2,21 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-25
 
 ### Added
 - **Cross-Platform Headless Target (`net11.0`) & `IGuiBackend` Split**: Multi-targeted `ComputerMcp` across `net11.0-windows10.0.19041.0` (full L1–L4 desktop) and `net11.0` (headless L1 + gateway via `NullGuiBackend`), isolating Win32/UIA/WinRT OCR/tray code under `WINDOWS_GUI`.
 - **Linux, macOS & Rooted Android (`linux-bionic-arm64`) Runtime Support**: Added cross-platform executable discovery (`FindExecutableOnPath` with optional Termux toolchain fallback), POSIX `sh`/`zsh`/`bash` execution in `ProcessJobManager`, Android OS detection in `EnvironmentProbe`, platform-aware `run_cmd` shell schema, `linux-bionic*` build defaults (`EventSourceSupport=false`, `ServerGarbageCollection=false`, `InvariantGlobalization=true`), and pure-managed `SafeSha256` on Android to avoid BoringSSL missing-symbol issues without requiring external OpenSSL.
-- **3-OS GitHub Actions CI (`.github/workflows/ci.yml`)**: Added automated build and test verification across `windows-latest`, `ubuntu-latest`, and `macos-latest`.
+- **3-OS GitHub Actions CI (`.github/workflows/ci.yml`)**: Automated build and test verification across `windows-latest`, `ubuntu-latest`, and `macos-latest`.
+- **Control-Plane Auth Separation & SQLite WAL State Store (`AdminAuthService`, `StateStore`)**: Added single-admin PBKDF2-SHA256 login (`/ui/login`, HttpOnly session cookie, optional `RequireLoginOnLoopback`), split control-plane `/api/*` auth from MCP data-plane Bearer tokens, and consolidated OAuth tokens, approvals, strategy cache, worker bindings, and audit state into a single SQLite WAL database (`computermcp.db`).
+- **Egress DLP Guardrails & Fine-Grained SSH Allowlist (`EgressDlp`)**: Added sensitive read-path blocking, output secret redaction (`PRIVATE KEY`, provider keys, custom keywords), and child-process sensitive env var stripping. Refined SSH rules to allow `~/.ssh/*.pub`, `~/.ssh/config`, `~/.ssh/known_hosts`, and `authorized_keys`, plus `ssh`/`scp`/`sftp`/`rsync`/`git` consuming keys locally via `-i` or `IdentityFile=`, while strictly blocking private key reads across file tools and shell commands (`cat`, `Get-Content`, `base64`, `python`, `scp <key> host:`, etc.).
+- **Refactored Approval UX (`ApprovalQueue`, `McpServer`, `/ui/approve`)**: Increased configurable synchronous short-hold (`ApprovalSyncWaitMs`, default `15000ms`) so prompt approvals execute in the same turn; on timeout, falls back to `status: "awaiting_approval"` with a persisted `jobId` snapshot that auto-executes in background upon approval (eliminating `confirmToken` replay and `ERR_APPROVAL_MISMATCH`); added a deterministic `job_ctl` polling hard gate (`stopPolling: true`, `nextAction: "hand_off_approve_url_to_user"` after >2 polls).
+- **Per-Session Optimistic File Lock, Workspace Trust & `/ui` Quick Connect**: Enforced read-before-write optimistic locking in `FileTools`, added trusted workspace root allowlisting for rule injection, TTL/epoch drift tracking in `EnvironmentProbe`, and a 1-click **Quick Connect (Gemini / Claude / Cursor)** snippet panel in `/ui`.
+
+### Security & Fixes
+- **OAuth PKCE / Redirect & Upstream Proxy Hardening**: Enforced strict PKCE `S256` and redirect URI validation, upstream SSRF/proxy isolation, and session ID isolation.
+- **Browser Bridge Hardening**: Added native dialog handling, scroll-container snapshots, password field redaction, and AI tab-group scoping in `extensions/browser-bridge`.
+- **Cross-Platform Compatibility**: Added `LooksLikeGbk` heuristic for non-zh-CN hosts in `FileTools` and skipped dot-prefixed directories in `SearchTools.EnumerateSafeFiles` fallback without hiding root dotfiles.
 
 ## [1.6.1] - 2026-12-23
 

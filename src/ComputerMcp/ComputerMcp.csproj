@@ -8,7 +8,7 @@
     <AssemblyName>ComputerMcp</AssemblyName>
     <RootNamespace>ComputerMcp</RootNamespace>
     <Version>1.7.0</Version>
-    <Description>Unified native Windows Computer MCP server (L1 CLI/file/search/worker + L2-L4 GUI automation) and multi-path gateway.</Description>
+    <Description>Unified .NET 11 Computer MCP server (Windows L1-L4 + cross-platform net11.0 headless L1) and single-port OAuth 2.1 gateway.</Description>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
   </PropertyGroup>
 

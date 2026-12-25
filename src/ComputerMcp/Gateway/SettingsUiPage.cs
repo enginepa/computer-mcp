@@ -532,6 +532,22 @@ internal static class SettingsUiPage
                   </div>
                 </section>
               </div>
+
+              <section class="card" id="quickConnectCard">
+                <div class="card-head">
+                  <div>
+                    <h2 data-i18n="secQuickConnectTitle">首次接入引导（Gemini / Claude / Cursor）</h2>
+                    <div class="sub" data-i18n="secQuickConnectSub">选择客户端复制对应 MCP 配置片段（使用当前网关外部地址）</div>
+                  </div>
+                  <div class="actions">
+                    <button class="btn small primary" id="qcBtnGemini" onclick="setQuickConnectClient('gemini')">Gemini</button>
+                    <button class="btn small" id="qcBtnClaude" onclick="setQuickConnectClient('claude')">Claude</button>
+                    <button class="btn small" id="qcBtnCursor" onclick="setQuickConnectClient('cursor')">Cursor</button>
+                    <button class="btn small" onclick="copyQuickConnect()" data-i18n="btnCopySnippet">复制配置</button>
+                  </div>
+                </div>
+                <pre id="quickConnectCode" style="margin:0;padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:12px;overflow-x:auto;line-height:1.5;color:var(--text)"></pre>
+              </section>
             </div>
 
             <!-- ==================== TAB 2: 分组 ==================== -->
@@ -1011,6 +1027,7 @@ internal static class SettingsUiPage
                 subWorkerStatus: 'Worker CLI', subRoutes: '路由状态',
                 secAuditTitle: '近期调用', secAuditSub: '最近记录',
                 subRouteTok: '路由用量', secRouteTokSub: '按路径统计',
+                secQuickConnectTitle: '首次接入引导（Gemini / Claude / Cursor）', secQuickConnectSub: '选择客户端复制对应 MCP 配置片段', btnCopySnippet: '复制配置',
                 thPath: '路径', thName: '名称', thModules: '模块', thStatus: '状态', thMode: '模式', thTime: '时间', thDetail: '耗时 / 错误',
                 thRoute: '路由', thCalls: '调用', thIoTok: '入 / 出 / 图像', thSaved: '省流', thVersion: '版本', thImpact: '缺失影响',
                 secGroupsTitle: '端点分组', secGroupsSub: '自定义 /<slug> 路径，保存即生效',
@@ -1111,6 +1128,7 @@ internal static class SettingsUiPage
                 subWorkerStatus: 'Worker CLI Channels', subRoutes: 'Route Health',
                 secAuditTitle: 'Recent Audit & Blocks', secAuditSub: 'Tail of redacted local JSONL audit log',
                 subRouteTok: 'Tokens by Route', secRouteTokSub: 'Breakdown by endpoint group and upstream route',
+                secQuickConnectTitle: 'Quick Connect (Gemini / Claude / Cursor)', secQuickConnectSub: 'Pick your client and copy the ready-to-use MCP config snippet', btnCopySnippet: 'Copy Snippet',
                 thPath: 'Path', thName: 'Name', thModules: 'Modules', thStatus: 'Status', thMode: 'Mode', thTime: 'Time', thDetail: 'Duration / Error',
                 thRoute: 'Route', thCalls: 'Calls', thIoTok: 'In / Out / Img', thSaved: 'Saved', thVersion: 'Version', thImpact: 'Missing Impact',
                 secGroupsTitle: 'Dynamic Endpoint Groups', secGroupsSub: 'Create, edit, or delete custom /<slug> (and /<slug>/mcp) endpoints live without restart',
@@ -1554,6 +1572,8 @@ internal static class SettingsUiPage
                 ).join('') || '<tr><td colspan="4" class="muted">暂无调用</td></tr>';
 
                 const oauth = data.oauth || {};
+                window._qcBaseUrl = (health.externalUrl || location.origin || 'http://127.0.0.1:18765').replace(/\/+$/, '');
+                renderQuickConnect();
                 const authInfo = document.getElementById('authNetInfo');
                 if (authInfo) {
                   authInfo.innerHTML = [
@@ -1567,6 +1587,34 @@ internal static class SettingsUiPage
                   ].map(([k, v]) => `<div class="kv-row"><span class="kv-k">${esc(k)}</span><code>${esc(v)}</code></div>`).join('');
                 }
               } catch {}
+            }
+
+            let _qcClient = 'gemini';
+            function setQuickConnectClient(client) {
+              _qcClient = client;
+              for (const k of ['gemini', 'claude', 'cursor']) {
+                const btn = document.getElementById('qcBtn' + k[0].toUpperCase() + k.slice(1));
+                if (btn) btn.classList.toggle('primary', k === client);
+              }
+              renderQuickConnect();
+            }
+            function buildQuickConnectSnippet(client) {
+              const base = (window._qcBaseUrl || location.origin || 'http://127.0.0.1:18765').replace(/\/+$/, '');
+              const url = base + '/computer';
+              if (client === 'gemini') {
+                return JSON.stringify({ mcpServers: { 'computer-mcp': { httpUrl: url } } }, null, 2);
+              }
+              if (client === 'claude') {
+                return `claude mcp add --transport http computer-mcp ${url}`;
+              }
+              return JSON.stringify({ mcpServers: { 'computer-mcp': { url } } }, null, 2);
+            }
+            function renderQuickConnect() {
+              const el = document.getElementById('quickConnectCode');
+              if (el) el.textContent = buildQuickConnectSnippet(_qcClient);
+            }
+            function copyQuickConnect() {
+              copyText(buildQuickConnectSnippet(_qcClient));
             }
 
             async function loadAuditRecent() {
