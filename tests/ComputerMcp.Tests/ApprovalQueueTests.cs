@@ -565,7 +565,8 @@ public sealed class ApprovalQueueTests
                     },
                 }, sessionId: "sess-defer-1");
                 finalText = statusResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-                if (finalText.Contains("HKLM auto_exec_ok", StringComparison.Ordinal))
+                if (finalText.Contains("\"completed\"", StringComparison.Ordinal)
+                    && finalText.Contains("HKLM auto_exec_ok", StringComparison.Ordinal))
                 {
                     break;
                 }
@@ -576,6 +577,364 @@ public sealed class ApprovalQueueTests
             using var finalDoc = JsonDocument.Parse(finalText);
             Assert.Equal("completed", finalDoc.RootElement.GetProperty("status").GetString());
             Assert.Equal(0, finalDoc.RootElement.GetProperty("exitCode").GetInt32());
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ApprovalHardening_OnCreatedSyncApprove_DoesNotDoubleExecute()
+    {
+        int deferredRuns = 0;
+        var queue = new ApprovalQueue(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(2));
+        queue.OnCreated += rec => queue.TryDecide(rec.Id, approve: true, decidedBy: "oncreated-hook");
+
+        ApprovalCheckResult res = await queue.CheckOrEnqueueAsync(
+            "run_cmd",
+            "sc stop demo_sync_hook",
+            "高危服务操作",
+            null,
+            "sess-hook",
+            null,
+            deferredExecutor: () =>
+            {
+                Interlocked.Increment(ref deferredRuns);
+                return Task.FromResult<object>(new { ok = true });
+            });
+
+        Assert.True(res.Allowed);
+        Assert.Equal("consumed", res.Status);
+        await Task.Delay(100);
+        Assert.Equal(0, Volatile.Read(ref deferredRuns));
+    }
+
+    [Fact]
+    public async Task ApprovalHardening_CrossSessionJobCtl_AndNoExecutorJobId_AndPausedGuard()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp_apr_sec_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string targetFile = Path.Combine(tempDir, "a.txt");
+        File.WriteAllText(targetFile, "hello\n", Encoding.UTF8);
+        try
+        {
+            var settings = new RuntimeSettings(Path.Combine(tempDir, "settings.json"), persistOnChange: false);
+            settings.ApplyPatch(new RuntimeSettingsPatch
+            {
+                HighRiskConfirmEnabled = true,
+                ApprovalSyncWaitMs = 50,
+            });
+            var queue = new ApprovalQueue(
+                TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(50),
+                isPausedProvider: () => settings.Paused);
+            var server = new McpServer(settings: settings, approvalQueue: queue);
+
+            // 1. P0-6: edit_file (no deferredExecutor) returns jobId == null, and job_ctl after approve returns approved_awaiting_retry
+            var editResp = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 301,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "edit_file",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["path"] = targetFile,
+                        ["oldText"] = "hello",
+                        ["newText"] = "world",
+                        ["verifyCmd"] = "echo HKLM test",
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-owner");
+
+            JsonNode? editStructured = editResp!["result"]?["structuredContent"];
+            Assert.NotNull(editStructured);
+            Assert.Null(editStructured!["jobId"]);
+            string editAprId = editStructured["approvalId"]!.GetValue<string>();
+            Assert.True(queue.TryDecide(editAprId, approve: true, decidedBy: "ui"));
+
+            var retryStatus = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 302,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "job_ctl",
+                    ["arguments"] = new JsonObject { ["action"] = "status", ["jobId"] = "job-" + editAprId },
+                },
+            }, sessionId: "sess-owner");
+            Assert.Contains("approved_awaiting_retry", retryStatus!.ToJsonString());
+
+            // 2. P0-5: cross-session job_ctl(status) must be blocked with ERR_APPROVAL_MISMATCH
+            var crossResp = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 303,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "job_ctl",
+                    ["arguments"] = new JsonObject { ["action"] = "status", ["jobId"] = "job-" + editAprId },
+                },
+            }, sessionId: "sess-attacker");
+            Assert.True(crossResp!["result"]?["isError"]?.GetValue<bool>() == true);
+            Assert.Contains("ERR_APPROVAL_MISMATCH", crossResp.ToJsonString());
+
+            // 3. P1-8: Paused gateway blocks deferred background auto-execution
+            var cmdResp = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 304,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "run_cmd",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["command"] = "echo HKLM paused_block",
+                        ["shell"] = OperatingSystem.IsWindows() ? "cmd" : "sh",
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-paused");
+            string pausedAprId = cmdResp!["result"]!["structuredContent"]!["approvalId"]!.GetValue<string>();
+            string pausedJobId = cmdResp["result"]!["structuredContent"]!["jobId"]!.GetValue<string>();
+
+            settings.ApplyPatch(new RuntimeSettingsPatch { Paused = true });
+            Assert.True(queue.TryDecide(pausedAprId, approve: true, decidedBy: "ui"));
+
+            string pausedStatusText = "";
+            for (int i = 0; i < 30; i++)
+            {
+                var st = await server.HandleMessageAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = 310 + i,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = "job_ctl",
+                        ["arguments"] = new JsonObject { ["action"] = "status", ["jobId"] = pausedJobId },
+                    },
+                }, sessionId: "sess-paused");
+                pausedStatusText = st!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+                if (pausedStatusText.Contains("ERR_PAUSED", StringComparison.Ordinal)) break;
+                await Task.Delay(30);
+            }
+            Assert.Contains("ERR_PAUSED", pausedStatusText);
+            Assert.Contains("\"failed\"", pausedStatusText);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ApprovalHardening_WaitTimeoutOverrideAboveDefault_IsHonored()
+    {
+        var queue = new ApprovalQueue(TimeSpan.FromMinutes(5), TimeSpan.FromMilliseconds(50));
+        Task<ApprovalCheckResult> waitTask = queue.CheckOrEnqueueAsync(
+            "run_cmd",
+            "sc stop demo_override_wait",
+            "高危服务操作",
+            null,
+            "sess-override",
+            null,
+            waitTimeoutOverride: TimeSpan.FromMilliseconds(800));
+
+        ApprovalRecord? rec = null;
+        for (int i = 0; i < 30 && rec is null; i++)
+        {
+            rec = queue.ListAll().FirstOrDefault(r => r.SessionId == "sess-override");
+            if (rec is null) await Task.Delay(15);
+        }
+        Assert.NotNull(rec);
+
+        // Approve AFTER queue default (50ms) but BEFORE override (800ms) -> must succeed synchronously
+        await Task.Delay(150);
+        Assert.True(queue.TryDecide(rec!.Id, approve: true, decidedBy: "ui"));
+
+        ApprovalCheckResult res = await waitTask;
+        Assert.True(res.Allowed);
+        Assert.Equal("consumed", res.Status);
+    }
+
+    [Fact]
+    public async Task V172Hardening_ProcessJobSessionIsolation_PausedSyncRecheck_DeferredCompletionSync()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "cmcp-v172-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settings = new RuntimeSettings(Path.Combine(tempDir, "settings.json"), persistOnChange: false);
+            settings.ApplyPatch(new RuntimeSettingsPatch
+            {
+                HighRiskConfirmEnabled = true,
+                ApprovalSyncWaitMs = 0,
+            });
+            var queue = new ApprovalQueue(
+                TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(50),
+                isPausedProvider: () => settings.Paused);
+            var jobMgr = new ProcessJobManager();
+            var server = new McpServer(jobManager: jobMgr, settings: settings, approvalQueue: queue);
+
+            // 1. P1-4 + P1-6: Deferred run_cmd completes -> ApprovalRecord syncs, preserves jobId/approvalId,
+            //    and Session B cannot list or inspect Session A's underlying SpawnedProcessJobId.
+            var runResp = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 401,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "run_cmd",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["command"] = "echo HKLM v172_sync_ok",
+                        ["shell"] = OperatingSystem.IsWindows() ? "cmd" : "sh",
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-v172-a");
+            string aprId = runResp!["result"]!["structuredContent"]!["approvalId"]!.GetValue<string>();
+            string defJobId = runResp["result"]!["structuredContent"]!["jobId"]!.GetValue<string>();
+
+            Assert.True(queue.TryDecide(aprId, approve: true, decidedBy: "ui"));
+
+            string? spawnedJobId = null;
+            string statusJson = "";
+            for (int i = 0; i < 60; i++)
+            {
+                var st = await server.HandleMessageAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = 410 + i,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = "job_ctl",
+                        ["arguments"] = new JsonObject { ["action"] = "status", ["jobId"] = defJobId },
+                    },
+                }, sessionId: "sess-v172-a");
+                statusJson = st!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+                if (statusJson.Contains("\"completed\"", StringComparison.Ordinal))
+                {
+                    using var doc = JsonDocument.Parse(statusJson);
+                    Assert.Equal(defJobId, doc.RootElement.GetProperty("jobId").GetString());
+                    Assert.Equal(aprId, doc.RootElement.GetProperty("approvalId").GetString());
+                    if (doc.RootElement.TryGetProperty("spawnedJobId", out var sp))
+                    {
+                        spawnedJobId = sp.GetString();
+                    }
+                    break;
+                }
+                await Task.Delay(50);
+            }
+            Assert.Contains("\"completed\"", statusJson);
+            var recAfter = queue.GetById(aprId);
+            Assert.NotNull(recAfter);
+            Assert.Equal("completed", queue.GetExecutionSnapshot(recAfter!).ExecutionStatus);
+
+            // Session B calls job_ctl(list) -> must NOT see Session A's spawned job
+            var listB = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 480,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "job_ctl",
+                    ["arguments"] = new JsonObject { ["action"] = "list" },
+                },
+            }, sessionId: "sess-v172-b");
+            if (!string.IsNullOrWhiteSpace(spawnedJobId))
+            {
+                Assert.DoesNotContain(spawnedJobId, listB!.ToJsonString());
+
+                // Session B directly targeting Session A's spawnedJobId must get ERR_APPROVAL_MISMATCH
+                var directB = await server.HandleMessageAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = 481,
+                    ["method"] = "tools/call",
+                    ["params"] = new JsonObject
+                    {
+                        ["name"] = "job_ctl",
+                        ["arguments"] = new JsonObject { ["action"] = "status", ["jobId"] = spawnedJobId },
+                    },
+                }, sessionId: "sess-v172-b");
+                Assert.True(directB!["result"]!["isError"]!.GetValue<bool>());
+                Assert.Contains("ERR_APPROVAL_MISMATCH", directB.ToJsonString());
+            }
+
+            // 2. P1-5: Paused toggled during sync short-wait blocks execution after approval
+            settings.ApplyPatch(new RuntimeSettingsPatch { ApprovalSyncWaitMs = 1500, Paused = false });
+            Task<JsonObject?> syncWaitCall = server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 490,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "run_cmd",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["command"] = "echo HKLM paused_sync_race",
+                        ["shell"] = OperatingSystem.IsWindows() ? "cmd" : "sh",
+                        ["cwd"] = tempDir,
+                    },
+                },
+            }, sessionId: "sess-v172-pause");
+
+            ApprovalRecord? pauseRec = null;
+            for (int i = 0; i < 40 && pauseRec is null; i++)
+            {
+                pauseRec = queue.ListAll().FirstOrDefault(r => r.SessionId == "sess-v172-pause");
+                if (pauseRec is null) await Task.Delay(20);
+            }
+            Assert.NotNull(pauseRec);
+            settings.ApplyPatch(new RuntimeSettingsPatch { Paused = true });
+            Assert.True(queue.TryDecide(pauseRec!.Id, approve: true, decidedBy: "ui"));
+
+            JsonObject? pauseResp = await syncWaitCall;
+            Assert.True(pauseResp!["result"]!["isError"]!.GetValue<bool>());
+            Assert.Contains("ERR_PAUSED", pauseResp.ToJsonString());
+            Assert.Equal("failed", queue.GetExecutionSnapshot(pauseRec).ExecutionStatus);
+
+            // 3. P2-11: External ct cancellation of no-executor approval transitions to approved_awaiting_retry
+            using var cts = new CancellationTokenSource();
+            var queue2 = new ApprovalQueue(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(5));
+            Task<ApprovalCheckResult> noExecTask = queue2.CheckOrEnqueueAsync(
+                "run_cmd",
+                "sc stop no_exec_cancel",
+                "高危服务操作",
+                null,
+                "sess-cancel-noexec",
+                null,
+                ct: cts.Token,
+                deferredExecutor: null);
+
+            ApprovalRecord? noExecRec = null;
+            for (int i = 0; i < 40 && noExecRec is null; i++)
+            {
+                noExecRec = queue2.ListAll().FirstOrDefault(r => r.SessionId == "sess-cancel-noexec");
+                if (noExecRec is null) await Task.Delay(15);
+            }
+            Assert.NotNull(noExecRec);
+            cts.Cancel();
+            Assert.True(queue2.TryDecide(noExecRec!.Id, approve: true, decidedBy: "ui"));
+            try { await noExecTask; } catch (OperationCanceledException) { }
+            var snapNoExec = queue2.GetExecutionSnapshot(noExecRec);
+            Assert.True(
+                snapNoExec.ExecutionStatus is "approved_awaiting_retry" or "running",
+                $"Unexpected ExecutionStatus: {snapNoExec.ExecutionStatus}");
         }
         finally
         {

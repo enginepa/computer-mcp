@@ -34,9 +34,9 @@ public sealed class ApprovalRecord
     public string? DecidedBy { get; set; }
 
     public string DeferredJobId => "job-" + Id;
-    public bool HasDeferredExecutor => DeferredExecutor is not null;
+    public bool HasDeferredExecutor { get; internal set; }
     internal Func<Task<object>>? DeferredExecutor { get; set; }
-    internal bool SyncWaitActive { get; set; }
+    internal int SyncWaiters { get; set; }
     public string ExecutionStatus { get; internal set; } = "awaiting_approval";
     public object? ExecutionResult { get; internal set; }
     public string? ExecutionError { get; internal set; }
@@ -75,6 +75,18 @@ public sealed class ApprovalRecord
     };
 }
 
+public sealed record ApprovalExecutionSnapshot(
+    ApprovalStatus Status,
+    bool HasDeferredExecutor,
+    string ExecutionStatus,
+    object? ExecutionResult,
+    string? ExecutionError,
+    string? SpawnedProcessJobId,
+    DateTimeOffset? ExecutionStartedAtUtc,
+    DateTimeOffset? ExecutionEndedAtUtc,
+    DateTimeOffset? DecidedAtUtc,
+    string? DecidedBy);
+
 public sealed record ApprovalCheckResult(
     bool Allowed,
     string? Code = null,
@@ -102,6 +114,7 @@ public sealed class ApprovalQueue
     private readonly TimeSpan _ttl;
     private readonly TimeSpan _waitTimeout;
     private readonly Func<ApprovalRecord, string> _approveUrlBuilder;
+    private readonly Func<bool> _isPausedProvider;
     private readonly StateStore? _stateStore;
     private readonly ConcurrentDictionary<string, ApprovalRecord> _records = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ApprovalStatus>> _waiters = new(StringComparer.Ordinal);
@@ -113,13 +126,15 @@ public sealed class ApprovalQueue
         TimeSpan? ttl = null,
         TimeSpan? waitTimeout = null,
         Func<ApprovalRecord, string>? approveUrlBuilder = null,
-        StateStore? stateStore = null)
+        StateStore? stateStore = null,
+        Func<bool>? isPausedProvider = null)
     {
         _stateStore = stateStore;
         _hmacKey = LoadOrCreateHmacKey(stateStore);
         _ttl = ttl ?? DefaultTtl;
         _waitTimeout = waitTimeout ?? DefaultWaitTimeout;
         _approveUrlBuilder = approveUrlBuilder ?? (r => $"/ui/approve/{r.Id}?sig={r.Signature}");
+        _isPausedProvider = isPausedProvider ?? (() => RuntimeSettings.Current.Paused);
         if (_stateStore is not null)
         {
             LoadFromStateStore();
@@ -181,6 +196,15 @@ public sealed class ApprovalQueue
                     ExpiresAtUtc = row.ExpiresAtUtc,
                     Attribution = attr,
                     Status = status,
+                    ExecutionStatus = status switch
+                    {
+                        ApprovalStatus.Pending => "awaiting_approval",
+                        ApprovalStatus.Approved => "approved_awaiting_retry",
+                        ApprovalStatus.Denied => "denied",
+                        ApprovalStatus.Expired => "expired",
+                        ApprovalStatus.Consumed => "completed",
+                        _ => "expired",
+                    },
                     DecidedAtUtc = row.DecidedAtUtc,
                     DecidedBy = row.DecidedBy,
                 };
@@ -239,6 +263,24 @@ public sealed class ApprovalQueue
         return $"{normSession}|{normCwd}|{tool.Trim().ToLowerInvariant()}|{target.Trim()}";
     }
 
+    private TimeSpan ResolveEffectiveWait(TimeSpan? waitTimeoutOverride)
+    {
+        TimeSpan effectiveWait;
+        if (_waitTimeout == TimeSpan.Zero)
+        {
+            effectiveWait = TimeSpan.Zero;
+        }
+        else if (waitTimeoutOverride.HasValue)
+        {
+            effectiveWait = waitTimeoutOverride.Value;
+        }
+        else
+        {
+            effectiveWait = _waitTimeout;
+        }
+        return effectiveWait < TimeSpan.Zero ? TimeSpan.Zero : effectiveWait;
+    }
+
     public async Task<ApprovalCheckResult> CheckOrEnqueueAsync(
         string tool,
         string target,
@@ -253,6 +295,7 @@ public sealed class ApprovalQueue
     {
         PruneExpired();
         string fingerprint = BuildFingerprint(sessionId, cwd, tool, target);
+        TimeSpan effectiveWait = ResolveEffectiveWait(waitTimeoutOverride);
 
         // 1. Existing approvalId provided: verify binding and consume once if Approved
         if (!string.IsNullOrWhiteSpace(approvalId))
@@ -263,6 +306,7 @@ public sealed class ApprovalQueue
                 return new ApprovalCheckResult(false, "ERR_APPROVAL_NOT_FOUND", $"审批单 {id} 不存在或已过期。", id, "not_found");
             }
 
+            bool registeredWaiter = false;
             lock (_gate)
             {
                 if (!string.Equals(existing.Fingerprint, fingerprint, StringComparison.Ordinal))
@@ -273,39 +317,49 @@ public sealed class ApprovalQueue
                 {
                     existing.Status = ApprovalStatus.Expired;
                     existing.ExecutionStatus = "expired";
+                    existing.DeferredExecutor = null;
                     PersistRecord(existing);
                 }
                 if (existing.Status == ApprovalStatus.Approved)
                 {
                     existing.Status = ApprovalStatus.Consumed;
                     existing.ExecutionStatus = "running";
+                    existing.ExecutionStartedAtUtc = DateTimeOffset.UtcNow;
+                    existing.DeferredExecutor = null;
                     PersistRecord(existing);
-                    return new ApprovalCheckResult(true, ApprovalId: id, Status: "consumed", JobId: existing.DeferredJobId);
+                    return new ApprovalCheckResult(true, ApprovalId: id, Status: "consumed", JobId: existing.HasDeferredExecutor ? existing.DeferredJobId : null);
                 }
                 if (existing.Status == ApprovalStatus.Denied)
                 {
-                    return new ApprovalCheckResult(false, "ERR_APPROVAL_DENIED", $"人工已拒绝审批单 {id}（{riskLabel}）。", id, "denied", JobId: existing.DeferredJobId);
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_DENIED", $"人工已拒绝审批单 {id}（{riskLabel}）。", id, "denied", JobId: existing.HasDeferredExecutor ? existing.DeferredJobId : null);
                 }
                 if (existing.Status == ApprovalStatus.Expired)
                 {
-                    return new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {id} 已超时失效，请重新发起。", id, "expired", JobId: existing.DeferredJobId);
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {id} 已超时失效，请重新发起。", id, "expired", JobId: existing.HasDeferredExecutor ? existing.DeferredJobId : null);
                 }
                 if (existing.Status == ApprovalStatus.Consumed)
                 {
-                    return new ApprovalCheckResult(false, "ERR_APPROVAL_CONSUMED", $"审批单 {id} 已使用，不能重复放行。", id, "consumed", JobId: existing.DeferredJobId);
+                    return new ApprovalCheckResult(false, "ERR_APPROVAL_CONSUMED", $"审批单 {id} 已使用，不能重复放行。", id, "consumed", JobId: existing.HasDeferredExecutor ? existing.DeferredJobId : null);
                 }
                 if (deferredExecutor is not null && existing.DeferredExecutor is null)
                 {
                     existing.DeferredExecutor = deferredExecutor;
+                    existing.HasDeferredExecutor = true;
+                }
+                if (effectiveWait > TimeSpan.Zero && _waiters.ContainsKey(existing.Id))
+                {
+                    existing.SyncWaiters++;
+                    registeredWaiter = true;
                 }
             }
 
-            return await WaitForDecisionAsync(existing, ct, waitTimeoutOverride);
+            return await WaitForDecisionAsync(existing, ct, effectiveWait, registeredWaiter);
         }
 
         // 2. No approvalId: deduplicate active pending record for same fingerprint, or create new
         ApprovalRecord record;
         bool created = false;
+        bool registeredSyncWaiter = false;
         lock (_gate)
         {
             record = _records.Values.FirstOrDefault(r =>
@@ -332,6 +386,7 @@ public sealed class ApprovalQueue
                     ExpiresAtUtc = now.Add(_ttl),
                     Attribution = attribution,
                     DeferredExecutor = deferredExecutor,
+                    HasDeferredExecutor = deferredExecutor is not null,
                 };
                 _records[id] = record;
                 _waiters[id] = new TaskCompletionSource<ApprovalStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -342,6 +397,14 @@ public sealed class ApprovalQueue
             else if (deferredExecutor is not null && record.DeferredExecutor is null)
             {
                 record.DeferredExecutor = deferredExecutor;
+                record.HasDeferredExecutor = true;
+            }
+
+            // Increment SyncWaiters BEFORE OnCreated so synchronous TryDecide inside OnCreated sees the active waiter
+            if (effectiveWait > TimeSpan.Zero && record.Status == ApprovalStatus.Pending && _waiters.ContainsKey(record.Id))
+            {
+                record.SyncWaiters++;
+                registeredSyncWaiter = true;
             }
         }
 
@@ -350,34 +413,18 @@ public sealed class ApprovalQueue
             try { OnCreated?.Invoke(record); } catch { /* notification errors never break approval gate */ }
         }
 
-        return await WaitForDecisionAsync(record, ct, waitTimeoutOverride);
+        return await WaitForDecisionAsync(record, ct, effectiveWait, registeredSyncWaiter);
     }
 
     private async Task<ApprovalCheckResult> WaitForDecisionAsync(
         ApprovalRecord record,
         CancellationToken ct,
-        TimeSpan? waitTimeoutOverride = null)
+        TimeSpan effectiveWait,
+        bool registeredSyncWaiter)
     {
-        TimeSpan effectiveWait = _waitTimeout;
-        if (waitTimeoutOverride.HasValue && waitTimeoutOverride.Value < effectiveWait)
+        bool externalCancelled = false;
+        if (registeredSyncWaiter && effectiveWait > TimeSpan.Zero && _waiters.TryGetValue(record.Id, out var tcs))
         {
-            effectiveWait = waitTimeoutOverride.Value;
-        }
-        if (effectiveWait < TimeSpan.Zero)
-        {
-            effectiveWait = TimeSpan.Zero;
-        }
-
-        if (effectiveWait > TimeSpan.Zero && _waiters.TryGetValue(record.Id, out var tcs))
-        {
-            lock (_gate)
-            {
-                if (record.Status == ApprovalStatus.Pending)
-                {
-                    record.SyncWaitActive = true;
-                }
-            }
-
             try
             {
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -388,55 +435,112 @@ public sealed class ApprovalQueue
             {
                 // Short wait elapsed; fall back to awaiting_approval jobId so short-timeout clients do not drop.
             }
-            finally
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                lock (_gate)
+                externalCancelled = true;
+            }
+        }
+
+        Func<Task<object>>? orphanExecutor = null;
+        ApprovalCheckResult? result = null;
+        lock (_gate)
+        {
+            if (registeredSyncWaiter)
+            {
+                record.SyncWaiters = Math.Max(0, record.SyncWaiters - 1);
+            }
+
+            if (externalCancelled)
+            {
+                if (record.SyncWaiters == 0
+                    && record.Status == ApprovalStatus.Approved
+                    && record.DeferredExecutor is not null
+                    && record.TryClaimAutoExecution())
                 {
-                    record.SyncWaitActive = false;
+                    record.Status = ApprovalStatus.Consumed;
+                    record.ExecutionStatus = "running";
+                    record.ExecutionStartedAtUtc = DateTimeOffset.UtcNow;
+                    orphanExecutor = record.DeferredExecutor;
+                    record.DeferredExecutor = null;
+                    PersistRecord(record);
+                }
+                else if (record.SyncWaiters == 0
+                    && record.Status == ApprovalStatus.Approved
+                    && !record.HasDeferredExecutor)
+                {
+                    record.ExecutionStatus = "approved_awaiting_retry";
+                    PersistRecord(record);
+                }
+            }
+            else
+            {
+                if (record.Status == ApprovalStatus.Pending && record.ExpiresAtUtc < DateTimeOffset.UtcNow)
+                {
+                    record.Status = ApprovalStatus.Expired;
+                    record.ExecutionStatus = "expired";
+                    record.DeferredExecutor = null;
+                    PersistRecord(record);
+                }
+
+                string? jobIdOrNull = record.HasDeferredExecutor ? record.DeferredJobId : null;
+                if (record.Status == ApprovalStatus.Approved)
+                {
+                    record.Status = ApprovalStatus.Consumed;
+                    record.ExecutionStatus = "running";
+                    record.ExecutionStartedAtUtc = DateTimeOffset.UtcNow;
+                    record.DeferredExecutor = null;
+                    PersistRecord(record);
+                    result = new ApprovalCheckResult(true, ApprovalId: record.Id, Status: "consumed", JobId: jobIdOrNull);
+                }
+                else if (record.Status == ApprovalStatus.Consumed)
+                {
+                    result = new ApprovalCheckResult(
+                        false,
+                        "ERR_APPROVAL_CONSUMED",
+                        $"审批单 {record.Id} 已由后台自动执行或已被使用。",
+                        record.Id,
+                        "consumed",
+                        JobId: jobIdOrNull);
+                }
+                else if (record.Status == ApprovalStatus.Denied)
+                {
+                    result = new ApprovalCheckResult(false, "ERR_APPROVAL_DENIED", $"人工已拒绝审批单 {record.Id}（{record.RiskLabel}）。", record.Id, "denied", JobId: jobIdOrNull);
+                }
+                else if (record.Status == ApprovalStatus.Expired)
+                {
+                    result = new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {record.Id} 已超时失效，请重新发起。", record.Id, "expired", JobId: jobIdOrNull);
+                }
+                else
+                {
+                    string approveUrl = BuildApproveUrl(record);
+                    string reason = record.HasDeferredExecutor
+                        ? $"[需要人工带外审批] {record.RiskLabel}。已生成待审批任务 {record.DeferredJobId}（审批单 {record.Id}）并推送通知，请将审批链接交给用户；用户批准后服务端将按入参快照自动在后台执行该任务（无需带 confirmToken 重试），可通过 job_ctl(action=\"status\", jobId=\"{record.DeferredJobId}\") 查看结果。"
+                        : $"[需要人工带外审批] {record.RiskLabel}。已生成审批单 {record.Id} 并推送通知，请在 /ui/approve 或审批链接中点击允许/拒绝；获批后携带 confirmToken=\"approval:{record.Id}\" 重试原请求（5 分钟内单次有效，AI 无法自行放行）。";
+
+                    result = new ApprovalCheckResult(
+                        false,
+                        "ERR_APPROVAL_REQUIRED",
+                        reason,
+                        record.Id,
+                        "awaiting_approval",
+                        approveUrl,
+                        record.ExpiresAtUtc,
+                        JobId: jobIdOrNull);
                 }
             }
         }
 
-        lock (_gate)
+        if (orphanExecutor is not null)
         {
-            if (record.Status == ApprovalStatus.Pending && record.ExpiresAtUtc < DateTimeOffset.UtcNow)
-            {
-                record.Status = ApprovalStatus.Expired;
-                record.ExecutionStatus = "expired";
-                PersistRecord(record);
-            }
-
-            if (record.Status == ApprovalStatus.Approved)
-            {
-                record.Status = ApprovalStatus.Consumed;
-                record.ExecutionStatus = "running";
-                PersistRecord(record);
-                return new ApprovalCheckResult(true, ApprovalId: record.Id, Status: "consumed", JobId: record.DeferredJobId);
-            }
-            if (record.Status == ApprovalStatus.Denied)
-            {
-                return new ApprovalCheckResult(false, "ERR_APPROVAL_DENIED", $"人工已拒绝审批单 {record.Id}（{record.RiskLabel}）。", record.Id, "denied", JobId: record.DeferredJobId);
-            }
-            if (record.Status == ApprovalStatus.Expired)
-            {
-                return new ApprovalCheckResult(false, "ERR_APPROVAL_EXPIRED", $"审批单 {record.Id} 已超时失效，请重新发起。", record.Id, "expired", JobId: record.DeferredJobId);
-            }
-
-            string approveUrl = BuildApproveUrl(record);
-            string reason = record.HasDeferredExecutor
-                ? $"[需要人工带外审批] {record.RiskLabel}。已生成待审批任务 {record.DeferredJobId}（审批单 {record.Id}）并推送通知，请将审批链接交给用户；用户批准后服务端将按入参快照自动在后台执行该任务（无需带 confirmToken 重试），可通过 job_ctl(action=\"status\", jobId=\"{record.DeferredJobId}\") 查看结果。"
-                : $"[需要人工带外审批] {record.RiskLabel}。已生成审批单 {record.Id} 并推送通知，请在 /ui/approve 或审批链接中点击允许/拒绝；获批后携带 confirmToken=\"approval:{record.Id}\" 重试原请求（5 分钟内单次有效，AI 无法自行放行）。";
-
-            return new ApprovalCheckResult(
-                false,
-                "ERR_APPROVAL_REQUIRED",
-                reason,
-                record.Id,
-                "awaiting_approval",
-                approveUrl,
-                record.ExpiresAtUtc,
-                JobId: record.DeferredJobId);
+            LaunchDeferredExecution(record, orphanExecutor);
         }
+
+        if (externalCancelled)
+        {
+            ct.ThrowIfCancellationRequested();
+        }
+
+        return result!;
     }
 
     public bool TryDecide(string id, bool approve, string decidedBy, string? signature = null, bool requireSignature = false)
@@ -474,17 +578,23 @@ public sealed class ApprovalQueue
 
             if (approve)
             {
-                if (!record.SyncWaitActive && record.DeferredExecutor is not null && record.TryClaimAutoExecution())
+                if (record.SyncWaiters == 0 && record.DeferredExecutor is not null && record.TryClaimAutoExecution())
                 {
                     record.Status = ApprovalStatus.Consumed;
                     record.ExecutionStatus = "running";
                     record.ExecutionStartedAtUtc = DateTimeOffset.UtcNow;
                     autoExecutor = record.DeferredExecutor;
+                    record.DeferredExecutor = null;
+                }
+                else if (record.SyncWaiters == 0 && !record.HasDeferredExecutor)
+                {
+                    record.ExecutionStatus = "approved_awaiting_retry";
                 }
             }
             else
             {
                 record.ExecutionStatus = "denied";
+                record.DeferredExecutor = null;
             }
 
             PersistRecord(record);
@@ -508,6 +618,18 @@ public sealed class ApprovalQueue
     {
         _ = Task.Run(async () =>
         {
+            if (_isPausedProvider())
+            {
+                lock (_gate)
+                {
+                    record.ExecutionError = "ERR_PAUSED: ComputerMcp 当前处于暂停/急停状态，已阻止后台自动执行。";
+                    record.ExecutionStatus = "failed";
+                    record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+                    record.DeferredExecutor = null;
+                }
+                return;
+            }
+
             try
             {
                 object result = await executor();
@@ -526,6 +648,7 @@ public sealed class ApprovalQueue
                         record.ExecutionStatus = "completed";
                         record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
                     }
+                    record.DeferredExecutor = null;
                 }
             }
             catch (Exception ex)
@@ -535,9 +658,130 @@ public sealed class ApprovalQueue
                     record.ExecutionError = EgressDlp.RedactOutput(ex.Message);
                     record.ExecutionStatus = "failed";
                     record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+                    record.DeferredExecutor = null;
                 }
             }
         });
+    }
+
+    public ApprovalExecutionSnapshot GetExecutionSnapshot(ApprovalRecord record)
+    {
+        lock (_gate)
+        {
+            return new ApprovalExecutionSnapshot(
+                record.Status,
+                record.HasDeferredExecutor,
+                record.ExecutionStatus,
+                record.ExecutionResult,
+                record.ExecutionError,
+                record.SpawnedProcessJobId,
+                record.ExecutionStartedAtUtc,
+                record.ExecutionEndedAtUtc,
+                record.DecidedAtUtc,
+                record.DecidedBy);
+        }
+    }
+
+    public void MarkExecutionCompleted(string approvalId, object? result)
+    {
+        if (string.IsNullOrWhiteSpace(approvalId) || !_records.TryGetValue(approvalId.Trim(), out ApprovalRecord? record))
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            record.ExecutionResult = result;
+            if (result is CommandRunResult cmdRes
+                && string.Equals(cmdRes.Status, "running", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(cmdRes.JobId))
+            {
+                record.SpawnedProcessJobId = cmdRes.JobId;
+                record.ExecutionStatus = "running";
+            }
+            else
+            {
+                record.ExecutionStatus = "completed";
+                record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+            }
+            record.DeferredExecutor = null;
+        }
+    }
+
+    public void MarkExecutionFailed(string approvalId, string error)
+    {
+        if (string.IsNullOrWhiteSpace(approvalId) || !_records.TryGetValue(approvalId.Trim(), out ApprovalRecord? record))
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            record.ExecutionError = EgressDlp.RedactOutput(error);
+            record.ExecutionStatus = "failed";
+            record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+            record.DeferredExecutor = null;
+        }
+    }
+
+    public void SyncSpawnedProcessCompletion(JobCompletionInfo info)
+    {
+        if (string.IsNullOrWhiteSpace(info.JobId)) return;
+        string finalStatus = info.Status switch
+        {
+            JobStatus.Completed => "completed",
+            JobStatus.Killed => "killed",
+            _ => "failed",
+        };
+        lock (_gate)
+        {
+            foreach (var record in _records.Values)
+            {
+                if (!string.Equals(record.SpawnedProcessJobId, info.JobId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                record.ExecutionStatus = finalStatus;
+                record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+                record.ExecutionResult = new CommandRunResult(
+                    finalStatus,
+                    info.ExitCode,
+                    info.StdoutTail,
+                    info.StderrTail,
+                    (long)info.Elapsed.TotalMilliseconds,
+                    Truncated: false,
+                    JobId: info.JobId);
+                if (finalStatus == "failed" && string.IsNullOrWhiteSpace(record.ExecutionError) && !string.IsNullOrWhiteSpace(info.StderrTail))
+                {
+                    record.ExecutionError = EgressDlp.RedactOutput(info.StderrTail);
+                }
+            }
+        }
+    }
+
+    public void SyncSpawnedProcessSnapshot(string approvalId, ManagedJobStatusSnapshot liveSnap)
+    {
+        if (string.IsNullOrWhiteSpace(approvalId) || !_records.TryGetValue(approvalId.Trim(), out ApprovalRecord? record))
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            record.ExecutionStatus = liveSnap.Status;
+            record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+            record.ExecutionResult = new CommandRunResult(
+                liveSnap.Status,
+                liveSnap.ExitCode,
+                liveSnap.StdoutTail,
+                liveSnap.StderrTail,
+                liveSnap.ElapsedMs,
+                Truncated: false,
+                JobId: liveSnap.JobId);
+            if (string.Equals(liveSnap.Status, "failed", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(record.ExecutionError)
+                && !string.IsNullOrWhiteSpace(liveSnap.StderrTail))
+            {
+                record.ExecutionError = EgressDlp.RedactOutput(liveSnap.StderrTail);
+            }
+        }
     }
 
     public ApprovalRecord? GetById(string id)
@@ -589,6 +833,8 @@ public sealed class ApprovalQueue
                 if (r.Status == ApprovalStatus.Pending && r.ExpiresAtUtc < now)
                 {
                     r.Status = ApprovalStatus.Expired;
+                    r.ExecutionStatus = "expired";
+                    r.DeferredExecutor = null;
                     PersistRecord(r);
                     if (_waiters.TryGetValue(r.Id, out var tcs))
                     {

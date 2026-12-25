@@ -43,6 +43,18 @@ public sealed record CommandRunResult(
     string? JobId = null,
     string? ShellUsed = null);
 
+public sealed record ManagedJobStatusSnapshot(
+    string JobId,
+    string Label,
+    string Cwd,
+    string Status,
+    int? ExitCode,
+    string StartedAt,
+    string? EndedAt,
+    long ElapsedMs,
+    string StdoutTail,
+    string StderrTail);
+
 public sealed class ManagedJob
 {
     private readonly object _bufLock = new();
@@ -56,6 +68,7 @@ public sealed class ManagedJob
     public required string Label { get; init; }
     public required string WorkingDirectory { get; init; }
     public required Process Process { get; init; }
+    public string SessionId { get; init; } = "*";
     public CallerAttribution? Attribution { get; init; }
     public DateTimeOffset StartedAt { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? EndedAt { get; set; }
@@ -269,7 +282,8 @@ public sealed class ProcessJobManager
         bool background = false,
         Dictionary<string, string>? extraEnv = null,
         string? label = null,
-        CallerAttribution? attribution = null)
+        CallerAttribution? attribution = null,
+        string? sessionId = null)
     {
         string workDir = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : Path.GetFullPath(cwd);
         if (!Directory.Exists(workDir))
@@ -288,6 +302,7 @@ public sealed class ProcessJobManager
             Label = label ?? TruncateSingleLine(command, 80),
             WorkingDirectory = workDir,
             Process = proc,
+            SessionId = string.IsNullOrWhiteSpace(sessionId) ? "*" : sessionId.Trim(),
             Attribution = attribution,
         };
         if (background)
@@ -381,35 +396,76 @@ public sealed class ProcessJobManager
             resolvedShell);
     }
 
-    public object GetJobStatus(string jobId, int tailLines = 80)
+    private static void EnsureJobOwnership(ManagedJob job, string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+        if (string.Equals(job.SessionId, "*", StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (!string.Equals(job.SessionId, sessionId.Trim(), StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"[ERR_APPROVAL_MISMATCH] 任务 {job.JobId} 属于其他会话，当前会话无权访问。");
+        }
+    }
+
+    public bool TryGetJobStatusSnapshot(string jobId, int tailLines, out ManagedJobStatusSnapshot? snapshot, string? sessionId = null)
     {
         if (!_jobs.TryGetValue(jobId, out var job))
+        {
+            snapshot = null;
+            return false;
+        }
+
+        EnsureJobOwnership(job, sessionId);
+        var (stdout, stderr) = job.SnapshotOutput();
+        snapshot = new ManagedJobStatusSnapshot(
+            job.JobId,
+            job.Label,
+            job.WorkingDirectory,
+            job.Status.ToString().ToLowerInvariant(),
+            job.ExitCode,
+            job.StartedAt.ToString("O"),
+            job.EndedAt?.ToString("O"),
+            (long)((job.EndedAt ?? DateTimeOffset.UtcNow) - job.StartedAt).TotalMilliseconds,
+            TailLines(stdout, tailLines),
+            TailLines(stderr, Math.Max(20, tailLines / 2)));
+        return true;
+    }
+
+    public object GetJobStatus(string jobId, int tailLines = 80, string? sessionId = null)
+    {
+        if (!TryGetJobStatusSnapshot(jobId, tailLines, out var snap, sessionId) || snap is null)
         {
             throw new KeyNotFoundException($"未找到后台任务: {jobId}");
         }
 
-        var (stdout, stderr) = job.SnapshotOutput();
         return new
         {
-            jobId = job.JobId,
-            label = job.Label,
-            cwd = job.WorkingDirectory,
-            status = job.Status.ToString().ToLowerInvariant(),
-            exitCode = job.ExitCode,
-            startedAt = job.StartedAt.ToString("O"),
-            endedAt = job.EndedAt?.ToString("O"),
-            elapsedMs = (long)((job.EndedAt ?? DateTimeOffset.UtcNow) - job.StartedAt).TotalMilliseconds,
-            stdoutTail = TailLines(stdout, tailLines),
-            stderrTail = TailLines(stderr, Math.Max(20, tailLines / 2)),
+            jobId = snap.JobId,
+            label = snap.Label,
+            cwd = snap.Cwd,
+            status = snap.Status,
+            exitCode = snap.ExitCode,
+            startedAt = snap.StartedAt,
+            endedAt = snap.EndedAt,
+            elapsedMs = snap.ElapsedMs,
+            stdoutTail = snap.StdoutTail,
+            stderrTail = snap.StderrTail,
         };
     }
 
-    public object KillJob(string jobId)
+    public object KillJob(string jobId, string? sessionId = null)
     {
         if (!_jobs.TryGetValue(jobId, out var job))
         {
             throw new KeyNotFoundException($"未找到后台任务: {jobId}");
         }
+
+        EnsureJobOwnership(job, sessionId);
 
         try
         {
@@ -451,11 +507,17 @@ public sealed class ProcessJobManager
         return killedCount;
     }
 
-    public object ListJobs()
+    public object ListJobs(string? sessionId = null)
     {
+        string? normSession = string.IsNullOrWhiteSpace(sessionId)
+            ? null
+            : sessionId.Trim();
         return new
         {
             jobs = _jobs.Values
+                .Where(j => normSession is null
+                    || string.Equals(j.SessionId, "*", StringComparison.Ordinal)
+                    || string.Equals(j.SessionId, normSession, StringComparison.Ordinal))
                 .OrderByDescending(j => j.StartedAt)
                 .Take(30)
                 .Select(j => new
@@ -498,12 +560,15 @@ public sealed class ProcessJobManager
         string input,
         bool appendNewline = true,
         int waitMs = 500,
-        int tailLines = 80)
+        int tailLines = 80,
+        string? sessionId = null)
     {
         if (!_jobs.TryGetValue(jobId, out ManagedJob? job))
         {
             throw new KeyNotFoundException($"未找到后台任务: {jobId}");
         }
+
+        EnsureJobOwnership(job, sessionId);
 
         if (job.Status != JobStatus.Running || job.Process.HasExited)
         {

@@ -95,19 +95,25 @@ public sealed class Phase3HardeningTests
     {
         var mgr = new ProcessJobManager();
         // Start a real interactive stdin-echo process using node (cross-shell reliable)
-        string script = "const rl=require('readline').createInterface({input:process.stdin});rl.on('line',l=>{console.log('ECHO:'+l);if(l==='quit')process.exit(0);});";
+        string script = "const rl=require('readline').createInterface({input:process.stdin});console.log('READY');rl.on('line',l=>{console.log('ECHO:'+l);if(l==='quit')process.exit(0);});";
         var started = await mgr.RunAsync($"node -e \"{script}\"", shell: "bash", background: true);
         Assert.Equal("running", started.Status);
         Assert.False(string.IsNullOrWhiteSpace(started.JobId));
 
         try
         {
-            await Task.Delay(800);
-            object res1 = await mgr.SendInputAsync(started.JobId!, "hello-cmcp", appendNewline: true, waitMs: 1500);
+            // Wait deterministically for node process readiness instead of a fixed sleep (prevents slow-CI flake)
+            for (int i = 0; i < 60; i++)
+            {
+                string st = JsonSerializer.Serialize(mgr.GetJobStatus(started.JobId!, tailLines: 10));
+                if (st.Contains("READY", StringComparison.Ordinal)) break;
+                await Task.Delay(100);
+            }
+            object res1 = await mgr.SendInputAsync(started.JobId!, "hello-cmcp", appendNewline: true, waitMs: 3000);
             string json1 = JsonSerializer.Serialize(res1);
             Assert.Contains("ECHO:hello-cmcp", json1);
 
-            object res2 = await mgr.SendInputAsync(started.JobId!, "quit", appendNewline: true, waitMs: 1500);
+            object res2 = await mgr.SendInputAsync(started.JobId!, "quit", appendNewline: true, waitMs: 3000);
             string json2 = JsonSerializer.Serialize(res2);
             Assert.Contains("ECHO:quit", json2);
         }

@@ -391,7 +391,7 @@ internal static class SettingsUiPage
               <span id="hdrDot" class="brand-dot"></span>
               <h1>
                 <span data-i18n="title">ComputerMcp 控制台</span>
-                <span id="hdrVersion" class="badge">v1.7.0</span>
+                <span id="hdrVersion" class="badge">v1.7.1</span>
                 <span id="hdrIl" class="badge">IL</span>
                 <span id="hdrState" class="badge ok" data-i18n="stateRunning">运行中</span>
               </h1>
@@ -986,6 +986,14 @@ internal static class SettingsUiPage
                       <label for="optTrustedWorkspaceRoots" data-i18n="lblTrustedRoots">可信工作区根目录白名单（每行一个；非空时未信任目录跳过本地规则注入）</label>
                       <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. D:\Project" data-i18n-placeholder="phTrustedRoots"></textarea>
                     </div>
+                    <div class="switch-row" style="margin-top:10px">
+                      <label for="optEgressDlpEnabled" data-i18n="lblEgressDlp">启用敏感读取拦截与出站脱敏（关闭后允许自由读取密钥等文件）</label>
+                      <input id="optEgressDlpEnabled" type="checkbox" />
+                    </div>
+                    <div class="field" style="margin-top:8px">
+                      <label for="optSensitiveReadDenyPaths" data-i18n="lblDenyReadPaths">不可读取目录 / 路径规则（每行一个，支持目录前缀或通配符）</label>
+                      <textarea id="optSensitiveReadDenyPaths" placeholder="~/.ssh&#10;*.vault" data-i18n-placeholder="phDenyReadPaths"></textarea>
+                    </div>
                   </div>
                   <div class="subbox">
                     <h3 id="adminAccountHeading" data-i18n="subAdminAccount">管理员账号</h3>
@@ -1082,7 +1090,7 @@ internal static class SettingsUiPage
                 lblIconFile: 'PNG 图标文件', lblIconName: '图标名称',
                 lblImportGroupsReplace: '替换现有分组', lblImportPoolsReplace: '替换现有模型池',
                 lblNewPassword: '新密码', lblPassword: '密码', lblPasswordConfirm: '确认密码',
-                lblRequireLoopbackLogin: '本机访问也需要登录', lblTrustedRoots: '信任目录',
+                lblRequireLoopbackLogin: '本机访问也需要登录', lblTrustedRoots: '信任目录', lblEgressDlp: '启用敏感读取拦截与出站脱敏（关闭后可自由读取密钥）', lblDenyReadPaths: '不可读取目录 / 路径规则（每行一个）',
                 lblUsername: '用户名',
                 logSourceAudit: '审计日志', logSourceGateway: '网关日志',
                 noIcons: '暂无图标', noLogs: '暂无日志', noStrategyRecords: '暂无记录',
@@ -1095,7 +1103,7 @@ internal static class SettingsUiPage
                 phPoolsImport: '[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]',
                 phProtectedDirs: 'e.g. C:\\Data\\Important',
                 phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
-                phStratSearch: '搜索进程 / 窗口类 / 控件...', phTrustedRoots: 'e.g. D:\\Project',
+                phStratSearch: '搜索进程 / 窗口类 / 控件...', phTrustedRoots: 'e.g. D:\\Project', phDenyReadPaths: '每行一个目录或通配符，如 ~/.ssh 或 *.vault',
                 presetCode: '代码', presetFull: '全部', presetGui: 'GUI', presetReadonly: '只读',
                 secIconsSub: 'find_icon 用的 PNG 模板',
                 secIconsTitle: '图标库',
@@ -1183,7 +1191,7 @@ internal static class SettingsUiPage
                 lblIconFile: 'PNG Icon File', lblIconName: 'Icon Name (a-z0-9_-, max 64 chars)',
                 lblImportGroupsReplace: 'Replace Existing Groups', lblImportPoolsReplace: 'Replace Existing Pools',
                 lblNewPassword: 'New Password', lblPassword: 'Password', lblPasswordConfirm: 'Confirm Password',
-                lblRequireLoopbackLogin: 'Require Login on Loopback', lblTrustedRoots: 'Trusted Workspace Roots',
+                lblRequireLoopbackLogin: 'Require Login on Loopback', lblTrustedRoots: 'Trusted Workspace Roots', lblEgressDlp: 'Enable Sensitive Read Blocking & Output Redaction', lblDenyReadPaths: 'Non-Readable Directories / Path Rules (one per line)',
                 lblUsername: 'Username',
                 logSourceAudit: 'Audit Log (audit)', logSourceGateway: 'Gateway Log (gateway)',
                 noIcons: 'No icons', noLogs: 'No log entries', noStrategyRecords: 'No strategy records',
@@ -1196,7 +1204,7 @@ internal static class SettingsUiPage
                 phPoolsImport: '[{"name":"fast","description":"Fast pool","targets":[{"channel":"dsh"}]}]',
                 phProtectedDirs: 'e.g. C:\\Data\\Important',
                 phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
-                phStratSearch: 'Search process / class / control...', phTrustedRoots: 'e.g. D:\\Project',
+                phStratSearch: 'Search process / class / control...', phTrustedRoots: 'e.g. D:\\Project', phDenyReadPaths: 'One directory or glob per line, e.g. ~/.ssh or *.vault',
                 presetCode: 'Coding', presetFull: 'Full Access', presetGui: 'GUI Automation', presetReadonly: 'Read-only Audit',
                 secIconsSub: 'Browse built-in and custom PNG templates used by find_icon. Upload or delete custom icons.',
                 secIconsTitle: 'Icon Library',
@@ -1353,9 +1361,12 @@ internal static class SettingsUiPage
             }
             async function saveSecuritySettings() {
               const roots = document.getElementById('optTrustedWorkspaceRoots').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+              const denyPaths = document.getElementById('optSensitiveReadDenyPaths').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
               await quickPatch({
                 requireLoginOnLoopback: document.getElementById('optRequireLoginOnLoopback').checked,
-                trustedWorkspaceRoots: roots
+                trustedWorkspaceRoots: roots,
+                egressDlpEnabled: document.getElementById('optEgressDlpEnabled').checked,
+                sensitiveReadDenyPaths: denyPaths
               });
             }
             async function changeAdminPassword() {
@@ -1529,7 +1540,7 @@ internal static class SettingsUiPage
                 const totals = tok.totals || {};
                 const schema = tok.schemaOverhead || {};
 
-                document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.7.0');
+                document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.7.1');
                 const il = document.getElementById('hdrIl');
                 il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
                 il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');
@@ -1573,6 +1584,7 @@ internal static class SettingsUiPage
 
                 const oauth = data.oauth || {};
                 window._qcBaseUrl = (health.externalUrl || location.origin || 'http://127.0.0.1:18765').replace(/\/+$/, '');
+                window._qcRoutePath = health.computerRoutePath || '/computer';
                 renderQuickConnect();
                 const authInfo = document.getElementById('authNetInfo');
                 if (authInfo) {
@@ -1600,12 +1612,13 @@ internal static class SettingsUiPage
             }
             function buildQuickConnectSnippet(client) {
               const base = (window._qcBaseUrl || location.origin || 'http://127.0.0.1:18765').replace(/\/+$/, '');
-              const url = base + '/computer';
+              const routePath = '/' + String(window._qcRoutePath || '/computer').replace(/^\/+/, '');
+              const url = base + routePath;
               if (client === 'gemini') {
                 return JSON.stringify({ mcpServers: { 'computer-mcp': { httpUrl: url } } }, null, 2);
               }
               if (client === 'claude') {
-                return `claude mcp add --transport http computer-mcp ${url}`;
+                return `claude mcp add --transport http computer-mcp "${url}"`;
               }
               return JSON.stringify({ mcpServers: { 'computer-mcp': { url } } }, null, 2);
             }
@@ -2262,6 +2275,10 @@ internal static class SettingsUiPage
               if (rlEl) rlEl.checked = !!curSettings.requireLoginOnLoopback;
               const twEl = document.getElementById('optTrustedWorkspaceRoots');
               if (twEl) twEl.value = (curSettings.trustedWorkspaceRoots || []).join('\n');
+              const dlpEl = document.getElementById('optEgressDlpEnabled');
+              if (dlpEl) dlpEl.checked = curSettings.egressDlpEnabled !== false;
+              const denyEl = document.getElementById('optSensitiveReadDenyPaths');
+              if (denyEl) denyEl.value = (curSettings.sensitiveReadDenyPaths || []).join('\n');
 
               const notif = curSettings.notifications || {};
               document.getElementById('optNotifyEnabled').checked = notif.enabled !== false;

@@ -76,6 +76,10 @@ public sealed class McpServer
         _settings = settings ?? RuntimeSettings.Current;
         _workerBindings = workerBindings ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath());
         _approvalQueue = approvalQueue;
+        if (_approvalQueue is not null)
+        {
+            _jobManager.OnJobCompleted += info => _approvalQueue.SyncSpawnedProcessCompletion(info);
+        }
         _settings.Changed += data =>
         {
             if (data.Paused)
@@ -187,7 +191,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.7.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.7.1" },
                     instructions = $"Prefer L1 (run_cmd/read_file/edit_file/grep_code/find_files/dispatch_worker) -> L2 (get_screen_snapshot/click_element/type_into_element) -> L3 (find_icon) -> L4 (take_screenshot/mouse/keyboard). Workspace rules auto-inject once per dir. {envSummary}",
                 }) : null;
             }
@@ -412,8 +416,8 @@ public sealed class McpServer
                 "job_ctl" => await HandleJobCtlAsync(args, sessionId, safetyEnabled, attribution),
                 "read_file" => HandleReadFile(args, group),
                 "write_file" => HandleWriteFile(args),
-                "edit_file" => await HandleEditFileAsync(args, sessionId, safetyEnabled),
-                "list_dir" => HandleListDir(args),
+                "edit_file" => await HandleEditFileAsync(args, sessionId, safetyEnabled, attribution),
+                "list_dir" => HandleListDir(args, group),
                 "grep_code" => await HandleGrepCodeAsync(args),
                 "find_files" => await HandleFindFilesAsync(args),
                 "fs_ops" => await HandleFsOpsAsync(args, sessionId, safetyEnabled, attribution),
@@ -628,19 +632,36 @@ public sealed class McpServer
         int timeoutMs = ResolveEffectiveSyncTimeoutMs(args, sessionId, defaultTimeout, isWorker: false);
         bool background = GetBool(args, "background", false);
 
+        string? consumedApprovalId = null;
         if (safetyEnabled)
         {
-            await EnsureHighRiskApprovedAsync(
+            consumedApprovalId = await EnsureHighRiskApprovedAsync(
                 "run_cmd",
                 command,
                 GetString(args, "confirmToken"),
                 sessionId,
                 effectiveCwd,
                 attribution,
-                deferredExecutor: async () => await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution));
+                deferredExecutor: async () => await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background: true, attribution: attribution, sessionId: sessionId));
         }
 
-        return await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution);
+        try
+        {
+            CommandRunResult runRes = await _jobManager.RunAsync(command, shell, cwd, timeoutMs, background, attribution: attribution, sessionId: sessionId);
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionCompleted(consumedApprovalId, runRes);
+            }
+            return runRes;
+        }
+        catch (Exception ex)
+        {
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionFailed(consumedApprovalId, ex.Message);
+            }
+            throw;
+        }
     }
 
     private sealed class ApprovalPendingException(ApprovalCheckResult result)
@@ -670,7 +691,7 @@ public sealed class McpServer
         return TimeSpan.FromMilliseconds(capMs);
     }
 
-    private async Task EnsureHighRiskApprovedAsync(
+    private async Task<string?> EnsureHighRiskApprovedAsync(
         string tool,
         string targetOrCommand,
         string? confirmToken,
@@ -679,10 +700,10 @@ public sealed class McpServer
         CallerAttribution? attribution = null,
         Func<Task<object>>? deferredExecutor = null)
     {
-        if (!_settings.HighRiskConfirmEnabled) return;
+        if (!_settings.HighRiskConfirmEnabled) return null;
 
         string? riskLabel = SafetyGuard.MatchHighRiskLabel(tool, targetOrCommand);
-        if (riskLabel is null) return;
+        if (riskLabel is null) return null;
 
         if (_approvalQueue is not null)
         {
@@ -704,13 +725,36 @@ public sealed class McpServer
                 }
                 throw new UnauthorizedAccessException($"[{apr.Code}] {apr.Reason}");
             }
-            return;
+            if (_settings.Paused)
+            {
+                const string pauseReason = "ERR_PAUSED: ComputerMcp 当前处于暂停/急停状态，已阻止高危操作执行。";
+                if (!string.IsNullOrWhiteSpace(apr.ApprovalId))
+                {
+                    _approvalQueue.MarkExecutionFailed(apr.ApprovalId, pauseReason);
+                }
+                throw new UnauthorizedAccessException("[ERR_PAUSED] ComputerMcp 当前处于暂停/急停状态，已阻止高危操作执行。");
+            }
+            return apr.ApprovalId;
         }
 
         var confirmCheck = SafetyGuard.CheckHighRiskConfirmation(tool, targetOrCommand, confirmToken, sessionId, cwd);
         if (!confirmCheck.Allowed)
         {
             throw new UnauthorizedAccessException($"[{confirmCheck.Code}] {confirmCheck.Reason} {confirmCheck.Alternative}");
+        }
+        return null;
+    }
+
+    private static void EnsureApprovalJobOwnership(ApprovalRecord aprRec, string sessionId)
+    {
+        if (string.Equals(aprRec.SessionId, "*", StringComparison.Ordinal))
+        {
+            return;
+        }
+        string normSession = string.IsNullOrWhiteSpace(sessionId) ? "*" : sessionId.Trim();
+        if (!string.Equals(aprRec.SessionId, normSession, StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"[ERR_APPROVAL_MISMATCH] 任务 {aprRec.DeferredJobId} 属于其他会话，当前会话无权访问。");
         }
     }
 
@@ -720,6 +764,16 @@ public sealed class McpServer
         if (action == "send_input")
         {
             string jobId = RequireString(args, "jobId");
+            if (_approvalQueue?.GetByJobId(jobId) is ApprovalRecord aprTarget)
+            {
+                EnsureApprovalJobOwnership(aprTarget, sessionId);
+                ApprovalExecutionSnapshot snap = _approvalQueue.GetExecutionSnapshot(aprTarget);
+                if (string.IsNullOrWhiteSpace(snap.SpawnedProcessJobId))
+                {
+                    throw new InvalidOperationException($"任务 {aprTarget.DeferredJobId} 当前状态为 {snap.ExecutionStatus}，暂无可交互的后台进程。");
+                }
+                jobId = snap.SpawnedProcessJobId;
+            }
             string input = args["input"]?.GetValue<string>() ?? throw new ArgumentException("send_input 缺少 input 参数");
             var cmdCheck = safetyEnabled
                 ? SafetyGuard.CheckCommand(input)
@@ -731,18 +785,35 @@ public sealed class McpServer
             bool appendNewline = GetBool(args, "appendNewline", true);
             int waitMs = GetInt(args, "waitMs", 500);
             int tailLines = GetInt(args, "tailLines", 80);
+            string? consumedApprovalId = null;
             if (safetyEnabled)
             {
-                await EnsureHighRiskApprovedAsync(
+                consumedApprovalId = await EnsureHighRiskApprovedAsync(
                     "job_ctl:send_input",
                     input,
                     GetString(args, "confirmToken"),
                     sessionId,
                     null,
                     attribution,
-                    deferredExecutor: () => _jobManager.SendInputAsync(jobId, input, appendNewline, waitMs, tailLines));
+                    deferredExecutor: () => _jobManager.SendInputAsync(jobId, input, appendNewline, waitMs, tailLines, sessionId: sessionId));
             }
-            return await _jobManager.SendInputAsync(jobId, input, appendNewline, waitMs, tailLines);
+            try
+            {
+                object sendRes = await _jobManager.SendInputAsync(jobId, input, appendNewline, waitMs, tailLines, sessionId: sessionId);
+                if (consumedApprovalId is not null)
+                {
+                    _approvalQueue?.MarkExecutionCompleted(consumedApprovalId, sendRes);
+                }
+                return sendRes;
+            }
+            catch (Exception ex)
+            {
+                if (consumedApprovalId is not null)
+                {
+                    _approvalQueue?.MarkExecutionFailed(consumedApprovalId, ex.Message);
+                }
+                throw;
+            }
         }
 
         if (action is "status" or "read_output")
@@ -751,9 +822,10 @@ public sealed class McpServer
             int tailLines = GetInt(args, "tailLines", 80);
             if (_approvalQueue?.GetByJobId(jobId) is ApprovalRecord aprRec)
             {
-                return BuildApprovalJobStatusPayload(aprRec, tailLines);
+                EnsureApprovalJobOwnership(aprRec, sessionId);
+                return BuildApprovalJobStatusPayload(aprRec, tailLines, sessionId);
             }
-            return _jobManager.GetJobStatus(jobId, tailLines);
+            return _jobManager.GetJobStatus(jobId, tailLines, sessionId);
         }
 
         if (action == "kill")
@@ -761,30 +833,36 @@ public sealed class McpServer
             string jobId = RequireString(args, "jobId");
             if (_approvalQueue?.GetByJobId(jobId) is ApprovalRecord aprRec)
             {
-                if (aprRec.Status == ApprovalStatus.Pending)
+                EnsureApprovalJobOwnership(aprRec, sessionId);
+                ApprovalExecutionSnapshot snap = _approvalQueue.GetExecutionSnapshot(aprRec);
+                if (snap.Status == ApprovalStatus.Pending)
                 {
-                    _approvalQueue.TryDecide(aprRec.Id, approve: false, decidedBy: "job_ctl:kill");
-                    return new { jobId = aprRec.DeferredJobId, approvalId = aprRec.Id, killed = true, status = "denied" };
+                    if (_approvalQueue.TryDecide(aprRec.Id, approve: false, decidedBy: "job_ctl:kill"))
+                    {
+                        return new { jobId = aprRec.DeferredJobId, approvalId = aprRec.Id, killed = true, status = "denied" };
+                    }
+                    snap = _approvalQueue.GetExecutionSnapshot(aprRec);
                 }
-                if (!string.IsNullOrWhiteSpace(aprRec.SpawnedProcessJobId))
+                if (!string.IsNullOrWhiteSpace(snap.SpawnedProcessJobId))
                 {
-                    return _jobManager.KillJob(aprRec.SpawnedProcessJobId);
+                    return _jobManager.KillJob(snap.SpawnedProcessJobId, sessionId);
                 }
-                return new { jobId = aprRec.DeferredJobId, approvalId = aprRec.Id, killed = false, status = aprRec.ExecutionStatus };
+                return new { jobId = aprRec.DeferredJobId, approvalId = aprRec.Id, killed = false, status = snap.ExecutionStatus };
             }
-            return _jobManager.KillJob(jobId);
+            return _jobManager.KillJob(jobId, sessionId);
         }
 
         return action switch
         {
-            "list" => _jobManager.ListJobs(),
+            "list" => _jobManager.ListJobs(sessionId),
             _ => throw new ArgumentException($"不支持的 job_ctl action: {action}（允许: list | status | read_output | send_input | kill）"),
         };
     }
 
-    private object BuildApprovalJobStatusPayload(ApprovalRecord rec, int tailLines)
+    private object BuildApprovalJobStatusPayload(ApprovalRecord rec, int tailLines, string sessionId)
     {
-        if (rec.Status == ApprovalStatus.Pending)
+        ApprovalExecutionSnapshot snap = _approvalQueue!.GetExecutionSnapshot(rec);
+        if (snap.Status == ApprovalStatus.Pending)
         {
             int pollCount = rec.IncrementPollCount();
             bool stopPolling = pollCount > 2;
@@ -795,7 +873,7 @@ public sealed class McpServer
                 tool = rec.Tool,
                 riskLabel = rec.RiskLabel,
                 status = "awaiting_approval",
-                approveUrl = _approvalQueue!.BuildApproveUrl(rec),
+                approveUrl = _approvalQueue.BuildApproveUrl(rec),
                 expiresAt = rec.ExpiresAtUtc.ToString("O"),
                 pollCount,
                 stopPolling,
@@ -806,29 +884,68 @@ public sealed class McpServer
             };
         }
 
-        if (rec.Status is ApprovalStatus.Denied or ApprovalStatus.Expired)
+        if (snap.Status is ApprovalStatus.Denied or ApprovalStatus.Expired)
         {
             return new
             {
                 jobId = rec.DeferredJobId,
                 approvalId = rec.Id,
                 tool = rec.Tool,
-                status = rec.Status.ToString().ToLowerInvariant(),
+                status = snap.Status.ToString().ToLowerInvariant(),
                 stopPolling = true,
                 nextAction = "inform_user",
-                decidedBy = rec.DecidedBy,
-                decidedAt = rec.DecidedAtUtc?.ToString("O"),
+                decidedBy = snap.DecidedBy,
+                decidedAt = snap.DecidedAtUtc?.ToString("O"),
             };
         }
 
-        if (!string.IsNullOrWhiteSpace(rec.SpawnedProcessJobId))
+        if (snap.Status == ApprovalStatus.Approved && !snap.HasDeferredExecutor)
         {
-            return _jobManager.GetJobStatus(rec.SpawnedProcessJobId, tailLines);
+            return new
+            {
+                jobId = rec.DeferredJobId,
+                approvalId = rec.Id,
+                tool = rec.Tool,
+                status = "approved_awaiting_retry",
+                stopPolling = true,
+                nextAction = "retry_with_confirm_token",
+                decidedBy = snap.DecidedBy,
+                decidedAt = snap.DecidedAtUtc?.ToString("O"),
+                hint = $"审批单 {rec.Id} 已批准；该操作不支持后台自动执行，请携带 confirmToken=\"approval:{rec.Id}\" 重试原请求。",
+            };
         }
 
-        if (string.Equals(rec.ExecutionStatus, "completed", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(snap.SpawnedProcessJobId)
+            && _jobManager.TryGetJobStatusSnapshot(snap.SpawnedProcessJobId, tailLines, out var liveSnap, sessionId)
+            && liveSnap is not null)
         {
-            if (rec.ExecutionResult is CommandRunResult cmdRes)
+            if (!string.Equals(liveSnap.Status, "running", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(snap.ExecutionStatus, "running", StringComparison.OrdinalIgnoreCase))
+            {
+                _approvalQueue.SyncSpawnedProcessSnapshot(rec.Id, liveSnap);
+            }
+            return new
+            {
+                jobId = rec.DeferredJobId,
+                spawnedJobId = liveSnap.JobId,
+                approvalId = rec.Id,
+                tool = rec.Tool,
+                label = liveSnap.Label,
+                cwd = liveSnap.Cwd,
+                status = liveSnap.Status,
+                exitCode = liveSnap.ExitCode,
+                startedAt = liveSnap.StartedAt,
+                endedAt = liveSnap.EndedAt,
+                elapsedMs = liveSnap.ElapsedMs,
+                stdoutTail = liveSnap.StdoutTail,
+                stderrTail = liveSnap.StderrTail,
+            };
+        }
+
+        if (string.Equals(snap.ExecutionStatus, "completed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(snap.ExecutionStatus, "killed", StringComparison.OrdinalIgnoreCase))
+        {
+            if (snap.ExecutionResult is CommandRunResult cmdRes)
             {
                 return new
                 {
@@ -842,8 +959,8 @@ public sealed class McpServer
                     durationMs = cmdRes.DurationMs,
                     truncated = cmdRes.Truncated,
                     shellUsed = cmdRes.ShellUsed,
-                    startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
-                    endedAt = rec.ExecutionEndedAtUtc?.ToString("O"),
+                    startedAt = snap.ExecutionStartedAtUtc?.ToString("O"),
+                    endedAt = snap.ExecutionEndedAtUtc?.ToString("O"),
                 };
             }
 
@@ -852,14 +969,14 @@ public sealed class McpServer
                 jobId = rec.DeferredJobId,
                 approvalId = rec.Id,
                 tool = rec.Tool,
-                status = "completed",
-                startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
-                endedAt = rec.ExecutionEndedAtUtc?.ToString("O"),
-                result = rec.ExecutionResult,
+                status = snap.ExecutionStatus,
+                startedAt = snap.ExecutionStartedAtUtc?.ToString("O"),
+                endedAt = snap.ExecutionEndedAtUtc?.ToString("O"),
+                result = snap.ExecutionResult,
             };
         }
 
-        if (string.Equals(rec.ExecutionStatus, "failed", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(snap.ExecutionStatus, "failed", StringComparison.OrdinalIgnoreCase))
         {
             return new
             {
@@ -867,9 +984,9 @@ public sealed class McpServer
                 approvalId = rec.Id,
                 tool = rec.Tool,
                 status = "failed",
-                error = rec.ExecutionError,
-                startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
-                endedAt = rec.ExecutionEndedAtUtc?.ToString("O"),
+                error = snap.ExecutionError,
+                startedAt = snap.ExecutionStartedAtUtc?.ToString("O"),
+                endedAt = snap.ExecutionEndedAtUtc?.ToString("O"),
             };
         }
 
@@ -879,7 +996,7 @@ public sealed class McpServer
             approvalId = rec.Id,
             tool = rec.Tool,
             status = "running",
-            startedAt = rec.ExecutionStartedAtUtc?.ToString("O"),
+            startedAt = snap.ExecutionStartedAtUtc?.ToString("O"),
         };
     }
 
@@ -936,7 +1053,7 @@ public sealed class McpServer
         return FileTools.WriteFile(path, content, append);
     }
 
-    private async Task<object> HandleEditFileAsync(JsonObject args, string sessionId, bool safetyEnabled)
+    private async Task<object> HandleEditFileAsync(JsonObject args, string sessionId, bool safetyEnabled, CallerAttribution attribution)
     {
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         string? cwd = GetString(args, "cwd");
@@ -946,6 +1063,7 @@ public sealed class McpServer
         {
             List<FileEditSpec> specs = FileTools.ParseFileEdits(args);
             bool verifyCmdApprovedMulti = !safetyEnabled;
+            string? consumedApprovalIdMulti = null;
             if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
             {
                 var cmdCheck = safetyEnabled
@@ -960,16 +1078,33 @@ public sealed class McpServer
                     string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
                         ? (Path.GetDirectoryName(Path.GetFullPath(specs[0].Path)) ?? Environment.CurrentDirectory)
                         : cwd;
-                    await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+                    consumedApprovalIdMulti = await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
                     verifyCmdApprovedMulti = true;
                 }
             }
-            return await FileTools.EditFilesAsync(specs, verifyCmd, cwd, _jobManager, verifyCmdApprovedMulti);
+            try
+            {
+                object multiRes = await FileTools.EditFilesAsync(specs, verifyCmd, cwd, _jobManager, verifyCmdApprovedMulti);
+                if (consumedApprovalIdMulti is not null)
+                {
+                    _approvalQueue?.MarkExecutionCompleted(consumedApprovalIdMulti, multiRes);
+                }
+                return multiRes;
+            }
+            catch (Exception ex)
+            {
+                if (consumedApprovalIdMulti is not null)
+                {
+                    _approvalQueue?.MarkExecutionFailed(consumedApprovalIdMulti, ex.Message);
+                }
+                throw;
+            }
         }
 
         string path = RequireString(args, "path");
         var edits = FileTools.ParseEdits(args);
         bool verifyCmdApproved = !safetyEnabled;
+        string? consumedApprovalId = null;
         if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
         {
             var cmdCheck = safetyEnabled
@@ -984,20 +1119,36 @@ public sealed class McpServer
                 string effectiveCwd = string.IsNullOrWhiteSpace(cwd)
                     ? (Path.GetDirectoryName(Path.GetFullPath(path)) ?? Environment.CurrentDirectory)
                     : cwd;
-                await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd);
+                consumedApprovalId = await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
                 verifyCmdApproved = true;
             }
         }
-        return await FileTools.EditFileAsync(path, edits, verifyCmd, cwd, _jobManager, verifyCmdApproved);
+        try
+        {
+            object singleRes = await FileTools.EditFileAsync(path, edits, verifyCmd, cwd, _jobManager, verifyCmdApproved);
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionCompleted(consumedApprovalId, singleRes);
+            }
+            return singleRes;
+        }
+        catch (Exception ex)
+        {
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionFailed(consumedApprovalId, ex.Message);
+            }
+            throw;
+        }
     }
 
-    private static object HandleListDir(JsonObject args)
+    private static object HandleListDir(JsonObject args, EndpointGroupConfig? group = null)
     {
         string path = RequireString(args, "path");
         int depth = GetInt(args, "depth", 2);
         bool includeIgnored = GetBool(args, "includeIgnored", false);
         int maxEntries = GetInt(args, "maxEntries", 200);
-        return FileTools.ListDir(path, depth, includeIgnored, maxEntries);
+        return FileTools.ListDir(path, depth, includeIgnored, maxEntries, group);
     }
 
     private static async Task<object> HandleGrepCodeAsync(JsonObject args)
@@ -1037,9 +1188,10 @@ public sealed class McpServer
         string path = RequireString(args, "path");
         string? destination = GetString(args, "destination");
         bool recursive = GetBool(args, "recursive", false);
+        string? consumedApprovalId = null;
         if (safetyEnabled && string.Equals(action, "delete", StringComparison.OrdinalIgnoreCase) && recursive)
         {
-            await EnsureHighRiskApprovedAsync(
+            consumedApprovalId = await EnsureHighRiskApprovedAsync(
                 "fs_ops:delete_recursive",
                 path,
                 GetString(args, "confirmToken"),
@@ -1048,7 +1200,23 @@ public sealed class McpServer
                 attribution,
                 deferredExecutor: () => Task.FromResult(FileTools.FsOps(action, path, destination, recursive)));
         }
-        return FileTools.FsOps(action, path, destination, recursive);
+        try
+        {
+            object fsRes = FileTools.FsOps(action, path, destination, recursive);
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionCompleted(consumedApprovalId, fsRes);
+            }
+            return fsRes;
+        }
+        catch (Exception ex)
+        {
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionFailed(consumedApprovalId, ex.Message);
+            }
+            throw;
+        }
     }
 
     private async Task<object> HandleDispatchWorkerAsync(
@@ -1073,6 +1241,7 @@ public sealed class McpServer
         }
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         bool verifyCmdApproved = !safetyEnabled;
+        string? consumedApprovalId = null;
         if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
         {
             var cmdCheck = safetyEnabled
@@ -1085,7 +1254,7 @@ public sealed class McpServer
             if (safetyEnabled)
             {
                 string effectiveCwd = Path.GetFullPath(workdir);
-                await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
+                consumedApprovalId = await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
                 verifyCmdApproved = true;
             }
         }
@@ -1128,25 +1297,41 @@ public sealed class McpServer
         int timeoutMs = ResolveEffectiveSyncTimeoutMs(args, sessionId, defaultWorkerTimeout, isWorker: true);
         bool background = GetBool(args, "background", false);
 
-        return await WorkerTools.DispatchWorkerAsync(
-            workdir,
-            taskSpec,
-            allowedPaths,
-            verifyCmd,
-            channel,
-            timeoutMs,
-            _jobManager,
-            model,
-            resumeSessionId,
-            binding,
-            _workerBindings,
-            _settings.WorkerBindings,
-            verifyCmdApproved,
-            background,
-            workerPolicy: _settings.WorkerPolicy,
-            tier: tier,
-            attribution: attribution,
-            safetyGuardEnabled: safetyEnabled);
+        try
+        {
+            object workerRes = await WorkerTools.DispatchWorkerAsync(
+                workdir,
+                taskSpec,
+                allowedPaths,
+                verifyCmd,
+                channel,
+                timeoutMs,
+                _jobManager,
+                model,
+                resumeSessionId,
+                binding,
+                _workerBindings,
+                _settings.WorkerBindings,
+                verifyCmdApproved,
+                background,
+                workerPolicy: _settings.WorkerPolicy,
+                tier: tier,
+                attribution: attribution,
+                safetyGuardEnabled: safetyEnabled);
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionCompleted(consumedApprovalId, workerRes);
+            }
+            return workerRes;
+        }
+        catch (Exception ex)
+        {
+            if (consumedApprovalId is not null)
+            {
+                _approvalQueue?.MarkExecutionFailed(consumedApprovalId, ex.Message);
+            }
+            throw;
+        }
     }
 
     private static List<string> ExtractReadFileTargets(JsonObject args)
@@ -1523,7 +1708,7 @@ public sealed class McpServer
         new
         {
             name = "job_ctl",
-            description = "Manage background jobs.",
+            description = "Background jobs.",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
@@ -1537,6 +1722,7 @@ public sealed class McpServer
                     appendNewline = new { type = "boolean" },
                     waitMs = new { type = "integer" },
                     tailLines = new { type = "integer" },
+                    confirmToken = new { type = "string" },
                 }
             }
         },
@@ -1578,7 +1764,7 @@ public sealed class McpServer
         new
         {
             name = "edit_file",
-            description = "Atomic replace (single/files[]) + verifyCmd.",
+            description = "Atomic replace + verifyCmd.",
             annotations = Annot(false, true, false),
             inputSchema = new
             {

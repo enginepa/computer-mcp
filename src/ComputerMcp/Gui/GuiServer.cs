@@ -210,7 +210,7 @@ public sealed class GuiServer : IGuiBackend
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.7.0" },
+                    serverInfo = new { name = "computer-mcp", version = "1.7.1" },
                 }) : null;
             }
 

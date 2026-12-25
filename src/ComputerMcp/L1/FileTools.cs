@@ -669,9 +669,14 @@ public static class FileTools
         };
     }
 
-    public static object ListDir(string path, int depth = 2, bool includeIgnored = false, int maxEntries = 200)
+    public static object ListDir(string path, int depth = 2, bool includeIgnored = false, int maxEntries = 200, EndpointGroupConfig? group = null)
     {
         string fullPath = Path.GetFullPath(path);
+        var rootCheck = EgressDlp.CheckReadPath(fullPath, group);
+        if (!rootCheck.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{rootCheck.Code}] {rootCheck.Reason}");
+        }
         if (!Directory.Exists(fullPath))
         {
             throw new DirectoryNotFoundException($"目录不存在: {fullPath}");
@@ -708,6 +713,7 @@ public static class FileTools
                 if (entries.Count >= cap) { truncated = true; return; }
                 string name = Path.GetFileName(d);
                 if (!includeIgnored && DefaultIgnoredDirs.Contains(name)) continue;
+                if (!EgressDlp.CheckReadPath(d, group).Allowed) continue;
 
                 string rel = string.IsNullOrEmpty(relPrefix) ? name : $"{relPrefix}/{name}";
                 entries.Add($"[DIR]  {rel}");
@@ -720,6 +726,7 @@ public static class FileTools
             foreach (string f in files)
             {
                 if (entries.Count >= cap) { truncated = true; return; }
+                if (!EgressDlp.CheckReadPath(f, group).Allowed) continue;
                 string name = Path.GetFileName(f);
                 string rel = string.IsNullOrEmpty(relPrefix) ? name : $"{relPrefix}/{name}";
                 entries.Add($"[FILE] {rel}");
@@ -884,8 +891,16 @@ public static class FileTools
 
         // Validate UTF-8 on sample (trimming up to 3 trailing bytes in case sample cut mid-character)
         int utf8CheckLen = sampleLen;
-        while (utf8CheckLen > 0 && (sample[utf8CheckLen - 1] & 0xC0) == 0x80) utf8CheckLen--;
-        if (utf8CheckLen > 0 && (sample[utf8CheckLen - 1] & 0x80) != 0 && sampleLen - utf8CheckLen < 4) utf8CheckLen--;
+        int backtrack = 0;
+        while (utf8CheckLen > 0 && backtrack < 3 && (sample[utf8CheckLen - 1] & 0xC0) == 0x80)
+        {
+            utf8CheckLen--;
+            backtrack++;
+        }
+        if (utf8CheckLen > 0 && (sample[utf8CheckLen - 1] & 0x80) != 0 && sampleLen - utf8CheckLen < 4)
+        {
+            utf8CheckLen--;
+        }
         try
         {
             var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -894,16 +909,17 @@ public static class FileTools
         }
         catch (DecoderFallbackException)
         {
-            var (cpEnc, label) = ResolveLegacyFallbackEncoding(sample.AsSpan(0, Math.Max(0, utf8CheckLen)));
+            bool isTruncatedSample = sampleLen == sample.Length;
+            var (cpEnc, label) = ResolveLegacyFallbackEncoding(sample.AsSpan(0, sampleLen), isTruncatedSample);
             return (cpEnc, label, 0);
         }
     }
 
-    private static (Encoding Encoding, string Label) ResolveLegacyFallbackEncoding(ReadOnlySpan<byte> sample)
+    private static (Encoding Encoding, string Label) ResolveLegacyFallbackEncoding(ReadOnlySpan<byte> sample, bool isTruncatedSample = false)
     {
         int acp = CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
         int targetCp = acp is > 0 and not 65001 ? acp : 936;
-        if (targetCp != 936 && LooksLikeGbk(sample))
+        if (targetCp != 936 && LooksLikeGbk(sample, isTruncatedSample))
         {
             targetCp = 936;
         }
@@ -922,7 +938,7 @@ public static class FileTools
     /// Heuristic check for GBK/GB18030 double-byte sequences on non-zh-CN systems (e.g. en-US CP1252 or Linux/macOS)
     /// after strict UTF-8 decoding has already failed.
     /// </summary>
-    private static bool LooksLikeGbk(ReadOnlySpan<byte> bytes)
+    internal static bool LooksLikeGbk(ReadOnlySpan<byte> bytes, bool isTruncatedSample = false)
     {
         int validPairs = 0;
         int commonCjkPairs = 0;
@@ -933,8 +949,14 @@ public static class FileTools
             byte b1 = bytes[i];
             if (b1 < 0x80) continue;
 
-            if (b1 is >= 0x81 and <= 0xFE && i + 1 < bytes.Length)
+            if (b1 is >= 0x81 and <= 0xFE)
             {
+                if (i + 1 >= bytes.Length)
+                {
+                    if (isTruncatedSample) break;
+                    invalidHighBytes++;
+                    break;
+                }
                 byte b2 = bytes[i + 1];
                 if (b2 is >= 0x40 and <= 0xFE && b2 != 0x7F)
                 {
@@ -1080,7 +1102,9 @@ public static class FileTools
         }
         catch (DecoderFallbackException)
         {
-            var (cpEnc, encLabel) = ResolveLegacyFallbackEncoding(bytes.AsSpan(0, Math.Min(bytes.Length, 8192)));
+            var (cpEnc, encLabel) = ResolveLegacyFallbackEncoding(
+                bytes.AsSpan(0, Math.Min(bytes.Length, 8192)),
+                isTruncatedSample: bytes.Length > 8192);
             return (bytes, cpEnc.GetString(bytes), encLabel, cpEnc);
         }
     }

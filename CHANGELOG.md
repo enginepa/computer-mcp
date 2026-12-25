@@ -2,6 +2,26 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [1.7.1] - 2026-12-25
+
+### Added
+- **`/ui` Sensitive Read Blocking & Non-Readable Directories (`SettingsUiPage`, `FileTools`, `SearchTools`)**:
+  - Exposed **Egress DLP toggle (`egressDlpEnabled`)** and **Non-Readable Directories / Path Rules (`sensitiveReadDenyPaths`)** directly in `/ui` under Security & Workspace Trust, giving users full control to restrict directories or allow reading keys when needed.
+  - Enforced `EgressDlp.CheckReadPath` consistently across `list_dir` (including group `AllowedReadRoots`), `find_files` (with `--` separator before `fd` pattern), and `read_file` / `grep_code`.
+
+### Fixed
+- **Approval Queue Concurrency, Session Isolation & Paused Guard (`ApprovalQueue`, `ProcessJobManager`, `McpServer`, `McpGatewayHost`)**:
+  - Replaced boolean `SyncWaitActive` with lock-protected `SyncWaiters` refcount, merged waiter decrement and decision consumption under a single lock, and handled external cancellation cleanly (`approved_awaiting_retry` for no-executor tools).
+  - Bound `ManagedJob` to its originating `SessionId`, rejected wildcard `Mcp-Session-Id: *`, and enforced session ownership (`ERR_APPROVAL_MISMATCH`) across `job_ctl` (`list`/`status`/`read_output`/`send_input`/`kill`).
+  - Re-checked gateway `Paused` state both on deferred background launch and immediately after synchronous short-wait approval consumption (`ERR_PAUSED`).
+  - Synchronized deferred `run_cmd` completion status and cached results on exit/poll, preserved `jobId` (`job-apr_*`) and `approvalId`, prevented post-eviction `KeyNotFoundException`, and wired `MarkExecutionCompleted`/`MarkExecutionFailed` for `edit_file`, `fs_ops`, and `dispatch_worker`.
+  - Honored `ApprovalSyncWaitMs > 15s` overrides, checked `TryDecide` return value in `job_ctl(kill)`, and added `confirmToken` to the `job_ctl` tool schema.
+- **Cross-Platform, Encoding & CI Stability (`SafeSha256`, `FileTools`, `SearchTools`, `SettingsUiPage`, `Phase3HardeningTests`)**:
+  - Wrapped `SafeSha256.Compress` in `unchecked`, zeroed HMAC key/pad stack buffers via `CryptographicOperations.ZeroMemory`, and pooled stream buffers with `ArrayPool<byte>.Shared`.
+  - Capped UTF-8 trailing-byte backtrack in `FileTools.LooksLikeGbk` to 3 bytes on truncated samples.
+  - Switched `SearchTools.EnumerateSafeFiles` symlink filtering to `DirectoryInfo.LinkTarget is not null` so Windows OneDrive cloud directories are not skipped.
+  - Wired `/api/overview` `computerRoutePath`, fixed Quick Connect Claude CLI quoting, and stabilized interactive stdin CI tests with a `READY` handshake.
+
 ## [1.7.0] - 2026-12-25
 
 ### Added

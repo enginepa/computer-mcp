@@ -99,7 +99,8 @@ public sealed class McpGatewayHost
 
         _approvalQueue = new ApprovalQueue(
             approveUrlBuilder: req => $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}",
-            stateStore: _stateStore);
+            stateStore: _stateStore,
+            isPausedProvider: () => _settings.Paused);
         _approvalQueue.OnCreated += req =>
         {
             string link = $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}";
@@ -247,7 +248,7 @@ public sealed class McpGatewayHost
             return Results.Json(new
             {
                 status = "ok",
-                version = "1.7.0",
+                version = "1.7.1",
                 uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                 listen = _config.Listen,
                 externalUrl = _config.ExternalUrl,
@@ -261,7 +262,7 @@ public sealed class McpGatewayHost
             PruneSessions();
             return Results.Json(new
             {
-                version = "1.7.0",
+                version = "1.7.1",
                 startedAt = _startedAt.ToString("O"),
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 activeSessions = _sessions.Count,
@@ -814,7 +815,7 @@ public sealed class McpGatewayHost
 
     private static bool IsValidSessionId(string id)
     {
-        if (string.IsNullOrEmpty(id) || id.Length > 128) return false;
+        if (string.IsNullOrEmpty(id) || id.Length > 128 || string.Equals(id, "*", StringComparison.Ordinal)) return false;
         foreach (char c in id)
         {
             if (char.IsControl(c) || char.IsWhiteSpace(c)) return false;
@@ -2193,10 +2194,11 @@ public sealed class McpGatewayHost
                 health = new
                 {
                     status = "ok",
-                    version = "1.7.0",
+                    version = "1.7.1",
                     uptimeSec = (long)(DateTimeOffset.UtcNow - _startedAt).TotalSeconds,
                     listen = _config.Listen,
                     externalUrl = _config.ExternalUrl,
+                    computerRoutePath = _config.ComputerRoutePath,
                     routes = routeStates,
                 },
                 tokens = _tokenMetrics.GetSnapshot(),
@@ -2285,9 +2287,9 @@ public sealed class McpGatewayHost
             string title = ok ? (approve ? "已允许执行（单次有效）" : "已拒绝该操作") : "审批单已失效或已处理";
             string body = ok
                 ? (approve
-                    ? (decidedRec?.HasDeferredExecutor == true
+                    ? (decidedRec?.ExecutionStartedAtUtc is not null
                         ? $"审批单 {id} 已批准，服务端已自动启动后台任务 {decidedRec.DeferredJobId} 执行。"
-                        : $"审批单 {id} 已批准，AI 重试原请求后将单次放行。")
+                        : $"审批单 {id} 已批准，将由原请求或携带 confirmToken 重试单次放行。")
                     : $"审批单 {id} 已拒绝，AI 无法执行该操作。")
                 : $"审批单 {id} 当前状态不可再次修改。";
             return Results.Content(RenderApprovalHtml(title, body, null, null, ok ? (approve ? ApprovalStatus.Approved : ApprovalStatus.Denied) : null), "text/html; charset=utf-8");

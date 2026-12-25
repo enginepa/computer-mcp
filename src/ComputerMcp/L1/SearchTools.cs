@@ -358,6 +358,11 @@ public static class SearchTools
         {
             throw new DirectoryNotFoundException($"目录不存在: {fullPath}");
         }
+        var rootCheck = EgressDlp.CheckReadPath(fullPath);
+        if (!rootCheck.Allowed)
+        {
+            throw new UnauthorizedAccessException($"[{rootCheck.Code}] {rootCheck.Reason}");
+        }
 
         int cap = Math.Clamp(maxResults, 1, 500);
         string? fdExe = ProcessJobManager.FindExecutableOnPath("fd");
@@ -390,6 +395,7 @@ public static class SearchTools
                 psi.ArgumentList.Add("-e");
                 psi.ArgumentList.Add(extension.TrimStart('.'));
             }
+            psi.ArgumentList.Add("--");
             psi.ArgumentList.Add(string.IsNullOrWhiteSpace(pattern) ? "." : pattern);
             psi.ArgumentList.Add(fullPath);
 
@@ -473,8 +479,19 @@ public static class SearchTools
             foreach (string sub in subDirs)
             {
                 string name = Path.GetFileName(sub);
-                if (name == ".git") continue;
-                if (!includeIgnored && (name.StartsWith('.') || name is "node_modules" or "bin" or "obj")) continue;
+                if (name.Equals(".git", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!includeIgnored && (name.StartsWith('.')
+                    || name.Equals("node_modules", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("bin", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("obj", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+                try
+                {
+                    if (new DirectoryInfo(sub).LinkTarget is not null) continue;
+                }
+                catch { continue; }
                 stack.Push(sub);
             }
         }

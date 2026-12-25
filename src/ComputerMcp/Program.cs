@@ -71,7 +71,7 @@ public static class Program
 
         var host = new McpGatewayHost(cfg, password, staticToken, setGlobalSettings: true);
         var app = host.BuildWebApplication();
-        Console.Error.WriteLine($"[ComputerMcp] Gateway v1.7.0 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
+        Console.Error.WriteLine($"[ComputerMcp] Gateway v1.7.1 listening on http://{cfg.Listen} (external: {cfg.ExternalUrl}, routes: {cfg.ComputerRoutePath}, {string.Join(", ", cfg.Routes.Where(r => r.Enabled).Select(r => r.Path))})");
 
 #if WINDOWS_GUI
         bool disableTray = args.Contains("--no-tray", StringComparer.OrdinalIgnoreCase)
@@ -165,7 +165,7 @@ public static class Program
         var probe = new
         {
             status = "ok",
-            version = "1.7.0",
+            version = "1.7.1",
             runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
             toolCount,
             schemaTokens,

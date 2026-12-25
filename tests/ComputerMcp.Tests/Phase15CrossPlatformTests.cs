@@ -314,6 +314,22 @@ public sealed class Phase15CrossPlatformTests : IDisposable
         }
     }
 
+    [Fact]
+    public void FileTools_LooksLikeGbk_HandlesTruncatedSampleLeadByteAt8KbBoundary()
+    {
+        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+        var gbk = System.Text.Encoding.GetEncoding(936);
+
+        // Build >8KB GBK payload whose byte 8191 is the first byte of a 2-byte GBK character (1 ASCII prefix + 4096 CJK chars = 8193 bytes)
+        string text = "A" + new string('中', 4096);
+        byte[] gbkBytes = gbk.GetBytes(text);
+        Assert.Equal(8193, gbkBytes.Length);
+
+        ReadOnlySpan<byte> truncated8K = gbkBytes.AsSpan(0, 8192);
+        Assert.True(ComputerMcp.L1.FileTools.LooksLikeGbk(truncated8K, isTruncatedSample: true));
+        Assert.False(ComputerMcp.L1.FileTools.LooksLikeGbk(truncated8K, isTruncatedSample: false));
+    }
+
     private sealed class StubUpstream(string id, string routePath) : IMcpUpstream
     {
         public string Id => id;

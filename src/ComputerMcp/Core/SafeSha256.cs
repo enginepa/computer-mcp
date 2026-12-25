@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Buffers;
 using System.Numerics;
 using System.Security.Cryptography;
 
@@ -51,45 +52,61 @@ public static class SafeSha256
     internal static byte[] ComputeManaged(Stream source)
     {
         var state = new ManagedSha256State();
-        byte[] buffer = new byte[65536];
-        int read;
-        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+        try
         {
-            state.Append(buffer.AsSpan(0, read));
+            int read;
+            while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                state.Append(buffer.AsSpan(0, read));
+            }
+            return state.Finish();
         }
-        return state.Finish();
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     internal static byte[] ComputeManagedHmac(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source)
     {
         Span<byte> keyBlock = stackalloc byte[64];
-        keyBlock.Clear();
-        if (key.Length > 64)
-        {
-            ComputeManaged(key).CopyTo(keyBlock);
-        }
-        else
-        {
-            key.CopyTo(keyBlock);
-        }
-
         Span<byte> innerPad = stackalloc byte[64];
         Span<byte> outerPad = stackalloc byte[64];
-        for (int i = 0; i < 64; i++)
+        try
         {
-            innerPad[i] = (byte)(keyBlock[i] ^ 0x36);
-            outerPad[i] = (byte)(keyBlock[i] ^ 0x5c);
+            keyBlock.Clear();
+            if (key.Length > 64)
+            {
+                ComputeManaged(key).CopyTo(keyBlock);
+            }
+            else
+            {
+                key.CopyTo(keyBlock);
+            }
+
+            for (int i = 0; i < 64; i++)
+            {
+                innerPad[i] = (byte)(keyBlock[i] ^ 0x36);
+                outerPad[i] = (byte)(keyBlock[i] ^ 0x5c);
+            }
+
+            var inner = new ManagedSha256State();
+            inner.Append(innerPad);
+            inner.Append(source);
+            byte[] innerHash = inner.Finish();
+
+            var outer = new ManagedSha256State();
+            outer.Append(outerPad);
+            outer.Append(innerHash);
+            return outer.Finish();
         }
-
-        var inner = new ManagedSha256State();
-        inner.Append(innerPad);
-        inner.Append(source);
-        byte[] innerHash = inner.Finish();
-
-        var outer = new ManagedSha256State();
-        outer.Append(outerPad);
-        outer.Append(innerHash);
-        return outer.Finish();
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyBlock);
+            CryptographicOperations.ZeroMemory(innerPad);
+            CryptographicOperations.ZeroMemory(outerPad);
+        }
     }
 
     private struct ManagedSha256State
@@ -177,50 +194,53 @@ public static class SafeSha256
 
         private void Compress(ReadOnlySpan<byte> block)
         {
-            Span<uint> w = stackalloc uint[64];
-            for (int i = 0; i < 16; i++)
+            unchecked
             {
-                w[i] = BinaryPrimitives.ReadUInt32BigEndian(block.Slice(i * 4, 4));
-            }
-            for (int i = 16; i < 64; i++)
-            {
-                uint s0 = BitOperations.RotateRight(w[i - 15], 7)
-                        ^ BitOperations.RotateRight(w[i - 15], 18)
-                        ^ (w[i - 15] >> 3);
-                uint s1 = BitOperations.RotateRight(w[i - 2], 17)
-                        ^ BitOperations.RotateRight(w[i - 2], 19)
-                        ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-            }
+                Span<uint> w = stackalloc uint[64];
+                for (int i = 0; i < 16; i++)
+                {
+                    w[i] = BinaryPrimitives.ReadUInt32BigEndian(block.Slice(i * 4, 4));
+                }
+                for (int i = 16; i < 64; i++)
+                {
+                    uint s0 = BitOperations.RotateRight(w[i - 15], 7)
+                            ^ BitOperations.RotateRight(w[i - 15], 18)
+                            ^ (w[i - 15] >> 3);
+                    uint s1 = BitOperations.RotateRight(w[i - 2], 17)
+                            ^ BitOperations.RotateRight(w[i - 2], 19)
+                            ^ (w[i - 2] >> 10);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                }
 
-            uint a = _h0, b = _h1, c = _h2, d = _h3, e = _h4, f = _h5, g = _h6, h = _h7;
-            for (int i = 0; i < 64; i++)
-            {
-                uint s1 = BitOperations.RotateRight(e, 6) ^ BitOperations.RotateRight(e, 11) ^ BitOperations.RotateRight(e, 25);
-                uint ch = (e & f) ^ ((~e) & g);
-                uint temp1 = h + s1 + ch + K[i] + w[i];
-                uint s0 = BitOperations.RotateRight(a, 2) ^ BitOperations.RotateRight(a, 13) ^ BitOperations.RotateRight(a, 22);
-                uint maj = (a & b) ^ (a & c) ^ (b & c);
-                uint temp2 = s0 + maj;
+                uint a = _h0, b = _h1, c = _h2, d = _h3, e = _h4, f = _h5, g = _h6, h = _h7;
+                for (int i = 0; i < 64; i++)
+                {
+                    uint s1 = BitOperations.RotateRight(e, 6) ^ BitOperations.RotateRight(e, 11) ^ BitOperations.RotateRight(e, 25);
+                    uint ch = (e & f) ^ ((~e) & g);
+                    uint temp1 = h + s1 + ch + K[i] + w[i];
+                    uint s0 = BitOperations.RotateRight(a, 2) ^ BitOperations.RotateRight(a, 13) ^ BitOperations.RotateRight(a, 22);
+                    uint maj = (a & b) ^ (a & c) ^ (b & c);
+                    uint temp2 = s0 + maj;
 
-                h = g;
-                g = f;
-                f = e;
-                e = d + temp1;
-                d = c;
-                c = b;
-                b = a;
-                a = temp1 + temp2;
+                    h = g;
+                    g = f;
+                    f = e;
+                    e = d + temp1;
+                    d = c;
+                    c = b;
+                    b = a;
+                    a = temp1 + temp2;
+                }
+
+                _h0 += a;
+                _h1 += b;
+                _h2 += c;
+                _h3 += d;
+                _h4 += e;
+                _h5 += f;
+                _h6 += g;
+                _h7 += h;
             }
-
-            _h0 += a;
-            _h1 += b;
-            _h2 += c;
-            _h3 += d;
-            _h4 += e;
-            _h5 += f;
-            _h6 += g;
-            _h7 += h;
         }
     }
 }
