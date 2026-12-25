@@ -67,6 +67,16 @@ export function sanitizeToolArgsForLog(toolName, args = {}) {
   if (toolName === "type" && isSensitiveTypeArgs(args)) {
     return { ...args, text: "[REDACTED]", sensitive: true };
   }
+  if (toolName === "run_steps" && Array.isArray(args.steps)) {
+    return {
+      ...args,
+      steps: args.steps.map((step) =>
+        step && step.action === "type" && isSensitiveTypeArgs(step)
+          ? { ...step, text: "[REDACTED]", sensitive: true }
+          : step
+      )
+    };
+  }
   return { ...args };
 }
 
@@ -656,6 +666,65 @@ export const TOOLS = [
         dialogPolicy: DIALOG_POLICY_SCHEMA
       }
     }
+  },
+  {
+    name: "run_steps",
+    description: "按顺序批量执行 1-25 步网页操作（click/type/select_option/press_key/scroll/wait_for/wait_ms/navigate/get_text），单次往返完成整张表单填写与提交，显著减少多步串行延迟。",
+    inputSchema: {
+      type: "object",
+      required: ["steps"],
+      properties: {
+        tabId: { type: "integer", description: "可选默认标签页 ID（单步未指定 tabId 时继承）。" },
+        dialogPolicy: DIALOG_POLICY_SCHEMA,
+        stopOnError: { type: "boolean", description: "遇单步失败时是否立即中止后续步骤（默认 true）。" },
+        includeSnapshotAfter: { type: "boolean", description: "全部步骤执行完后是否附带一次 get_dom_snapshot（默认 false）。" },
+        snapshotOptions: { type: "object", description: "可选：includeSnapshotAfter=true 时透传给 get_dom_snapshot 的参数。" },
+        timeoutMs: { type: "integer", description: "整批执行总超时毫秒数（默认 30000，上限 60000）。" },
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 25,
+          description: "待顺序执行的步骤列表（1-25 步）。",
+          items: {
+            type: "object",
+            required: ["action"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["click", "type", "select_option", "press_key", "scroll", "wait_for", "wait_ms", "navigate", "get_text"],
+                description: "步骤动作类型。"
+              },
+              tabId: { type: "integer" },
+              ref: { type: "string" },
+              selector: { type: "string" },
+              doubleClick: { type: "boolean" },
+              text: { type: "string" },
+              sensitive: { type: "boolean" },
+              clearFirst: { type: "boolean" },
+              submit: { type: "boolean" },
+              value: { type: "string" },
+              label: { type: "string" },
+              key: { type: "string" },
+              deltaX: { type: "integer" },
+              deltaY: { type: "integer" },
+              toBottom: { type: "boolean" },
+              toTop: { type: "boolean" },
+              state: { type: "string", enum: ["visible", "attached", "hidden", "detached"] },
+              goneText: { type: "string" },
+              urlContains: { type: "string" },
+              idleMs: { type: "integer" },
+              timeoutMs: { type: "integer" },
+              ms: { type: "integer" },
+              milliseconds: { type: "integer" },
+              url: { type: "string" },
+              waitUntilLoad: { type: "boolean" },
+              maxChars: { type: "integer" },
+              dialogPolicy: DIALOG_POLICY_SCHEMA
+            }
+          }
+        }
+      }
+    }
   }
 ];
 
@@ -675,10 +744,25 @@ async function handleToolCall(name, args = {}) {
   if (process.env.BROWSER_BRIDGE_DEBUG === "1") {
     logErr(`tool=${name} args=${JSON.stringify(safeArgsForLog)}`);
   }
-  const timeoutMs = Math.min(Math.max(Number(args.timeoutMs || 15000) + 5000, 10000), 40000);
+  const timeoutMs =
+    name === "run_steps"
+      ? Math.min(Math.max(Number(args.timeoutMs || 30000) + 5000, 15000), 65000)
+      : Math.min(Math.max(Number(args.timeoutMs || 15000) + 5000, 10000), 40000);
   const result = await sendExtensionCommand(name, args, timeoutMs);
   if (name === "type") {
     return maskTypeResult(result, args);
+  }
+  if (name === "run_steps" && result && Array.isArray(result.steps) && Array.isArray(args.steps)) {
+    return {
+      ...result,
+      steps: result.steps.map((stepRes) => {
+        if (stepRes && stepRes.ok && stepRes.action === "type") {
+          const origStep = args.steps[stepRes.index] || {};
+          return { ...stepRes, result: maskTypeResult(stepRes.result, origStep) };
+        }
+        return stepRes;
+      })
+    };
   }
   return result;
 }

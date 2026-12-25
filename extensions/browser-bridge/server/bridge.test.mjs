@@ -681,3 +681,80 @@ test("background.js installs MAIN world dialog hook with capped log and emits DI
   assert.equal(fakeWindow.prompt("name?", "default"), null);
   assert.equal(fakeWindow.__cmcpDialogLog.length, 20);
 });
+
+test("server/index.mjs exposes run_steps schema and redacts sensitive type steps", () => {
+  const runStepsTool = TOOLS.find((t) => t.name === "run_steps");
+  assert.ok(runStepsTool, "run_steps tool must be registered");
+  assert.deepEqual(runStepsTool.inputSchema.required, ["steps"]);
+  const sanitized = sanitizeToolArgsForLog("run_steps", {
+    tabId: 10,
+    steps: [
+      { action: "click", selector: "#a" },
+      { action: "type", selector: "#pwd", text: "secret123", sensitive: true },
+      { action: "type", selector: "#note", text: "无" }
+    ]
+  });
+  assert.equal(sanitized.steps[1].text, "[REDACTED]");
+  assert.equal(sanitized.steps[2].text, "无");
+});
+
+test("background.js run_steps executes batched actions, inherits defaults, and respects stopOnError", async () => {
+  const aiTab = { id: 9, title: "Form", url: "https://example.com/form", groupId: 7, active: true };
+  const calls = [];
+  const harness = loadBackgroundHarness({
+    tabs: [aiTab],
+    tabGroups: [{ id: 7, title: "ComputerMcp", color: "blue" }],
+    executeScriptImpl: async () => [{ result: { installed: true } }],
+    sendMessageImpl: async (tabId, msg) => {
+      if (msg.action === "__ping") return { ok: true };
+      calls.push({ tabId, action: msg.action, params: msg.params });
+      if (msg.action === "click" && msg.params?.selector === "#fail") {
+        return { ok: false, error: "element not found" };
+      }
+      return { ok: true, data: { action: msg.action, ok: true } };
+    }
+  });
+
+  const okRes = await harness.sendCommand("run_steps", {
+    tabId: 9,
+    dialogPolicy: "auto_accept",
+    includeSnapshotAfter: true,
+    steps: [
+      { action: "click", selector: "#li_1_0" },
+      { action: "type", selector: "#note", text: "无" },
+      { action: "wait_ms", ms: 5 },
+      { action: "click", selector: "#submitBtn" }
+    ]
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.data.ok, true);
+  assert.equal(okRes.data.totalSteps, 4);
+  assert.equal(okRes.data.executedSteps, 4);
+  assert.equal(okRes.data.failedSteps, 0);
+  assert.ok(okRes.data.snapshotAfter);
+  assert.deepEqual(
+    calls.map((c) => c.action),
+    ["click", "type", "click", "get_dom_snapshot"]
+  );
+  assert.equal(calls[0].params.dialogPolicy, "auto_accept");
+
+  const stopRes = await harness.sendCommand("run_steps", {
+    tabId: 9,
+    stopOnError: true,
+    steps: [
+      { action: "click", selector: "#fail" },
+      { action: "click", selector: "#never-reached" }
+    ]
+  });
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopRes.data.ok, false);
+  assert.equal(stopRes.data.executedSteps, 1);
+  assert.equal(stopRes.data.failedSteps, 1);
+
+  const tooMany = await harness.sendCommand("run_steps", {
+    tabId: 9,
+    steps: Array.from({ length: 26 }, () => ({ action: "wait_ms", ms: 0 }))
+  });
+  assert.equal(tooMany.ok, false);
+  assert.match(tooMany.error, /1 到 25/);
+});

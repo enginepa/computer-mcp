@@ -37,6 +37,18 @@ const MUTATING_ACTIONS = new Set([
   "close_tab"
 ]);
 
+const RUN_STEPS_ALLOWED_ACTIONS = new Set([
+  "click",
+  "type",
+  "select_option",
+  "press_key",
+  "scroll",
+  "wait_for",
+  "wait_ms",
+  "navigate",
+  "get_text"
+]);
+
 const AI_TAB_GROUP_TITLE = "ComputerMcp";
 const DIALOG_BLOCKED_CODE = "DIALOG_BLOCKED";
 const DIALOG_BLOCKED_HINT =
@@ -686,6 +698,92 @@ async function dispatchCommand(action, params) {
     case "wait_for":
     case "get_text":
       return await runInContent(params.tabId, action, params);
+
+    case "run_steps": {
+      const steps = params.steps;
+      if (!Array.isArray(steps) || steps.length < 1 || steps.length > 25) {
+        throw new Error("run_steps 需要 1 到 25 个步骤组成的 steps 数组");
+      }
+      const stopOnError = params.stopOnError !== false;
+      const defaultTabId = params.tabId;
+      const defaultDialogPolicy = params.dialogPolicy;
+      const stepResults = [];
+      let failedSteps = 0;
+
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        const stepAction = String(step?.action || "").trim();
+        if (!RUN_STEPS_ALLOWED_ACTIONS.has(stepAction)) {
+          failedSteps++;
+          stepResults.push({
+            index: i,
+            action: stepAction || "(empty)",
+            ok: false,
+            error: `run_steps 不支持的步骤动作: ${stepAction}`
+          });
+          if (stopOnError) break;
+          continue;
+        }
+
+        try {
+          if (stepAction === "wait_ms") {
+            const ms = Math.min(Math.max(Number(step.ms ?? step.milliseconds ?? 300), 0), 10000);
+            await new Promise((resolve) => setTimeout(resolve, ms));
+            stepResults.push({ index: i, action: "wait_ms", ok: true, result: { waitedMs: ms } });
+            continue;
+          }
+
+          const stepParams = { ...step };
+          delete stepParams.action;
+          if (stepParams.tabId === undefined && defaultTabId !== undefined) {
+            stepParams.tabId = defaultTabId;
+          }
+          if (stepParams.dialogPolicy === undefined && defaultDialogPolicy !== undefined) {
+            stepParams.dialogPolicy = defaultDialogPolicy;
+          }
+          const result = await dispatchCommand(stepAction, stepParams);
+          stepResults.push({ index: i, action: stepAction, ok: true, result });
+        } catch (err) {
+          failedSteps++;
+          const failItem = {
+            index: i,
+            action: stepAction,
+            ok: false,
+            error: String(err?.message || err)
+          };
+          if (err?.code) failItem.code = String(err.code);
+          if (err?.hint) failItem.hint = String(err.hint);
+          stepResults.push(failItem);
+          if (stopOnError) break;
+        }
+      }
+
+      let snapshotAfter = null;
+      if (params.includeSnapshotAfter && (failedSteps === 0 || !stopOnError)) {
+        const snapParams = {
+          ...(params.snapshotOptions && typeof params.snapshotOptions === "object" ? params.snapshotOptions : {})
+        };
+        if (snapParams.tabId === undefined && defaultTabId !== undefined) {
+          snapParams.tabId = defaultTabId;
+        }
+        if (snapParams.dialogPolicy === undefined && defaultDialogPolicy !== undefined) {
+          snapParams.dialogPolicy = defaultDialogPolicy;
+        }
+        snapshotAfter = await dispatchCommand("get_dom_snapshot", snapParams);
+      }
+
+      const summary = {
+        ok: failedSteps === 0,
+        totalSteps: steps.length,
+        executedSteps: stepResults.length,
+        failedSteps,
+        steps: stepResults
+      };
+      if (snapshotAfter) {
+        summary.snapshotAfter = snapshotAfter;
+      }
+      return summary;
+    }
 
     default:
       throw new Error(`不支持的浏览器命令: ${action}`);
