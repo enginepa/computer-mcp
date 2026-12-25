@@ -15,6 +15,7 @@ internal static class SettingsUiPage
         <head>
           <meta charset="utf-8" />
           <meta name="viewport" content="width=device-width,initial-scale=1" />
+          <link rel="manifest" href="/ui/manifest.webmanifest" />
           <title>ComputerMcp 控制台</title>
           <style>
             :root {
@@ -954,6 +955,20 @@ internal static class SettingsUiPage
                     </div>
                   </div>
                 </div>
+                <div class="subbox" id="webPushBox" style="margin-top:12px">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                    <div>
+                      <h3 style="margin:0" data-i18n="subWebPush">浏览器离线推送（Web Push）</h3>
+                      <div id="webPushStatus" style="font-size:12px;color:var(--muted);margin-top:4px" data-i18n="wpChecking">正在检查浏览器推送状态...</div>
+                    </div>
+                    <div class="actions">
+                      <button class="btn primary small" id="btnWpSubscribe" onclick="subscribeWebPush()" data-i18n="btnWpSubscribe">开启浏览器推送</button>
+                      <button class="btn small hide" id="btnWpUnsubscribe" onclick="unsubscribeWebPush()" data-i18n="btnWpUnsubscribe">取消订阅</button>
+                      <button class="btn small" id="btnWpTest" onclick="testWebPush()" data-i18n="btnWpTest">测试浏览器推送</button>
+                    </div>
+                  </div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:8px;line-height:1.5" data-i18n="wpHint">需通过 HTTPS 打开控制台（或本机 localhost）；支持高危审批直达与后台任务完成提醒。Chrome 离线推送走 FCM（需代理），Edge / Firefox 通常直连可用，iOS Safari 需先添加到主屏幕。</div>
+                </div>
                 <div id="notifyChannels" class="channel-list"></div>
               </section>
 
@@ -1062,6 +1077,9 @@ internal static class SettingsUiPage
                 secNotifyTitle: '通知', secNotifySub: '凭据填写环境变量名',
                 btnAddChannel: '+ 添加通道', btnTestAll: '测试全部', btnSaveNotify: '保存',
                 lblNotifyEnabled: '启用通知', lblNotifyMinSec: '最小耗时（秒）', subEvents: '触发事件',
+                subWebPush: '浏览器离线推送（Web Push）', wpChecking: '正在检查浏览器推送状态...',
+                btnWpSubscribe: '开启浏览器推送', btnWpUnsubscribe: '取消订阅', btnWpTest: '测试浏览器推送',
+                wpHint: '需通过 HTTPS 打开控制台（或本机 localhost）；支持高危审批直达与后台任务完成提醒。Chrome 离线推送走 FCM（需代理），Edge / Firefox 通常直连可用，iOS Safari 需先添加到主屏幕。',
                 evtCompleted: '任务完成', evtFailed: '任务失败或终止',
                 secAuthNetTitle: '鉴权与网络', secAuthNetSub: '监听地址、OAuth 与会话',
                 updatedAt: '更新于 ', workerPolicySaved: '模型策略与模型池已保存',
@@ -1163,6 +1181,9 @@ internal static class SettingsUiPage
                 secNotifyTitle: 'Outbound Notifications', secNotifySub: 'toast / mcp / webhook / http adapters (secrets via CMCP_* / COMPUTER_MCP_NOTIFY_* env vars).',
                 btnAddChannel: '+ Add Channel', btnTestAll: 'Test All', btnSaveNotify: 'Save Notifications',
                 lblNotifyEnabled: 'Enable Notifications', lblNotifyMinSec: 'Min Elapsed (sec)', subEvents: 'Events',
+                subWebPush: 'Browser Push (Web Push)', wpChecking: 'Checking browser push status...',
+                btnWpSubscribe: 'Enable Browser Push', btnWpUnsubscribe: 'Unsubscribe', btnWpTest: 'Test Browser Push',
+                wpHint: 'Requires HTTPS (or localhost). Pushes approval links and completed jobs even when /ui is closed. Chrome uses FCM (proxy may be needed); Edge/Firefox usually work directly; iOS Safari requires Add to Home Screen.',
                 evtCompleted: 'job_completed', evtFailed: 'job_failed',
                 secAuthNetTitle: 'Auth & Network Info', secAuthNetSub: 'Gateway bind, external URL, OAuth 2.1 state, and active sessions',
                 updatedAt: 'Updated ', workerPolicySaved: 'Model policy and pools saved',
@@ -2245,6 +2266,117 @@ internal static class SettingsUiPage
                 })
               };
             }
+            let wpVapidKey = '';
+            let wpStatusLoaded = false;
+            function urlBase64ToUint8Array(base64String) {
+              const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+              const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+              const rawData = atob(base64);
+              const out = new Uint8Array(rawData.length);
+              for (let i = 0; i < rawData.length; i++) out[i] = rawData.charCodeAt(i);
+              return out;
+            }
+            async function refreshWebPushStatus() {
+              const stEl = document.getElementById('webPushStatus');
+              const btnSub = document.getElementById('btnWpSubscribe');
+              const btnUnsub = document.getElementById('btnWpUnsubscribe');
+              if (!stEl) return;
+              const zh = curLang === 'zh';
+              try {
+                const srv = await api('/api/webpush/status');
+                wpVapidKey = srv.vapidPublicKey || '';
+                const total = srv.subscriptionCount || 0;
+                if (!('serviceWorker' in navigator) || !('PushManager' in window) || !window.isSecureContext) {
+                  stEl.textContent = zh
+                    ? `当前环境不支持 Web Push（需 HTTPS 或 localhost）。服务端已有 ${total} 台已订阅设备。`
+                    : `Web Push unavailable in this context (requires HTTPS or localhost). Server has ${total} subscribed device(s).`;
+                  btnSub.disabled = true;
+                  btnUnsub.classList.add('hide');
+                  return;
+                }
+                btnSub.disabled = false;
+                const reg = await navigator.serviceWorker.getRegistration('/');
+                const sub = reg ? await reg.pushManager.getSubscription() : null;
+                if (sub) {
+                  stEl.textContent = zh
+                    ? `当前浏览器已开启推送（共 ${total} 台设备已订阅）`
+                    : `Subscribed in this browser (${total} total subscribed device(s))`;
+                  btnSub.classList.add('hide');
+                  btnUnsub.classList.remove('hide');
+                } else {
+                  stEl.textContent = zh
+                    ? `当前浏览器未开启（服务端已有 ${total} 台设备订阅）`
+                    : `Not subscribed in this browser (${total} device(s) subscribed on server)`;
+                  btnSub.classList.remove('hide');
+                  btnUnsub.classList.add('hide');
+                }
+              } catch (e) {
+                stEl.textContent = (zh ? '状态获取失败: ' : 'Failed to check status: ') + e.message;
+              }
+            }
+            async function subscribeWebPush() {
+              const zh = curLang === 'zh';
+              try {
+                if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+                  toast(zh ? '当前浏览器不支持 Web Push' : 'Web Push is not supported in this browser');
+                  return;
+                }
+                const perm = await Notification.requestPermission();
+                if (perm !== 'granted') {
+                  toast(zh ? '未授予通知权限' : 'Notification permission denied');
+                  return;
+                }
+                if (!wpVapidKey) {
+                  const srv = await api('/api/webpush/status');
+                  wpVapidKey = srv.vapidPublicKey || '';
+                }
+                const reg = await navigator.serviceWorker.register('/ui/sw.js', { scope: '/' });
+                await navigator.serviceWorker.ready;
+                const existing = await reg.pushManager.getSubscription();
+                const sub = existing || await reg.pushManager.subscribe({
+                  userVisibleOnly: true,
+                  applicationServerKey: urlBase64ToUint8Array(wpVapidKey)
+                });
+                const subJson = sub.toJSON();
+                await api('/api/webpush/subscribe', {
+                  method: 'POST',
+                  body: JSON.stringify({ endpoint: subJson.endpoint, keys: subJson.keys })
+                });
+                toast(zh ? '浏览器推送已开启' : 'Browser push enabled');
+                await refreshWebPushStatus();
+              } catch (e) {
+                toast((zh ? '开启失败: ' : 'Subscribe failed: ') + e.message);
+              }
+            }
+            async function unsubscribeWebPush() {
+              const zh = curLang === 'zh';
+              try {
+                const reg = await navigator.serviceWorker.getRegistration('/');
+                const sub = reg ? await reg.pushManager.getSubscription() : null;
+                if (sub) {
+                  const endpoint = sub.endpoint;
+                  await sub.unsubscribe();
+                  await api('/api/webpush/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint }) });
+                }
+                toast(zh ? '已取消本机浏览器推送' : 'Browser push unsubscribed');
+                await refreshWebPushStatus();
+              } catch (e) {
+                toast((zh ? '取消失败: ' : 'Unsubscribe failed: ') + e.message);
+              }
+            }
+            async function testWebPush() {
+              const zh = curLang === 'zh';
+              try {
+                const data = await api('/api/webpush/test', { method: 'POST', body: '{}' });
+                toast(zh
+                  ? `浏览器推送测试完成：成功 ${data.sent}，失败 ${data.failed}${data.pruned ? '，清理失效 ' + data.pruned : ''}`
+                  : `Browser push test: sent=${data.sent}, failed=${data.failed}`);
+                await refreshWebPushStatus();
+              } catch (e) {
+                toast((zh ? '测试失败: ' : 'Test failed: ') + e.message);
+              }
+            }
+
             async function sendTestNotifyAll() {
               try {
                 const res = await fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'ComputerMcp 测试通知', text: '来自 /ui 控制台的连通性测试', event: 'manual' }) });
@@ -2290,6 +2422,7 @@ internal static class SettingsUiPage
               draftChannels = (notif.channels || []).map(cloneChannel);
               renderNotifyChannels();
               updateHeaderState();
+              if (!wpStatusLoaded) { wpStatusLoaded = true; refreshWebPushStatus(); }
             }
 
             async function quickPatch(patch) {

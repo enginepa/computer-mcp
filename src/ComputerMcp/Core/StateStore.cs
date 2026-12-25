@@ -309,6 +309,15 @@ public sealed class StateStore : IDisposable
                     created_at_utc TEXT NOT NULL,
                     expires_at_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    user_agent TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    last_success_utc TEXT
+                );
                 """);
         }
     }
@@ -1483,6 +1492,85 @@ public sealed class StateStore : IDisposable
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = "DELETE FROM admin_sessions WHERE expires_at_utc <= $now;";
             cmd.Parameters.AddWithValue("$now", now.ToString("O"));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public sealed record WebPushSubscriptionRow(
+        string Endpoint,
+        string P256dh,
+        string Auth,
+        string? UserAgent,
+        string CreatedAtUtc,
+        string? LastSuccessUtc);
+
+    public void UpsertWebPushSubscription(string endpoint, string p256dh, string auth, string? userAgent)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO web_push_subscriptions (endpoint, p256dh, auth, user_agent, created_at_utc, last_success_utc)
+                VALUES ($ep, $p256, $auth, $ua, $ts, NULL)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    user_agent = excluded.user_agent;
+                """;
+            cmd.Parameters.AddWithValue("$ep", endpoint);
+            cmd.Parameters.AddWithValue("$p256", p256dh);
+            cmd.Parameters.AddWithValue("$auth", auth);
+            cmd.Parameters.AddWithValue("$ua", (object?)userAgent ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public bool DeleteWebPushSubscription(string endpoint)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM web_push_subscriptions WHERE endpoint = $ep;";
+            cmd.Parameters.AddWithValue("$ep", endpoint);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    public List<WebPushSubscriptionRow> ListWebPushSubscriptions()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var list = new List<WebPushSubscriptionRow>();
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT endpoint, p256dh, auth, user_agent, created_at_utc, last_success_utc FROM web_push_subscriptions ORDER BY created_at_utc DESC;";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new WebPushSubscriptionRow(
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5)));
+            }
+            return list;
+        }
+    }
+
+    public void TouchWebPushSubscriptionSuccess(string endpoint)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE web_push_subscriptions SET last_success_utc = $ts WHERE endpoint = $ep;";
+            cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
+            cmd.Parameters.AddWithValue("$ep", endpoint);
             cmd.ExecuteNonQuery();
         }
     }

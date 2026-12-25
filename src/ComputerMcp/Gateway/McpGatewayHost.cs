@@ -40,6 +40,7 @@ public sealed class McpGatewayHost
 #endif
     private readonly ProcessJobManager _jobManager;
     private readonly JobNotifier _jobNotifier;
+    private readonly WebPushService _webPush;
     private readonly ApprovalQueue _approvalQueue;
     private readonly McpServer _computerServer;
     private readonly Dictionary<string, IMcpUpstream> _upstreams = new(StringComparer.OrdinalIgnoreCase);
@@ -95,7 +96,26 @@ public sealed class McpGatewayHost
             notifyUpstreamSender ?? ForwardUpstreamToolCallAsync,
             showToast: notifyToastSender,
             httpHandler: notifyHttpHandler);
-        _jobManager.OnJobCompleted += info => _jobNotifier.NotifyJobCompletedFireAndForget(info);
+        _webPush = new WebPushService(_stateStore, _config.ExternalUrl, httpHandler: notifyHttpHandler);
+        _jobManager.OnJobCompleted += info =>
+        {
+            _jobNotifier.NotifyJobCompletedFireAndForget(info);
+            if (_webPush.SubscriptionCount > 0)
+            {
+                var notifCfg = (_settings.GetSnapshot().Notifications ?? new NotificationSettings());
+                if (notifCfg.Enabled && info.Elapsed.TotalSeconds >= notifCfg.MinElapsedSec)
+                {
+                    var (title, text) = JobNotifier.FormatJobCompletion(info);
+                    _ = Task.Run(() => _webPush.BroadcastAsync(
+                        title,
+                        text,
+                        url: "/ui",
+                        tag: $"cmcp-job-{info.JobId}",
+                        requireInteraction: false,
+                        ttlSeconds: 3600));
+                }
+            }
+        };
 
         _approvalQueue = new ApprovalQueue(
             approveUrlBuilder: req => $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}",
@@ -117,6 +137,18 @@ public sealed class McpGatewayHost
             sb.AppendLine("点此审批（5分钟有效）:");
             sb.Append(link);
             _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", sb.ToString(), eventName: "approval_required"));
+            if (_webPush.SubscriptionCount > 0)
+            {
+                string pushBody = $"{req.RiskLabel} · {req.Tool}\n{preview}";
+                string approvePath = $"/ui/approve/{req.Id}?sig={req.Signature}";
+                _ = Task.Run(() => _webPush.BroadcastAsync(
+                    "ComputerMcp 待审批",
+                    pushBody,
+                    url: approvePath,
+                    tag: $"cmcp-apr-{req.Id}",
+                    requireInteraction: true,
+                    ttlSeconds: 300));
+            }
         };
 
 #if WINDOWS_GUI
@@ -1166,6 +1198,137 @@ public sealed class McpGatewayHost
                 ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
+        });
+
+        app.MapGet("/ui/sw.js", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            ctx.Response.Headers["Service-Worker-Allowed"] = "/";
+            return Results.Content(WebPushServiceWorkerJs, "application/javascript; charset=utf-8");
+        });
+
+        app.MapGet("/ui/manifest.webmanifest", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            return Results.Content(WebPushManifestJson, "application/manifest+json; charset=utf-8");
+        });
+
+        app.MapGet("/api/webpush/status", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: false)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            await ctx.Response.WriteAsJsonAsync(new
+            {
+                ok = true,
+                vapidPublicKey = _webPush.GetPublicKey(),
+                subscriptionCount = _webPush.SubscriptionCount,
+                subscriptions = _webPush.ListPublicSubscriptions(),
+            });
+        });
+
+        app.MapPost("/api/webpush/subscribe", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+            WebPushSubscribeRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<WebPushSubscribeRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            if (body is null || string.IsNullOrWhiteSpace(body.Endpoint) || body.Keys is null ||
+                string.IsNullOrWhiteSpace(body.Keys.P256dh) || string.IsNullOrWhiteSpace(body.Keys.Auth))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "endpoint, keys.p256dh, and keys.auth are required." });
+                return;
+            }
+            try
+            {
+                string? ua = ctx.Request.Headers.UserAgent.ToString();
+                _webPush.Subscribe(body.Endpoint, body.Keys.P256dh, body.Keys.Auth, ua);
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    ok = true,
+                    subscriptionCount = _webPush.SubscriptionCount,
+                    subscriptions = _webPush.ListPublicSubscriptions(),
+                });
+            }
+            catch (Exception ex) when (ex is ArgumentException or FormatException)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
+            }
+        });
+
+        app.MapPost("/api/webpush/unsubscribe", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (!HasJsonContentType(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "Content-Type must be application/json" });
+                return;
+            }
+            WebPushUnsubscribeRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<WebPushUnsubscribeRequest>(ctx.Request.Body, CaseInsensitiveJsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = $"Invalid JSON: {ex.Message}" });
+                return;
+            }
+            bool removed = _webPush.Unsubscribe(body?.Endpoint ?? string.Empty);
+            await ctx.Response.WriteAsJsonAsync(new
+            {
+                ok = true,
+                removed,
+                subscriptionCount = _webPush.SubscriptionCount,
+                subscriptions = _webPush.ListPublicSubscriptions(),
+            });
+        });
+
+        app.MapPost("/api/webpush/test", async (HttpContext ctx) =>
+        {
+            if (!AuthorizeControlPlane(ctx, checkOrigin: true)) return;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            if (_webPush.SubscriptionCount == 0)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await ctx.Response.WriteAsJsonAsync(new { ok = false, error = "No active browser push subscriptions." });
+                return;
+            }
+            var res = await _webPush.BroadcastAsync(
+                title: "ComputerMcp 测试推送",
+                body: "浏览器推送通道已连通，高危审批与长耗时任务完成时将自动提醒。",
+                url: "/ui",
+                tag: "cmcp-test",
+                requireInteraction: false,
+                ttlSeconds: 300,
+                ct: ctx.RequestAborted);
+            await ctx.Response.WriteAsJsonAsync(new
+            {
+                ok = res.Ok,
+                sent = res.Sent,
+                failed = res.Failed,
+                pruned = res.Pruned,
+                results = res.Results,
+            });
         });
 
         app.MapPost("/api/notify", async (HttpContext ctx) =>
@@ -3131,4 +3294,80 @@ public sealed class McpGatewayHost
         public string? CurrentPassword { get; set; }
         public string? NewPassword { get; set; }
     }
+
+    private sealed class WebPushKeysDto
+    {
+        public string? P256dh { get; set; }
+        public string? Auth { get; set; }
+    }
+
+    private sealed class WebPushSubscribeRequest
+    {
+        public string? Endpoint { get; set; }
+        public WebPushKeysDto? Keys { get; set; }
+    }
+
+    private sealed class WebPushUnsubscribeRequest
+    {
+        public string? Endpoint { get; set; }
+    }
+
+    private const string WebPushManifestJson = """
+        {
+          "name": "ComputerMcp Console",
+          "short_name": "ComputerMcp",
+          "start_url": "/ui",
+          "scope": "/",
+          "display": "standalone",
+          "background_color": "#0b1120",
+          "theme_color": "#0b1120"
+        }
+        """;
+
+    private const string WebPushServiceWorkerJs = """
+        self.addEventListener('install', (event) => {
+          self.skipWaiting();
+        });
+        self.addEventListener('activate', (event) => {
+          event.waitUntil(self.clients.claim());
+        });
+        self.addEventListener('push', (event) => {
+          let data = { title: 'ComputerMcp', body: '', url: '/ui', tag: 'cmcp-general', requireInteraction: false };
+          try {
+            if (event.data) {
+              const parsed = event.data.json();
+              data = Object.assign(data, parsed || {});
+            }
+          } catch (_) {
+            if (event.data) data.body = event.data.text();
+          }
+          event.waitUntil(
+            self.registration.showNotification(data.title || 'ComputerMcp', {
+              body: data.body || '',
+              tag: data.tag || 'cmcp-general',
+              requireInteraction: !!data.requireInteraction,
+              data: { url: data.url || '/ui' }
+            })
+          );
+        });
+        self.addEventListener('notificationclick', (event) => {
+          event.notification.close();
+          const targetUrl = (event.notification.data && event.notification.data.url) || '/ui';
+          event.waitUntil(
+            self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+              for (const client of windowClients) {
+                try {
+                  if (new URL(client.url).origin === self.location.origin) {
+                    if ('navigate' in client && targetUrl && !client.url.endsWith(targetUrl)) {
+                      return client.navigate(targetUrl).then((c) => (c || client).focus());
+                    }
+                    return client.focus();
+                  }
+                } catch (_) {}
+              }
+              return self.clients.openWindow(targetUrl);
+            })
+          );
+        });
+        """;
 }
