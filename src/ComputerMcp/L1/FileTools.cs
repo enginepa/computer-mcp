@@ -623,7 +623,7 @@ public static class FileTools
                 ? (Path.GetDirectoryName(firstFullPath) ?? Environment.CurrentDirectory)
                 : cwd;
             int effectiveTimeout = verifyTimeoutMs > 0 ? verifyTimeoutMs : DefaultVerifyTimeoutMs;
-            verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: verifyCwd, timeoutMs: effectiveTimeout).ConfigureAwait(false);
+            verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: verifyCwd, timeoutMs: effectiveTimeout, sessionId: GetActiveSessionId()).ConfigureAwait(false);
             if (string.Equals(verifyResult.Status, "running", StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(verifyResult.JobId))
             {

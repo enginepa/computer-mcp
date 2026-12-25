@@ -43,6 +43,16 @@ ComputerMcp treats the local workstation as one managed runtime. Execution, desk
 
 ## Quick Start
 
+### Windows One-Line Install (Prebuilt Release)
+
+```powershell
+# Interactive installer: choose Self-Contained (no .NET required) or Framework-Dependent,
+# and choose Standard User, Administrator (elevated), or Portable-only mode:
+irm https://raw.githubusercontent.com/enginepa/computer-mcp/main/scripts/install.ps1 | iex
+```
+
+### Build from Source
+
 ```bash
 # Build & test (Windows full L1–L4 + net11.0 headless)
 dotnet build ComputerMcp.slnx -c Release
@@ -66,7 +76,7 @@ ComputerMcp --stdio
 ComputerMcp --gateway --config gateway.json
 ```
 
-See [`gateway.example.json`](gateway.example.json) for a sanitized gateway configuration template supporting `stdio` upstreams such as `extensions/browser-bridge/server/index.mjs` and `http` upstreams. Once running, open `http://127.0.0.1:18765/ui` to copy ready-to-use **Gemini / Claude / Cursor** client snippets.
+See [`gateway.example.json`](gateway.example.json) for a sanitized gateway configuration template supporting `stdio` upstreams such as `extensions/browser-bridge/server/index.mjs` and `http` upstreams. Once running, open `http://127.0.0.1:8090/ui` to copy ready-to-use **Gemini / Claude / Cursor** client snippets.
 
 ## License
 

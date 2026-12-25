@@ -53,7 +53,8 @@ public static class WorkerTools
         WorkerPolicySettings? workerPolicy = null,
         string? tier = null,
         CallerAttribution? attribution = null,
-        bool safetyGuardEnabled = true) =>
+        bool safetyGuardEnabled = true,
+        string? sessionId = null) =>
         DispatchWorkerCoreAsync(
             workdir,
             taskSpec,
@@ -73,7 +74,8 @@ public static class WorkerTools
             workerPolicy: workerPolicy,
             tier: tier,
             attribution: attribution,
-            safetyGuardEnabled: safetyGuardEnabled);
+            safetyGuardEnabled: safetyGuardEnabled,
+            sessionId: sessionId);
 
     internal static async Task<object> DispatchWorkerCoreAsync(
         string workdir,
@@ -94,7 +96,8 @@ public static class WorkerTools
         WorkerPolicySettings? workerPolicy = null,
         string? tier = null,
         CallerAttribution? attribution = null,
-        bool safetyGuardEnabled = true)
+        bool safetyGuardEnabled = true,
+        string? sessionId = null)
     {
         var guard = SafetyGuard.CheckWorkerSpec(taskSpec, allowedPaths);
         if (!guard.Allowed)
@@ -296,7 +299,8 @@ public static class WorkerTools
                 background: background,
                 extraEnv: env,
                 label: $"worker:{ch}",
-                attribution: jobAttr);
+                attribution: jobAttr,
+                sessionId: sessionId);
 
             // If started in background or still running after timeoutMs, immediately return background handle so caller can track via job_ctl
             if (run.Status == "running" && run.JobId is not null)
@@ -367,7 +371,8 @@ public static class WorkerTools
                             background: false,
                             extraEnv: freshEnv,
                             label: $"worker:{ch}:fresh",
-                            attribution: jobAttr);
+                            attribution: jobAttr,
+                            sessionId: sessionId);
                         bool retryRateLimit = RateLimitRegex.IsMatch(retryRun.Stdout) || RateLimitRegex.IsMatch(retryRun.Stderr);
                         attempts.Add(new
                         {
@@ -448,7 +453,7 @@ public static class WorkerTools
                 }
                 else
                 {
-                    verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000, attribution: attribution);
+                    verifyResult = await jobManager.RunAsync(verifyCmd, shell: "bash", cwd: fullWorkDir, timeoutMs: 60_000, attribution: attribution, sessionId: sessionId);
                 }
             }
         }

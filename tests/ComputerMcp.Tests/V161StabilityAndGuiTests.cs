@@ -95,12 +95,8 @@ public sealed class V161StabilityAndGuiTests
         {
             var settings = new RuntimeSettings(settingsPath, persistOnChange: true);
 
-            // Built-in default includes lumenflow
-            ClientTimeoutOverride? defMatch = settings.MatchClientTimeoutOverride("LumenFlow-Cloud/1.4");
-            Assert.NotNull(defMatch);
-            Assert.Equal(8_000, defMatch!.RunCmdTimeoutMs);
-            Assert.Equal(6_000, defMatch.WorkerTimeoutMs);
-
+            // Built-in default is clean (no hardcoded client timeout overrides)
+            Assert.Null(settings.MatchClientTimeoutOverride("LumenFlow-Cloud/1.4"));
             Assert.Null(settings.MatchClientTimeoutOverride("claude-desktop"));
 
             // Persist custom overrides including clamping & longest-substring precedence

@@ -43,6 +43,16 @@ ComputerMcp 把本地工作站收拢为一个单进程托管的 Agent 运行时�
 
 ## 快速开始
 
+### Windows 一键安装（预编译便携包）
+
+```powershell
+# 交互式安装：支持选择内置运行时（免装 .NET）或不内置运行时，
+# 并可选择普通用户权限、管理员权限（可操作提权窗口）或纯便携解压模式：
+irm https://raw.githubusercontent.com/enginepa/computer-mcp/main/scripts/install.ps1 | iex
+```
+
+### 从源码构建
+
 ```bash
 # 构建与测试（Windows 全功能 L1–L4 + net11.0 无头）
 dotnet build ComputerMcp.slnx -c Release
@@ -66,7 +76,7 @@ ComputerMcp --stdio
 ComputerMcp --gateway --config gateway.json
 ```
 
-网关配置模板请参考 [`gateway.example.json`](gateway.example.json)，内含 `extensions/browser-bridge/server/index.mjs` 等 `stdio` 与 `http` 上游示例。启动后访问 `http://127.0.0.1:18765/ui` 可一键复制 **Gemini / Claude / Cursor** 客户端接入配置。
+网关配置模板请参考 [`gateway.example.json`](gateway.example.json)，内含 `extensions/browser-bridge/server/index.mjs` 等 `stdio` 与 `http` 上游示例。启动后访问 `http://127.0.0.1:8090/ui` 可一键复制 **Gemini / Claude / Cursor** 客户端接入配置。
 
 ## 许可证
 

@@ -984,7 +984,7 @@ internal static class SettingsUiPage
                     </div>
                     <div class="field" style="margin-top:8px">
                       <label for="optTrustedWorkspaceRoots" data-i18n="lblTrustedRoots">可信工作区根目录白名单（每行一个；非空时未信任目录跳过本地规则注入）</label>
-                      <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. D:\Project" data-i18n-placeholder="phTrustedRoots"></textarea>
+                      <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. ~/Projects" data-i18n-placeholder="phTrustedRoots"></textarea>
                     </div>
                     <div class="switch-row" style="margin-top:10px">
                       <label for="optEgressDlpEnabled" data-i18n="lblEgressDlp">启用敏感读取拦截与出站脱敏（关闭后允许自由读取密钥等文件）</label>
@@ -1103,7 +1103,7 @@ internal static class SettingsUiPage
                 phPoolsImport: '[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]',
                 phProtectedDirs: 'e.g. C:\\Data\\Important',
                 phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
-                phStratSearch: '搜索进程 / 窗口类 / 控件...', phTrustedRoots: 'e.g. D:\\Project', phDenyReadPaths: '每行一个目录或通配符，如 ~/.ssh 或 *.vault',
+                phStratSearch: '搜索进程 / 窗口类 / 控件...', phTrustedRoots: 'e.g. ~/Projects', phDenyReadPaths: '每行一个目录或通配符，如 ~/.ssh 或 *.vault',
                 presetCode: '代码', presetFull: '全部', presetGui: 'GUI', presetReadonly: '只读',
                 secIconsSub: 'find_icon 用的 PNG 模板',
                 secIconsTitle: '图标库',
@@ -1204,7 +1204,7 @@ internal static class SettingsUiPage
                 phPoolsImport: '[{"name":"fast","description":"Fast pool","targets":[{"channel":"dsh"}]}]',
                 phProtectedDirs: 'e.g. C:\\Data\\Important',
                 phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
-                phStratSearch: 'Search process / class / control...', phTrustedRoots: 'e.g. D:\\Project', phDenyReadPaths: 'One directory or glob per line, e.g. ~/.ssh or *.vault',
+                phStratSearch: 'Search process / class / control...', phTrustedRoots: 'e.g. ~/Projects', phDenyReadPaths: 'One directory or glob per line, e.g. ~/.ssh or *.vault',
                 presetCode: 'Coding', presetFull: 'Full Access', presetGui: 'GUI Automation', presetReadonly: 'Read-only Audit',
                 secIconsSub: 'Browse built-in and custom PNG templates used by find_icon. Upload or delete custom icons.',
                 secIconsTitle: 'Icon Library',
@@ -1583,7 +1583,7 @@ internal static class SettingsUiPage
                 ).join('') || '<tr><td colspan="4" class="muted">暂无调用</td></tr>';
 
                 const oauth = data.oauth || {};
-                window._qcBaseUrl = (health.externalUrl || location.origin || 'http://127.0.0.1:18765').replace(/\/+$/, '');
+                window._qcBaseUrl = (health.externalUrl || location.origin || 'http://127.0.0.1:8090').replace(/\/+$/, '');
                 window._qcRoutePath = health.computerRoutePath || '/computer';
                 renderQuickConnect();
                 const authInfo = document.getElementById('authNetInfo');
@@ -1611,7 +1611,7 @@ internal static class SettingsUiPage
               renderQuickConnect();
             }
             function buildQuickConnectSnippet(client) {
-              const base = (window._qcBaseUrl || location.origin || 'http://127.0.0.1:18765').replace(/\/+$/, '');
+              const base = (window._qcBaseUrl || location.origin || 'http://127.0.0.1:8090').replace(/\/+$/, '');
               const routePath = '/' + String(window._qcRoutePath || '/computer').replace(/^\/+/, '');
               const url = base + routePath;
               if (client === 'gemini') {
@@ -1665,6 +1665,7 @@ internal static class SettingsUiPage
                 safetyGuardEnabled: g.safetyGuardEnabled !== false,
                 injectWorkspaceRules: g.injectWorkspaceRules !== false,
                 allowedModelPools: Array.isArray(g.allowedModelPools) ? g.allowedModelPools.slice() : [],
+                allowedReadRoots: Array.isArray(g.allowedReadRoots) ? g.allowedReadRoots.slice() : [],
               };
             }
             async function loadGroups() {
@@ -1812,8 +1813,8 @@ internal static class SettingsUiPage
             // -------- Models & Pools Tab --------
             function defaultWorkerTiers() {
               return [
-                { name: 'coding', description: '主力编码', targets: [{ channel: 'agy', model: 'gemini-helium-high' }, { channel: 'dsh', model: null }, { channel: 'opencode', model: null }] },
-                { name: 'deep', description: '深度推理', targets: [{ channel: 'agy', model: 'gemini-4-hydrogen-high' }, { channel: 'agy', model: 'gemini-helium-xhigh' }] },
+                { name: 'coding', description: '主力编码', targets: [{ channel: 'agy', model: null }, { channel: 'dsh', model: null }, { channel: 'opencode', model: null }, { channel: 'claude', model: null }] },
+                { name: 'deep', description: '深度推理', targets: [{ channel: 'agy', model: null }, { channel: 'claude', model: null }] },
                 { name: 'free', description: '免费批处理', targets: [{ channel: 'dsh', model: null }, { channel: 'opencode', model: null }] }
               ];
             }

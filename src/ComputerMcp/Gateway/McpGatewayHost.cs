@@ -213,6 +213,7 @@ public sealed class McpGatewayHost
             "127.0.0.1",
             "localhost",
             "::1",
+            "[::1]",
         };
         if (Uri.TryCreate(_config.ExternalUrl, UriKind.Absolute, out Uri? extUri) && !string.IsNullOrWhiteSpace(extUri.Host))
         {
@@ -2520,11 +2521,28 @@ public sealed class McpGatewayHost
         {
             return true;
         }
-        string? origin = originVals.FirstOrDefault()?.Trim();
+        if (originVals.Count != 1)
+        {
+            return false;
+        }
+        string? origin = originVals[0]?.Trim();
         // Fail closed on missing/blank/null/malformed/cross-origin Origin header
         if (string.IsNullOrWhiteSpace(origin)
             || string.Equals(origin, "null", StringComparison.OrdinalIgnoreCase)
             || !Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri))
+        {
+            return false;
+        }
+
+        string expectedScheme = IsHttpsRequest(ctx) ? "https" : "http";
+        if (!string.Equals(originUri.Scheme, expectedScheme, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        int expectedPort = ctx.Request.Host.Port
+            ?? (string.Equals(expectedScheme, "https", StringComparison.OrdinalIgnoreCase) ? 443 : 80);
+        if (originUri.Port != expectedPort)
         {
             return false;
         }

@@ -350,7 +350,22 @@ public sealed class ProcessJobManager
 
         if (background)
         {
-            await Task.Delay(150);
+            Task bgCompleted = await Task.WhenAny(exitTcs.Task, Task.Delay(150));
+            if (bgCompleted == exitTcs.Task)
+            {
+                try { await Task.WhenAny(Task.WhenAll(stdoutEof.Task, stderrEof.Task), Task.Delay(500)).ConfigureAwait(false); } catch { }
+                sw.Stop();
+                var (doneOut, doneErr) = job.SnapshotOutput();
+                var (tDoneOut, truncDone1) = TruncateOutput(doneOut, DefaultMaxOutputChars);
+                var (tDoneErr, truncDone2) = TruncateOutput(doneErr, DefaultMaxOutputChars / 2);
+                string doneStatus = job.Status switch
+                {
+                    JobStatus.Completed => "completed",
+                    JobStatus.Killed => "killed",
+                    _ => "failed",
+                };
+                return new CommandRunResult(doneStatus, job.ExitCode, tDoneOut, tDoneErr, sw.ElapsedMilliseconds, truncDone1 || truncDone2, jobId, resolvedShell);
+            }
             var (outSnap, errSnap) = job.SnapshotOutput();
             var (tOut, trunc1) = TruncateOutput(outSnap, DefaultMaxOutputChars);
             var (tErr, trunc2) = TruncateOutput(errSnap, DefaultMaxOutputChars / 2);

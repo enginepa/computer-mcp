@@ -14,7 +14,8 @@ public static class SearchTools
         string? glob = null,
         bool ignoreCase = true,
         int maxResults = 100,
-        int contextLines = 0)
+        int contextLines = 0,
+        EndpointGroupConfig? group = null)
     {
         string[] cleaned = patterns
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -31,7 +32,7 @@ public static class SearchTools
         int perPatternCap = Math.Max(1, totalCap / cleaned.Length);
         int ctx = Math.Clamp(contextLines, 0, 10);
         Task<object>[] tasks = cleaned
-            .Select(p => GrepCodeAsync(p, path, glob, ignoreCase, perPatternCap, ctx))
+            .Select(p => GrepCodeAsync(p, path, glob, ignoreCase, perPatternCap, ctx, group))
             .ToArray();
         object[] rawResults = await Task.WhenAll(tasks).ConfigureAwait(false);
         // Strip redundant per-item path field to save tokens
@@ -63,7 +64,8 @@ public static class SearchTools
         string? glob = null,
         bool ignoreCase = true,
         int maxResults = 100,
-        int contextLines = 0)
+        int contextLines = 0,
+        EndpointGroupConfig? group = null)
     {
         string fullPath = Path.GetFullPath(path);
         if (!Directory.Exists(fullPath) && !File.Exists(fullPath))
@@ -74,7 +76,7 @@ public static class SearchTools
         int cap = Math.Clamp(maxResults, 1, 500);
         int ctx = Math.Clamp(contextLines, 0, 10);
 
-        if (File.Exists(fullPath) && !EgressDlp.CheckReadPath(fullPath).Allowed)
+        if (!EgressDlp.CheckReadPath(fullPath, group).Allowed)
         {
             return new
             {
@@ -102,6 +104,8 @@ public static class SearchTools
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            psi.ArgumentList.Add("--with-filename");
+            psi.ArgumentList.Add("--null");
             psi.ArgumentList.Add("--line-number");
             psi.ArgumentList.Add("--no-heading");
             psi.ArgumentList.Add("--color=never");
@@ -137,15 +141,32 @@ public static class SearchTools
                     continue;
                 }
 
-                string? matchedFile = ExtractGrepFilePath(trimmed, ctx > 0);
-                if (!string.IsNullOrEmpty(matchedFile) && !EgressDlp.CheckReadPath(matchedFile).Allowed)
+                // Fail closed: with --with-filename --null, every non-separator line starts with "<path>\0<line><:|->..."
+                int nulIdx = trimmed.IndexOf('\0');
+                if (nulIdx <= 0)
                 {
                     lastSkipped = true;
                     continue;
                 }
 
+                string matchedFile = trimmed[..nulIdx];
+                if (!EgressDlp.CheckReadPath(matchedFile, group).Allowed)
+                {
+                    lastSkipped = true;
+                    continue;
+                }
+
+                string rest = trimmed[(nulIdx + 1)..];
+                char sep = ':';
+                int d = 0;
+                while (d < rest.Length && char.IsAsciiDigit(rest[d])) d++;
+                if (d > 0 && d < rest.Length && rest[d] == '-')
+                {
+                    sep = '-';
+                }
+
                 lastSkipped = false;
-                lines.Add(TruncateGrepMatchLine(trimmed, pattern, ignoreCase));
+                lines.Add(TruncateGrepMatchLine($"{matchedFile}{sep}{rest}", pattern, ignoreCase));
             }
             if (lines.Count > 0 && lines[^1] == "--")
             {
@@ -168,7 +189,7 @@ public static class SearchTools
         }
 
         // Built-in fallback when rg is unavailable
-        return GrepCodeFallback(pattern, fullPath, ignoreCase, cap, ctx);
+        return GrepCodeFallback(pattern, fullPath, ignoreCase, cap, ctx, group);
     }
 
     internal static object GrepCodeFallback(
@@ -176,7 +197,8 @@ public static class SearchTools
         string fullPath,
         bool ignoreCase = true,
         int maxResults = 100,
-        int contextLines = 0)
+        int contextLines = 0,
+        EndpointGroupConfig? group = null)
     {
         int cap = Math.Clamp(maxResults, 1, 500);
         int ctx = Math.Clamp(contextLines, 0, 10);
@@ -184,13 +206,13 @@ public static class SearchTools
         var fallbackMatches = new List<string>();
         IEnumerable<string> targetFiles = File.Exists(fullPath)
             ? [fullPath]
-            : EnumerateSafeFiles(fullPath);
+            : EnumerateSafeFiles(fullPath, group: group);
 
         bool fbTruncated = false;
         foreach (string f in targetFiles)
         {
             if (fallbackMatches.Count >= cap) { fbTruncated = true; break; }
-            if (!EgressDlp.CheckReadPath(f).Allowed) continue;
+            if (!EgressDlp.CheckReadPath(f, group).Allowed) continue;
             try
             {
                 if (ctx <= 0)
@@ -351,20 +373,23 @@ public static class SearchTools
         string? pattern = null,
         string? extension = null,
         int maxResults = 150,
-        bool includeIgnored = false)
+        bool includeIgnored = false,
+        EndpointGroupConfig? group = null)
     {
         string fullPath = Path.GetFullPath(path);
         if (!Directory.Exists(fullPath))
         {
             throw new DirectoryNotFoundException($"目录不存在: {fullPath}");
         }
-        var rootCheck = EgressDlp.CheckReadPath(fullPath);
+        var rootCheck = EgressDlp.CheckReadPath(fullPath, group);
         if (!rootCheck.Allowed)
         {
             throw new UnauthorizedAccessException($"[{rootCheck.Code}] {rootCheck.Reason}");
         }
 
         int cap = Math.Clamp(maxResults, 1, 500);
+        string? extTrimmed = string.IsNullOrWhiteSpace(extension) ? null : extension.Trim().TrimStart('.');
+        if (string.IsNullOrWhiteSpace(extTrimmed)) extTrimmed = null;
         string? fdExe = ProcessJobManager.FindExecutableOnPath("fd");
 
         if (!string.IsNullOrEmpty(fdExe))
@@ -390,10 +415,10 @@ public static class SearchTools
                 psi.ArgumentList.Add("--exclude");
                 psi.ArgumentList.Add(".git");
             }
-            if (!string.IsNullOrWhiteSpace(extension))
+            if (extTrimmed is not null)
             {
                 psi.ArgumentList.Add("-e");
-                psi.ArgumentList.Add(extension.TrimStart('.'));
+                psi.ArgumentList.Add(extTrimmed);
             }
             psi.ArgumentList.Add("--");
             psi.ArgumentList.Add(string.IsNullOrWhiteSpace(pattern) ? "." : pattern);
@@ -402,7 +427,7 @@ public static class SearchTools
             var (stdout, stderr, exitCode) = await RunQuickProcessAsync(psi, 15_000);
             var files = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
                 .Select(l => l.TrimEnd('\r'))
-                .Where(f => EgressDlp.CheckReadPath(f).Allowed)
+                .Where(f => EgressDlp.CheckReadPath(f, group).Allowed)
                 .ToList();
             bool truncated = files.Count > cap;
             if (truncated) files = files.Take(cap).ToList();
@@ -422,10 +447,10 @@ public static class SearchTools
 
         var results = new List<string>();
         bool fbTruncated = false;
-        string? extNorm = string.IsNullOrWhiteSpace(extension) ? null : "." + extension.TrimStart('.');
-        foreach (string f in EnumerateSafeFiles(fullPath, includeIgnored))
+        string? extNorm = extTrimmed is null ? null : "." + extTrimmed;
+        foreach (string f in EnumerateSafeFiles(fullPath, includeIgnored, group))
         {
-            if (!EgressDlp.CheckReadPath(f).Allowed) continue;
+            if (!EgressDlp.CheckReadPath(f, group).Allowed) continue;
             if (extNorm is not null && !f.EndsWith(extNorm, StringComparison.OrdinalIgnoreCase)) continue;
             if (!string.IsNullOrWhiteSpace(pattern) && !f.Contains(pattern, StringComparison.OrdinalIgnoreCase)) continue;
             results.Add(f);
@@ -463,7 +488,7 @@ public static class SearchTools
         return (await outTask, await errTask, proc.HasExited ? proc.ExitCode : -1);
     }
 
-    private static IEnumerable<string> EnumerateSafeFiles(string root, bool includeIgnored = false)
+    private static IEnumerable<string> EnumerateSafeFiles(string root, bool includeIgnored = false, EndpointGroupConfig? group = null)
     {
         var stack = new Stack<string>();
         stack.Push(root);
@@ -487,6 +512,7 @@ public static class SearchTools
                 {
                     continue;
                 }
+                if (!EgressDlp.CheckReadPath(sub, group).Allowed) continue;
                 try
                 {
                     if (new DirectoryInfo(sub).LinkTarget is not null) continue;

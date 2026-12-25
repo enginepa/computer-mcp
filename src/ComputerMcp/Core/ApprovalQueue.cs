@@ -642,6 +642,10 @@ public sealed class ApprovalQueue
                     {
                         record.SpawnedProcessJobId = cmdRes.JobId;
                         record.ExecutionStatus = "running";
+                        if (_recentJobCompletions.Remove(cmdRes.JobId, out JobCompletionInfo? earlyInfo))
+                        {
+                            ApplySpawnedCompletionLocked(record, earlyInfo);
+                        }
                     }
                     else
                     {
@@ -697,6 +701,10 @@ public sealed class ApprovalQueue
             {
                 record.SpawnedProcessJobId = cmdRes.JobId;
                 record.ExecutionStatus = "running";
+                if (_recentJobCompletions.Remove(cmdRes.JobId, out JobCompletionInfo? earlyInfo))
+                {
+                    ApplySpawnedCompletionLocked(record, earlyInfo);
+                }
             }
             else
             {
@@ -722,36 +730,59 @@ public sealed class ApprovalQueue
         }
     }
 
-    public void SyncSpawnedProcessCompletion(JobCompletionInfo info)
+    private readonly Dictionary<string, JobCompletionInfo> _recentJobCompletions = new(StringComparer.Ordinal);
+    private readonly Queue<string> _recentJobCompletionOrder = new();
+
+    private static void ApplySpawnedCompletionLocked(ApprovalRecord record, JobCompletionInfo info)
     {
-        if (string.IsNullOrWhiteSpace(info.JobId)) return;
         string finalStatus = info.Status switch
         {
             JobStatus.Completed => "completed",
             JobStatus.Killed => "killed",
             _ => "failed",
         };
+        record.ExecutionStatus = finalStatus;
+        record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
+        record.ExecutionResult = new CommandRunResult(
+            finalStatus,
+            info.ExitCode,
+            info.StdoutTail,
+            info.StderrTail,
+            (long)info.Elapsed.TotalMilliseconds,
+            Truncated: false,
+            JobId: info.JobId);
+        if (finalStatus == "failed" && string.IsNullOrWhiteSpace(record.ExecutionError) && !string.IsNullOrWhiteSpace(info.StderrTail))
+        {
+            record.ExecutionError = EgressDlp.RedactOutput(info.StderrTail);
+        }
+    }
+
+    public void SyncSpawnedProcessCompletion(JobCompletionInfo info)
+    {
+        if (string.IsNullOrWhiteSpace(info.JobId)) return;
         lock (_gate)
         {
+            bool matched = false;
             foreach (var record in _records.Values)
             {
                 if (!string.Equals(record.SpawnedProcessJobId, info.JobId, StringComparison.Ordinal))
                 {
                     continue;
                 }
-                record.ExecutionStatus = finalStatus;
-                record.ExecutionEndedAtUtc = DateTimeOffset.UtcNow;
-                record.ExecutionResult = new CommandRunResult(
-                    finalStatus,
-                    info.ExitCode,
-                    info.StdoutTail,
-                    info.StderrTail,
-                    (long)info.Elapsed.TotalMilliseconds,
-                    Truncated: false,
-                    JobId: info.JobId);
-                if (finalStatus == "failed" && string.IsNullOrWhiteSpace(record.ExecutionError) && !string.IsNullOrWhiteSpace(info.StderrTail))
+                ApplySpawnedCompletionLocked(record, info);
+                matched = true;
+            }
+            if (!matched)
+            {
+                if (!_recentJobCompletions.ContainsKey(info.JobId))
                 {
-                    record.ExecutionError = EgressDlp.RedactOutput(info.StderrTail);
+                    _recentJobCompletionOrder.Enqueue(info.JobId);
+                }
+                _recentJobCompletions[info.JobId] = info;
+                while (_recentJobCompletionOrder.Count > 64)
+                {
+                    string oldest = _recentJobCompletionOrder.Dequeue();
+                    _recentJobCompletions.Remove(oldest);
                 }
             }
         }

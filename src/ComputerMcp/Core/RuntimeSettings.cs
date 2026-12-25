@@ -246,18 +246,17 @@ public sealed class WorkerPolicySettings
             "coding",
             "主力编码",
             [
-                new WorkerTierTarget("agy", "gemini-helium-high"),
-                new WorkerTierTarget("agy", "gemini-4-neon-high"),
+                new WorkerTierTarget("agy"),
                 new WorkerTierTarget("dsh"),
                 new WorkerTierTarget("opencode"),
+                new WorkerTierTarget("claude"),
             ]),
         new WorkerTierRoute(
             "deep",
             "深度推理",
             [
-                new WorkerTierTarget("agy", "gemini-4-hydrogen-high"),
-                new WorkerTierTarget("agy", "gemini-helium-xhigh"),
-                new WorkerTierTarget("agy", "gemini-4-neon-xhigh"),
+                new WorkerTierTarget("agy"),
+                new WorkerTierTarget("claude"),
             ]),
         new WorkerTierRoute(
             "free",
@@ -469,14 +468,7 @@ public sealed class RuntimeSettingsData
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 
     public static Dictionary<string, ClientTimeoutOverride> CreateDefaultClientTimeoutOverrides() =>
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["lumenflow"] = new ClientTimeoutOverride
-            {
-                RunCmdTimeoutMs = 8_000,
-                WorkerTimeoutMs = 6_000,
-            },
-        };
+        new(StringComparer.OrdinalIgnoreCase);
 
     public RuntimeSettingsData Clone() => new()
     {

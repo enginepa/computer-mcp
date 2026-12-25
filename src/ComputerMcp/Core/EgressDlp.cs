@@ -139,12 +139,6 @@ public static class EgressDlp
 
     public static SafetyCheckResult CheckReadPath(string path, EndpointGroupConfig? group = null)
     {
-        RuntimeSettings settings = RuntimeSettings.Current;
-        if (!settings.EgressDlpEnabled)
-        {
-            return SafetyCheckResult.Ok();
-        }
-
         if (string.IsNullOrWhiteSpace(path))
         {
             return SafetyCheckResult.Deny(SensitiveReadBlockedCode, "读取路径不能为空。", "请提供有效的文件路径。");
@@ -153,7 +147,7 @@ public static class EgressDlp
         string full;
         try
         {
-            full = Path.GetFullPath(path);
+            full = Path.GetFullPath(ExpandTilde(path));
         }
         catch (Exception ex)
         {
@@ -165,7 +159,7 @@ public static class EgressDlp
             ? [full, resolved]
             : [full];
 
-        // Optional per-group read root allowlist
+        // Optional per-group read root allowlist (enforced even when EgressDlpEnabled is false)
         if (group?.AllowedReadRoots is { Count: > 0 })
         {
             foreach (string candidate in candidates)
@@ -176,8 +170,10 @@ public static class EgressDlp
                     if (string.IsNullOrWhiteSpace(rawRoot)) continue;
                     try
                     {
-                        string rootFull = Path.GetFullPath(rawRoot);
-                        if (SafetyGuard.IsSameOrSubPath(candidate, rootFull))
+                        string rootFull = Path.GetFullPath(ExpandTilde(rawRoot.Trim()));
+                        string? rootResolved = SafetyGuard.ResolveRealPath(rootFull);
+                        if (SafetyGuard.IsSameOrSubPath(candidate, rootFull)
+                            || (rootResolved is not null && SafetyGuard.IsSameOrSubPath(candidate, rootResolved)))
                         {
                             underAllowedRoot = true;
                             break;
@@ -197,6 +193,12 @@ public static class EgressDlp
                         "请仅读取当前端点分组 AllowedReadRoots 允许目录下的文件。");
                 }
             }
+        }
+
+        RuntimeSettings settings = RuntimeSettings.Current;
+        if (!settings.EgressDlpEnabled)
+        {
+            return SafetyCheckResult.Ok();
         }
 
         string? userSshDir = null;
@@ -386,28 +388,55 @@ public static class EgressDlp
         return null;
     }
 
+    private static string ExpandTilde(string rawPath)
+    {
+        if (string.IsNullOrEmpty(rawPath) || rawPath[0] != '~') return rawPath;
+        if (rawPath.Length > 1 && rawPath[1] != '/' && rawPath[1] != '\\') return rawPath;
+        try
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrWhiteSpace(home)) return rawPath;
+            return rawPath.Length == 1 ? home : Path.Combine(home, rawPath[2..]);
+        }
+        catch
+        {
+            return rawPath;
+        }
+    }
+
+    private static string TrimTrailingDirSeparators(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return path;
+        string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (trimmed.Length == 0) return path[..1]; // "/" or "\"
+        if (trimmed.Length == 2 && trimmed[1] == ':') return trimmed + Path.DirectorySeparatorChar; // "C:\"
+        return trimmed;
+    }
+
     private static bool TryMatchCustomDenyPath(string candidate, IReadOnlyList<string> denyEntries, out string? matchedRule)
     {
-        string fileName = Path.GetFileName(candidate);
-        string normCandidate = candidate.Replace('\\', '/');
+        string cleanCandidate = TrimTrailingDirSeparators(candidate);
+        string fileName = Path.GetFileName(cleanCandidate);
+        string normCandidate = cleanCandidate.Replace('\\', '/');
 
         foreach (string raw in denyEntries)
         {
             if (string.IsNullOrWhiteSpace(raw)) continue;
             string entry = raw.Trim();
+            string expanded = ExpandTilde(entry);
 
-            if (entry.Contains('*'))
+            if (expanded.Contains('*'))
             {
-                if (entry.Contains('/') || entry.Contains('\\'))
+                if (expanded.Contains('/') || expanded.Contains('\\'))
                 {
-                    string normEntry = entry.Replace('\\', '/');
+                    string normEntry = TrimTrailingDirSeparators(expanded).Replace('\\', '/');
                     if (WorkerPolicySettings.MatchesWildcard(normCandidate, normEntry))
                     {
                         matchedRule = entry;
                         return true;
                     }
                 }
-                else if (WorkerPolicySettings.MatchesWildcard(fileName, entry))
+                else if (WorkerPolicySettings.MatchesWildcard(fileName, expanded))
                 {
                     matchedRule = entry;
                     return true;
@@ -417,8 +446,10 @@ public static class EgressDlp
             {
                 try
                 {
-                    string denyFull = Path.GetFullPath(entry);
-                    if (SafetyGuard.IsSameOrSubPath(candidate, denyFull))
+                    string denyFull = Path.GetFullPath(expanded);
+                    string? denyResolved = SafetyGuard.ResolveRealPath(denyFull);
+                    if (SafetyGuard.IsSameOrSubPath(cleanCandidate, denyFull)
+                        || (denyResolved is not null && SafetyGuard.IsSameOrSubPath(cleanCandidate, denyResolved)))
                     {
                         matchedRule = entry;
                         return true;

@@ -418,8 +418,8 @@ public sealed class McpServer
                 "write_file" => HandleWriteFile(args),
                 "edit_file" => await HandleEditFileAsync(args, sessionId, safetyEnabled, attribution),
                 "list_dir" => HandleListDir(args, group),
-                "grep_code" => await HandleGrepCodeAsync(args),
-                "find_files" => await HandleFindFilesAsync(args),
+                "grep_code" => await HandleGrepCodeAsync(args, group),
+                "find_files" => await HandleFindFilesAsync(args, group),
                 "fs_ops" => await HandleFsOpsAsync(args, sessionId, safetyEnabled, attribution),
                 "dispatch_worker" => await HandleDispatchWorkerAsync(args, sessionId, group, safetyEnabled, attribution),
                 "upstream_tools" => await HandleUpstreamToolsAsync(args),
@@ -1151,7 +1151,7 @@ public sealed class McpServer
         return FileTools.ListDir(path, depth, includeIgnored, maxEntries, group);
     }
 
-    private static async Task<object> HandleGrepCodeAsync(JsonObject args)
+    private static async Task<object> HandleGrepCodeAsync(JsonObject args, EndpointGroupConfig? group = null)
     {
         string path = RequireString(args, "path");
         string? glob = GetString(args, "glob");
@@ -1165,21 +1165,21 @@ public sealed class McpServer
                 .Select(n => n?.GetValue<string>() ?? string.Empty)
                 .Where(s => !string.IsNullOrWhiteSpace(s))
                 .ToList();
-            return await SearchTools.GrepCodeBatchAsync(patterns, path, glob, ignoreCase, maxResults, contextLines);
+            return await SearchTools.GrepCodeBatchAsync(patterns, path, glob, ignoreCase, maxResults, contextLines, group);
         }
 
         string pattern = RequireString(args, "pattern");
-        return await SearchTools.GrepCodeAsync(pattern, path, glob, ignoreCase, maxResults, contextLines);
+        return await SearchTools.GrepCodeAsync(pattern, path, glob, ignoreCase, maxResults, contextLines, group);
     }
 
-    private static async Task<object> HandleFindFilesAsync(JsonObject args)
+    private static async Task<object> HandleFindFilesAsync(JsonObject args, EndpointGroupConfig? group = null)
     {
         string path = RequireString(args, "path");
         string? pattern = GetString(args, "pattern");
         string? extension = GetString(args, "extension");
         int maxResults = GetInt(args, "maxResults", 150);
         bool includeIgnored = GetBool(args, "includeIgnored", false);
-        return await SearchTools.FindFilesAsync(path, pattern, extension, maxResults, includeIgnored);
+        return await SearchTools.FindFilesAsync(path, pattern, extension, maxResults, includeIgnored, group);
     }
 
     private async Task<object> HandleFsOpsAsync(JsonObject args, string sessionId, bool safetyEnabled, CallerAttribution attribution)
@@ -1242,22 +1242,6 @@ public sealed class McpServer
         string? verifyCmd = GetString(args, "verifyCmd") ?? GetString(args, "verify_cmd");
         bool verifyCmdApproved = !safetyEnabled;
         string? consumedApprovalId = null;
-        if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
-        {
-            var cmdCheck = safetyEnabled
-                ? SafetyGuard.CheckCommand(verifyCmd)
-                : SafetyGuard.CheckHardPowerControl(verifyCmd);
-            if (!cmdCheck.Allowed)
-            {
-                throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
-            }
-            if (safetyEnabled)
-            {
-                string effectiveCwd = Path.GetFullPath(workdir);
-                consumedApprovalId = await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
-                verifyCmdApproved = true;
-            }
-        }
         string? tier = GetString(args, "tier");
         string channel = GetString(args, "channel") ?? "auto";
 
@@ -1290,6 +1274,23 @@ public sealed class McpServer
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(verifyCmd) && _approvalQueue is not null)
+        {
+            var cmdCheck = safetyEnabled
+                ? SafetyGuard.CheckCommand(verifyCmd)
+                : SafetyGuard.CheckHardPowerControl(verifyCmd);
+            if (!cmdCheck.Allowed)
+            {
+                throw new UnauthorizedAccessException($"[{cmdCheck.Code}] {cmdCheck.Reason} 建议：{cmdCheck.Alternative}");
+            }
+            if (safetyEnabled)
+            {
+                string effectiveCwd = Path.GetFullPath(workdir);
+                consumedApprovalId = await EnsureHighRiskApprovedAsync("run_cmd", verifyCmd, GetString(args, "confirmToken"), sessionId, effectiveCwd, attribution);
+                verifyCmdApproved = true;
+            }
+        }
+
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
         string? binding = GetString(args, "binding");
@@ -1317,7 +1318,8 @@ public sealed class McpServer
                 workerPolicy: _settings.WorkerPolicy,
                 tier: tier,
                 attribution: attribution,
-                safetyGuardEnabled: safetyEnabled);
+                safetyGuardEnabled: safetyEnabled,
+                sessionId: sessionId);
             if (consumedApprovalId is not null)
             {
                 _approvalQueue?.MarkExecutionCompleted(consumedApprovalId, workerRes);

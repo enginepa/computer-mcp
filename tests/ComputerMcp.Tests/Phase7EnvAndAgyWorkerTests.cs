@@ -742,10 +742,22 @@ public sealed class Phase7EnvAndAgyWorkerTests
         {
             var policy = new WorkerPolicySettings
             {
-                // Disable agy:gemini-helium-high (first in coding) and dsh (third in coding)
+                Tiers =
+                [
+                    new WorkerTierRoute(
+                        "coding",
+                        "coding-test",
+                        [
+                            new WorkerTierTarget("agy", "model-a"),
+                            new WorkerTierTarget("agy", "model-b"),
+                            new WorkerTierTarget("dsh"),
+                            new WorkerTierTarget("opencode"),
+                        ]),
+                ],
+                // Disable agy:model-a (first in coding) and dsh (third in coding)
                 DisabledModels = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
                 {
-                    ["agy"] = ["gemini-helium-high"],
+                    ["agy"] = ["model-a"],
                 },
                 DisabledChannels = ["dsh"],
             };
@@ -770,7 +782,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                 invocationBuilder: (ch, _, m, _) =>
                 {
                     called.Add($"{ch}:{m ?? ""}");
-                    if (ch == "agy" && m == "gemini-4-neon-high")
+                    if (ch == "agy" && m == "model-b")
                         return ("echo HTTP 429 Too Many Requests", new Dictionary<string, string>(), true, null);
                     if (ch == "opencode")
                         return ("echo tier-opencode-ok", new Dictionary<string, string>(), true, null);
@@ -783,7 +795,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Equal("completed", node["status"]!.GetValue<string>());
             Assert.Equal("coding", node["tierUsed"]!.GetValue<string>());
             Assert.Equal("opencode", node["channelUsed"]!.GetValue<string>());
-            Assert.Equal(["agy:gemini-4-neon-high", "opencode:"], called);
+            Assert.Equal(["agy:model-b", "opencode:"], called);
 
             var attempts = node["attempts"]!.AsArray();
             Assert.Equal(4, attempts.Count);

@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (defaults to current ref name, e.g. v1.7.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Package Windows (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish & archive win-x64 (self-contained + framework-dependent)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          foreach ($variant in @('self-contained', 'framework-dependent')) {
+            $sc = if ($variant -eq 'self-contained') { 'true' } else { 'false' }
+            $outDir = "publish/win-x64-$variant"
+            dotnet publish src/ComputerMcp/ComputerMcp.csproj `
+              -f net11.0-windows10.0.19041.0 `
+              -c Release `
+              -r win-x64 `
+              --self-contained $sc `
+              -p:PublishSingleFile=false `
+              -p:DebugType=none `
+              -p:DebugSymbols=false `
+              -o $outDir
+
+            Copy-Item gateway.example.json "$outDir/gateway.example.json" -Force
+            Copy-Item README.md "$outDir/README.md" -Force
+            Copy-Item README.zh-CN.md "$outDir/README.zh-CN.md" -Force
+            Copy-Item LICENSE "$outDir/LICENSE" -Force
+            if (Test-Path extensions/browser-bridge) {
+              Copy-Item extensions/browser-bridge "$outDir/extensions/browser-bridge" -Recurse -Force
+            }
+            if (Test-Path scripts/install.ps1) {
+              New-Item -ItemType Directory -Force -Path "$outDir/scripts" | Out-Null
+              Copy-Item scripts/install.ps1 "$outDir/scripts/install.ps1" -Force
+            }
+
+            $zipPath = "dist/ComputerMcp-$tag-win-x64-$variant.zip"
+            Compress-Archive -Path "$outDir/*" -DestinationPath $zipPath -Force
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.zip
+
+  build-unix-and-android:
+    name: Package Linux, macOS & Android Headless
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish & archive Linux / macOS (self-contained + framework-dependent) and Android (self-contained)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist
+
+          package_tar() {
+            local rid="$1"
+            local variant="$2"
+            local sc="$3"
+            local out_dir="publish/${rid}-${variant}"
+            local stage_name="ComputerMcp-${TAG}-${rid}-${variant}"
+
+            dotnet publish src/ComputerMcp/ComputerMcp.csproj \
+              -f net11.0 \
+              -c Release \
+              -r "$rid" \
+              --self-contained "$sc" \
+              -p:PublishSingleFile=false \
+              -p:DebugType=none \
+              -p:DebugSymbols=false \
+              -o "$out_dir"
+
+            cp gateway.example.json "$out_dir/gateway.example.json"
+            cp README.md "$out_dir/README.md"
+            cp README.zh-CN.md "$out_dir/README.zh-CN.md"
+            cp LICENSE "$out_dir/LICENSE"
+
+            tar -C "$out_dir" -czf "dist/${stage_name}.tar.gz" .
+          }
+
+          for rid in linux-x64 linux-arm64 osx-arm64 osx-x64; do
+            package_tar "$rid" "self-contained" "true"
+            package_tar "$rid" "framework-dependent" "false"
+          done
+
+          # Rooted Android (bionic arm64) requires self-contained directory layout
+          package_tar "linux-bionic-arm64" "self-contained" "true"
+
+      - name: Upload Unix & Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-unix-android
+          path: dist/*.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-unix-and-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+
+          cd all-dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+
+          cat > /tmp/release-notes.md <<EOF
+          ## ComputerMcp ${TAG}
+
+          ### Package Variants / 发行包说明
+          - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
+          - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需 .NET 11 Desktop Runtime）。
+          - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**但未经 macOS 实机测试（Untested on macOS hardware）**。
+          - **\`linux-bionic-arm64\` (Android Root)**：无头 L1 自包含目录包（KernelSU / Magisk 模块与原生 Android GUI 计划在 \`v1.8\` 随包发布）。
+
+          ### Windows Quick Install / Windows 一键安装
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/enginepa/computer-mcp/main/scripts/install.ps1 | iex
+          \`\`\`
+          支持在安装过程中选择 **内置运行时 / 不内置运行时**，以及 **普通用户权限 / 管理员权限 / 纯便携解压**。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "ComputerMcp ${TAG}" --notes-file /tmp/release-notes.md
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * --title "ComputerMcp ${TAG}" --notes-file /tmp/release-notes.md
+          fi
