@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Builds a flashable KernelSU / Magisk / APatch module ZIP from a published
-# linux-bionic-arm64 self-contained ComputerMcp directory.
+# Builds a flashable Android Root module ZIP (Magisk / KernelSU / APatch) from a
+# published linux-bionic-arm64 self-contained ComputerMcp directory.
 #
 # Usage:
-#   ./packaging/android-ksu/build-ksu-module.sh <publish_dir> <output_zip> [version_tag]
+#   ./packaging/android-module/build-android-module.sh <publish_dir> <output_zip> [version_tag]
 
 set -euo pipefail
 
@@ -63,4 +63,4 @@ with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             zf.write(full, rel)
 ' "$WORK_DIR" "$ABS_OUT"
 fi
-echo "Built KernelSU/Magisk module: $ABS_OUT"
+echo "Built Android Root module: $ABS_OUT"

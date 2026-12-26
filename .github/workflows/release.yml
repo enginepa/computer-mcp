@@ -142,12 +142,12 @@ jobs:
             package_tar "$rid" "framework-dependent" "false"
           done
 
-          # Rooted Android (bionic arm64) self-contained directory + flashable KernelSU/Magisk module ZIP
+          # Rooted Android (bionic arm64) self-contained directory + flashable Android Root module ZIP
           package_tar "linux-bionic-arm64" "self-contained" "true"
-          chmod +x packaging/android-ksu/build-ksu-module.sh
-          bash packaging/android-ksu/build-ksu-module.sh \
-            "stage/ComputerMcp-${TAG}-linux-bionic-arm64-self-contained" \
-            "dist/ComputerMcp-${TAG}-android-ksu-arm64.zip" \
+          chmod +x packaging/android-module/build-android-module.sh
+          bash packaging/android-module/build-android-module.sh \
+            "publish/linux-bionic-arm64-self-contained" \
+            "dist/ComputerMcp-${TAG}-android-module-arm64.zip" \
             "${TAG}"
 
       - name: Upload Unix & Android artifacts
@@ -192,8 +192,8 @@ jobs:
           ### Package Variants / 发行包说明
           - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
           - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需同时安装 **.NET 11 Desktop Runtime + ASP.NET Core 11 Runtime**，或直接安装 **.NET 11 SDK**；Linux/macOS 需 ASP.NET Core 11 Runtime）。
-          - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**但未经 macOS 实机测试（Untested on macOS hardware）**。
-          - **\`*-android-ksu-arm64.zip\` (Android Root · KernelSU / Magisk / APatch)**：可直刷模块包，内置原生 Android Root GUI 后端（\`uiautomator\` / \`screencap\` / \`input\`）、Bionic SQLite 自动绑定、\`service.sh\` 守护与 KernelSU WebUI。
+          - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**未经 macOS 实机测试（Untested on macOS hardware）**。
+          - **\`*-android-module-arm64.zip\` (Android Root Module)**：通用 Root 模块刷机包（兼容 Magisk / KernelSU / APatch 等标准模块加载器），内置原生 Android Root GUI 后端（\`uiautomator\` / \`screencap\` / \`input\`）、Bionic SQLite 自动绑定、\`service.sh\` 守护与模块 WebUI，**目前未经真机实测（Untested on real Android hardware）**。
           - **\`*-linux-bionic-arm64-self-contained.tar.gz\`**：Android Root 自包含目录包（供手动部署）。
 
           ### Windows Quick Install / Windows 一键安装
