@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ComputerMcp</AssemblyName>
     <RootNamespace>ComputerMcp</RootNamespace>
-    <Version>1.8.0</Version>
+    <Version>1.8.1</Version>
     <Description>Unified .NET 11 Computer MCP server (Windows L1-L4 + cross-platform net11.0 headless L1) and single-port OAuth 2.1 gateway.</Description>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
   </PropertyGroup>

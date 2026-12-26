@@ -1,6 +1,6 @@
 id=computer_mcp
 name=ComputerMcp Gateway (Root L1 + Android GUI)
-version=v1.8.0
-versionCode=18000
+version=v1.8.1
+versionCode=18001
 author=enginepa
 description=Unified .NET 11 Computer MCP server & OAuth 2.1 gateway with Android Root GUI automation (uiautomator / screencap / input) and Web Push.

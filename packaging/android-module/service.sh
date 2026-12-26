@@ -3,7 +3,8 @@
 
 MODDIR="${0%/*}"
 DATA_ROOT="/data/adb/computer-mcp"
-BIN="$MODDIR/bin/ComputerMcp"
+BIN_DIR="$MODDIR/bin"
+BIN="$BIN_DIR/ComputerMcp"
 CFG="$DATA_ROOT/gateway.json"
 ENV_FILE="$DATA_ROOT/.env.local"
 LOG_FILE="$DATA_ROOT/logs/gateway.log"
@@ -29,6 +30,8 @@ echo $$ > "$LOCK_FILE"
 
 export HOME="$DATA_ROOT"
 export TMPDIR="$DATA_ROOT/tmp"
+export LD_LIBRARY_PATH="$BIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export CLR_OPENSSL_VERSION_OVERRIDE=3
 export DOTNET_EnableDiagnostics=0
 export DOTNET_GCHeapHardLimit=0x10000000
 export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1

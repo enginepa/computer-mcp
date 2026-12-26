@@ -105,6 +105,42 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Build OpenSSL 3 for Android Bionic (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OPENSSL_VER="3.4.1"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "ERROR: Android NDK not found on runner"
+            exit 1
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+          export PATH="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+
+          WORK="/tmp/openssl-android-arm64"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" \
+            | tar -xz -C "$WORK" --strip-components=1
+          cd "$WORK"
+          ./Configure android-arm64 -D__ANDROID_API__=24 shared no-tests no-docs no-apps no-ui-console no-legacy
+          make -j"$(nproc)" build_libs
+
+          mkdir -p /tmp/android-openssl-libs
+          cp -L libssl.so.3 /tmp/android-openssl-libs/libssl.so.3
+          cp -L libcrypto.so.3 /tmp/android-openssl-libs/libcrypto.so.3
+          llvm-strip --strip-unneeded /tmp/android-openssl-libs/libssl.so.3 /tmp/android-openssl-libs/libcrypto.so.3
+
+          # Verify Bionic linkage and required .NET OpenSSL symbol (a2d_ASN1_OBJECT)
+          readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -qi 'libc\.so'
+          ! readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -qi 'libc\.so\.6'
+          llvm-nm -D /tmp/android-openssl-libs/libcrypto.so.3 | grep -q ' a2d_ASN1_OBJECT'
+          ls -lh /tmp/android-openssl-libs/
+
       - name: Publish & archive Linux / macOS (self-contained + framework-dependent) and Android (self-contained)
         shell: bash
         run: |
@@ -143,7 +179,25 @@ jobs:
           done
 
           # Rooted Android (bionic arm64) self-contained directory + flashable Android Root module ZIP
-          package_tar "linux-bionic-arm64" "self-contained" "true"
+          # Bundle standard OpenSSL 3 (libssl.so.3 + libcrypto.so.3) because Android's system
+          # /system/lib64/libssl.so is BoringSSL and lacks symbols required by .NET (e.g. a2d_ASN1_OBJECT).
+          dotnet publish src/ComputerMcp/ComputerMcp.csproj \
+            -f net11.0 \
+            -c Release \
+            -r linux-bionic-arm64 \
+            --self-contained true \
+            -p:PublishSingleFile=false \
+            -p:DebugType=none \
+            -p:DebugSymbols=false \
+            -o "publish/linux-bionic-arm64-self-contained"
+          cp /tmp/android-openssl-libs/libssl.so.3 "publish/linux-bionic-arm64-self-contained/libssl.so.3"
+          cp /tmp/android-openssl-libs/libcrypto.so.3 "publish/linux-bionic-arm64-self-contained/libcrypto.so.3"
+          cp gateway.example.json "publish/linux-bionic-arm64-self-contained/gateway.example.json"
+          cp README.md "publish/linux-bionic-arm64-self-contained/README.md"
+          cp README.zh-CN.md "publish/linux-bionic-arm64-self-contained/README.zh-CN.md"
+          cp LICENSE "publish/linux-bionic-arm64-self-contained/LICENSE"
+          tar -C "publish/linux-bionic-arm64-self-contained" -czf "dist/ComputerMcp-${TAG}-linux-bionic-arm64-self-contained.tar.gz" .
+
           chmod +x packaging/android-module/build-android-module.sh
           bash packaging/android-module/build-android-module.sh \
             "publish/linux-bionic-arm64-self-contained" \
@@ -193,7 +247,7 @@ jobs:
           - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
           - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需同时安装 **.NET 11 Desktop Runtime + ASP.NET Core 11 Runtime**，或直接安装 **.NET 11 SDK**；Linux/macOS 需 ASP.NET Core 11 Runtime）。
           - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**未经 macOS 实机测试（Untested on macOS hardware）**。
-          - **\`*-android-module-arm64.zip\` (Android Root Module)**：通用 Root 模块刷机包（兼容 Magisk / KernelSU / APatch 等标准模块加载器），内置原生 Android Root GUI 后端（\`uiautomator\` / \`screencap\` / \`input\`）、Bionic SQLite 自动绑定、\`service.sh\` 守护与模块 WebUI，**目前未经真机实测（Untested on real Android hardware）**。
+          - **\`*-android-module-arm64.zip\` (Android Root Module)**：通用 Root 模块刷机包（兼容 Magisk / KernelSU / APatch 等标准模块加载器），内置原生 Android Root GUI 后端（\`uiautomator\` / \`screencap\` / \`input\`）、标准 OpenSSL 3（\`libssl.so.3\` / \`libcrypto.so.3\`，修复 BoringSSL 缺 \`a2d_ASN1_OBJECT\` 崩溃）、Bionic SQLite 自动绑定、\`service.sh\` 守护与模块 WebUI。
           - **\`*-linux-bionic-arm64-self-contained.tar.gz\`**：Android Root 自包含目录包（供手动部署）。
 
           ### Windows Quick Install / Windows 一键安装

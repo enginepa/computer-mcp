@@ -20,7 +20,7 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 if [ -f "$MODPATH/bin/ComputerMcp" ]; then
   set_perm "$MODPATH/bin/ComputerMcp" 0 0 0755
 fi
-for so in "$MODPATH"/bin/*.so; do
+for so in "$MODPATH"/bin/*.so*; do
   [ -f "$so" ] && set_perm "$so" 0 0 0644
 done
 
@@ -51,7 +51,7 @@ if [ ! -f "$ENV_FILE" ]; then
   printf 'COMPUTER_MCP_GATEWAY_PASSWORD=%s\n' "$RAND_PW" > "$ENV_FILE"
   chmod 0600 "$ENV_FILE"
   ui_print "- Generated OAuth gateway password in $ENV_FILE"
-  ui_print "  (Open KernelSU WebUI or view .env.local to retrieve it)"
+  ui_print "  (Open module WebUI or view .env.local to retrieve it)"
 else
   ui_print "- Preserved existing credentials: $ENV_FILE"
 fi
