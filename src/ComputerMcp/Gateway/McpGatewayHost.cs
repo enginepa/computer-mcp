@@ -154,7 +154,9 @@ public sealed class McpGatewayHost
 #if WINDOWS_GUI
         var guiServer = new GuiServer(new SnapshotEngine(_strategyCache));
 #else
-        IGuiBackend guiServer = new NullGuiBackend();
+        IGuiBackend guiServer = AndroidRootGuiBackend.IsAvailableOnCurrentHost()
+            ? new AndroidRootGuiBackend()
+            : new NullGuiBackend();
 #endif
         _computerServer = new McpServer(
             jobManager: _jobManager,

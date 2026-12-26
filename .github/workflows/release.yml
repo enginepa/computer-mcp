@@ -142,14 +142,21 @@ jobs:
             package_tar "$rid" "framework-dependent" "false"
           done
 
-          # Rooted Android (bionic arm64) requires self-contained directory layout
+          # Rooted Android (bionic arm64) self-contained directory + flashable KernelSU/Magisk module ZIP
           package_tar "linux-bionic-arm64" "self-contained" "true"
+          chmod +x packaging/android-ksu/build-ksu-module.sh
+          bash packaging/android-ksu/build-ksu-module.sh \
+            "stage/ComputerMcp-${TAG}-linux-bionic-arm64-self-contained" \
+            "dist/ComputerMcp-${TAG}-android-ksu-arm64.zip" \
+            "${TAG}"
 
       - name: Upload Unix & Android artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-unix-android
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   publish-release:
     name: Publish GitHub Release
@@ -186,7 +193,8 @@ jobs:
           - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
           - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需同时安装 **.NET 11 Desktop Runtime + ASP.NET Core 11 Runtime**，或直接安装 **.NET 11 SDK**；Linux/macOS 需 ASP.NET Core 11 Runtime）。
           - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**但未经 macOS 实机测试（Untested on macOS hardware）**。
-          - **\`linux-bionic-arm64\` (Android Root)**：无头 L1 自包含目录包（KernelSU / Magisk 模块与原生 Android GUI 计划在 \`v1.8\` 随包发布）。
+          - **\`*-android-ksu-arm64.zip\` (Android Root · KernelSU / Magisk / APatch)**：可直刷模块包，内置原生 Android Root GUI 后端（\`uiautomator\` / \`screencap\` / \`input\`）、Bionic SQLite 自动绑定、\`service.sh\` 守护与 KernelSU WebUI。
+          - **\`*-linux-bionic-arm64-self-contained.tar.gz\`**：Android Root 自包含目录包（供手动部署）。
 
           ### Windows Quick Install / Windows 一键安装
           \`\`\`powershell

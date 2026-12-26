@@ -147,6 +147,8 @@ public sealed class StateStore : IDisposable
             Directory.CreateDirectory(dir);
         }
 
+        BionicSqliteResolver.EnsureInitialized();
+
         var csb = new SqliteConnectionStringBuilder
         {
             DataSource = _dbPath,

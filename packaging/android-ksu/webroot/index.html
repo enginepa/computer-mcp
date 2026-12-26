@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>ComputerMcp · KernelSU WebUI</title>
+  <style>
+    :root { --bg:#0b1120; --card:#131c2e; --border:#24324a; --text:#e5ecf6; --muted:#8fa1bc; --accent:#38bdf8; --ok:#3fb950; --bad:#f85149; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
+    .wrap { max-width:640px; margin:0 auto; display:grid; gap:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    h1 { margin:0; font-size:18px; }
+    h2 { margin:0 0 10px; font-size:14px; color:var(--muted); font-weight:600; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+    .badge { padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; }
+    .badge.ok { background:rgba(63,185,80,.18); color:var(--ok); }
+    .badge.bad { background:rgba(248,81,73,.18); color:var(--bad); }
+    .btns { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    button { padding:8px 14px; border-radius:8px; border:1px solid var(--border); background:#1d2a42; color:var(--text); font-size:13px; cursor:pointer; }
+    button.primary { background:var(--accent); color:#07131e; border-color:transparent; font-weight:600; }
+    button.danger { background:rgba(248,81,73,.16); color:#ff9b96; border-color:rgba(248,81,73,.4); }
+    .kv { font-size:13px; line-height:1.7; color:var(--muted); }
+    .kv code { color:var(--text); font-family:ui-monospace,monospace; }
+    pre { margin:0; padding:10px; border-radius:8px; background:#070c17; color:#cbd5e1; font-size:11px; line-height:1.45; max-height:260px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+    .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#1e293b; border:1px solid var(--border); padding:8px 14px; border-radius:8px; font-size:12px; display:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <h1>ComputerMcp Gateway</h1>
+        <span id="statusBadge" class="badge">检查中...</span>
+      </div>
+      <div class="kv" id="infoBox" style="margin-top:10px">正在读取服务状态...</div>
+      <div class="btns">
+        <button class="primary" onclick="refreshAll()">刷新状态</button>
+        <button onclick="restartSvc()">重启网关</button>
+        <button onclick="startSvc()">启动</button>
+        <button class="danger" onclick="stopSvc()">停止</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>OAuth 授权密码（.env.local）</h2>
+      <div class="kv">用于远程 MCP 客户端（Gemini / Claude / Cursor）在 <code>/authorize</code> 授权。</div>
+      <div class="btns">
+        <button onclick="copyOAuthPw()">复制授权密码</button>
+        <button class="danger" onclick="regenOAuthPw()">重置随机密码并重启</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom:8px">
+        <h2 style="margin:0">最近日志（gateway.log）</h2>
+        <button onclick="loadLogs()" style="padding:4px 10px;font-size:12px">刷新日志</button>
+      </div>
+      <pre id="logBox">加载中...</pre>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
+  <script>
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.style.display = 'block';
+      setTimeout(() => { t.style.display = 'none'; }, 2400);
+    }
+
+    function ksuExec(cmd) {
+      return new Promise((resolve, reject) => {
+        if (typeof ksu === 'undefined' || typeof ksu.exec !== 'function') {
+          reject(new Error('请在 KernelSU / APatch 管理器 WebUI 中打开'));
+          return;
+        }
+        const cb = 'cb_' + Math.random().toString(36).slice(2);
+        window[cb] = (errno, stdout, stderr) => {
+          delete window[cb];
+          resolve({ errno, stdout: stdout || '', stderr: stderr || '' });
+        };
+        ksu.exec(cmd, '{}', cb);
+      });
+    }
+
+    async function refreshAll() {
+      const badge = document.getElementById('statusBadge');
+      const info = document.getElementById('infoBox');
+      try {
+        const r = await ksuExec(`
+          PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null || true)
+          ALIVE=0
+          RSS=""
+          if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+            ALIVE=1
+            RSS=$(awk '/VmRSS/{print $2" "$3}' /proc/$PID/status 2>/dev/null || true)
+          fi
+          DIS=0
+          [ -f /data/adb/computer-mcp/disabled ] && DIS=1
+          LISTEN=$(grep -o '"listen"[^,]*' /data/adb/computer-mcp/gateway.json 2>/dev/null | head -n1)
+          echo "ALIVE=$ALIVE"
+          echo "PID=$PID"
+          echo "RSS=$RSS"
+          echo "DISABLED=$DIS"
+          echo "LISTEN=$LISTEN"
+        `);
+        const map = {};
+        r.stdout.split('\n').forEach(l => {
+          const i = l.indexOf('=');
+          if (i > 0) map[l.slice(0, i).trim()] = l.slice(i + 1).trim();
+        });
+        const alive = map.ALIVE === '1';
+        badge.textContent = alive ? `运行中 (PID ${map.PID})` : (map.DISABLED === '1' ? '已停止' : '未运行');
+        badge.className = 'badge ' + (alive ? 'ok' : 'bad');
+        info.innerHTML =
+          `内存占用: <code>${map.RSS || 'N/A'}</code><br>` +
+          `配置监听: <code>${map.LISTEN || '127.0.0.1:8090'}</code><br>` +
+          `控制台: <code>http://127.0.0.1:8090/ui</code>`;
+      } catch (e) {
+        badge.textContent = '非 KSU 环境';
+        badge.className = 'badge bad';
+        info.textContent = e.message;
+      }
+      await loadLogs();
+    }
+
+    async function loadLogs() {
+      const box = document.getElementById('logBox');
+      try {
+        const r = await ksuExec('tail -n 60 /data/adb/computer-mcp/logs/gateway.log 2>/dev/null || echo "(暂无日志)"');
+        box.textContent = r.stdout.trim() || '(暂无日志)';
+      } catch (e) {
+        box.textContent = e.message;
+      }
+    }
+
+    async function startSvc() {
+      try {
+        await ksuExec('rm -f /data/adb/computer-mcp/disabled');
+        showToast('已恢复启动，等待守护进程拉起...');
+        setTimeout(refreshAll, 2500);
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function stopSvc() {
+      try {
+        await ksuExec('touch /data/adb/computer-mcp/disabled; PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null); [ -n "$PID" ] && kill "$PID" 2>/dev/null || true');
+        showToast('已停止网关');
+        setTimeout(refreshAll, 1200);
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function restartSvc() {
+      try {
+        await ksuExec('rm -f /data/adb/computer-mcp/disabled; PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null); [ -n "$PID" ] && kill "$PID" 2>/dev/null || true');
+        showToast('正在重启...');
+        setTimeout(refreshAll, 4500);
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function copyOAuthPw() {
+      try {
+        const r = await ksuExec("grep '^COMPUTER_MCP_GATEWAY_PASSWORD=' /data/adb/computer-mcp/.env.local 2>/dev/null | head -n1 | cut -d= -f2-");
+        const pw = r.stdout.trim();
+        if (!pw) { showToast('未找到密码'); return; }
+        if (navigator.clipboard) await navigator.clipboard.writeText(pw);
+        showToast('已复制 OAuth 授权密码');
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function regenOAuthPw() {
+      try {
+        await ksuExec(`
+          PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
+          printf 'COMPUTER_MCP_GATEWAY_PASSWORD=%s\n' "$PW" > /data/adb/computer-mcp/.env.local
+          chmod 0600 /data/adb/computer-mcp/.env.local
+          PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null)
+          [ -n "$PID" ] && kill "$PID" 2>/dev/null || true
+        `);
+        showToast('已生成新密码并重启网关');
+        setTimeout(refreshAll, 4500);
+      } catch (e) { showToast(e.message); }
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

@@ -68,7 +68,9 @@ public sealed class McpServer
 #if WINDOWS_GUI
         _guiBackend = guiServer ?? new GuiServer();
 #else
-        _guiBackend = guiServer ?? new NullGuiBackend();
+        _guiBackend = guiServer ?? (AndroidRootGuiBackend.IsAvailableOnCurrentHost()
+            ? new AndroidRootGuiBackend()
+            : new NullGuiBackend());
 #endif
         _guiToolNames = ExtractGuiToolNames(_guiBackend);
         _upstreams = upstreams ?? new Dictionary<string, IMcpUpstream>(StringComparer.OrdinalIgnoreCase);
