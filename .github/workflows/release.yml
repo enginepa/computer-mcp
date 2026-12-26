@@ -240,18 +240,45 @@ jobs:
             TAG="${{ github.ref_name }}"
           fi
 
+          IS_PRERELEASE=false
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE=true
+          fi
+
           cd all-dist
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            # Stable release gate: exclude experimental targets not yet verified on real hardware.
+            rm -f *-android-module-*.zip *-linux-bionic-*.tar.gz *-osx-*.tar.gz
+          fi
+
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
 
-          cat > /tmp/release-notes.md <<EOF
-          ## ComputerMcp ${TAG}
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            cat > /tmp/release-notes.md <<EOF
+          ## ComputerMcp ${TAG} (Pre-release)
+
+          > **Pre-release / 预发布测试版**：包含尚未完成真机全链路验收的实验性构建（Android Root 模块、Android Bionic 手动包与 macOS 无头构建），仅供测试验证，不代表正式版可用性。
 
           ### Package Variants / 发行包说明
           - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
           - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需同时安装 **.NET 11 Desktop Runtime + ASP.NET Core 11 Runtime**，或直接安装 **.NET 11 SDK**；Linux/macOS 需 ASP.NET Core 11 Runtime）。
-          - **\`osx-arm64\` / \`osx-x64\` (macOS)**：无头 L1 构建已随本次发布提供，**未经 macOS 实机测试（Untested on macOS hardware）**。
-          - **\`*-android-module-arm64.zip\` (Android Root Module)**：通用 Root 模块刷机包（兼容 Magisk / KernelSU / APatch 等标准模块加载器），内置原生 Android Root GUI 后端（\`uiautomator\` / \`screencap\` / \`input\`）、标准 OpenSSL 3（\`libssl.so.3\` / \`libcrypto.so.3\`，修复 BoringSSL 缺 \`a2d_ASN1_OBJECT\` 崩溃）、Bionic SQLite 自动绑定、\`service.sh\` 守护与模块 WebUI。
-          - **\`*-linux-bionic-arm64-self-contained.tar.gz\`**：Android Root 自包含目录包（供手动部署）。
+          - **\`osx-arm64\` / \`osx-x64\` (macOS, Experimental)**：无头 L1 构建，**未经 macOS 实机测试**。
+          - **\`*-android-module-arm64.zip\` (Android Root Module, Experimental)**：通用 Root 模块刷机包（Magisk / KernelSU / APatch），**实验性预发布，待真机验收**。
+          - **\`*-linux-bionic-arm64-self-contained.tar.gz\` (Experimental)**：Android Root 自包含目录包，**实验性预发布，待真机验收**。
+
+          ### Windows Quick Install / Windows 一键安装
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/enginepa/computer-mcp/main/scripts/install.ps1 | iex
+          \`\`\`
+          EOF
+          else
+            cat > /tmp/release-notes.md <<EOF
+          ## ComputerMcp ${TAG}
+
+          ### Package Variants / 发行包说明
+          - **\`*-self-contained.*\`（内置运行时）**：自包含 .NET 11 运行时，解压即用，**无需提前安装 .NET**。
+          - **\`*-framework-dependent.*\`（不内置运行时）**：体积小巧，要求目标机器已安装 **.NET 11 Runtime**（Windows 需同时安装 **.NET 11 Desktop Runtime + ASP.NET Core 11 Runtime**，或直接安装 **.NET 11 SDK**；Linux 需 ASP.NET Core 11 Runtime）。
+          - 正式版仅分发已完成实机验收的平台（Windows \`win-x64\`、Linux \`linux-x64\` / \`linux-arm64\`）；Android Root 模块与 macOS 构建在完成真机验收前仅通过 \`-beta\` / \`-rc\` 预发布通道提供。
 
           ### Windows Quick Install / Windows 一键安装
           \`\`\`powershell
@@ -259,10 +286,16 @@ jobs:
           \`\`\`
           支持在安装过程中选择 **内置运行时 / 不内置运行时**，以及 **普通用户权限 / 管理员权限 / 纯便携解压**。
           EOF
+          fi
+
+          PRERELEASE_FLAG=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "ComputerMcp ${TAG}" --notes-file /tmp/release-notes.md
+            gh release edit "$TAG" --title "ComputerMcp ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_FLAG[@]}"
             gh release upload "$TAG" * --clobber
           else
-            gh release create "$TAG" * --title "ComputerMcp ${TAG}" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" * --title "ComputerMcp ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_FLAG[@]}"
           fi
