@@ -131,14 +131,18 @@ jobs:
           make -j"$(nproc)" build_libs
 
           mkdir -p /tmp/android-openssl-libs
-          cp -L libssl.so.3 /tmp/android-openssl-libs/libssl.so.3
-          cp -L libcrypto.so.3 /tmp/android-openssl-libs/libcrypto.so.3
-          llvm-strip --strip-unneeded /tmp/android-openssl-libs/libssl.so.3 /tmp/android-openssl-libs/libcrypto.so.3
+          SSL_SRC="$( [ -f libssl.so.3 ] && echo libssl.so.3 || echo libssl.so )"
+          CRYPTO_SRC="$( [ -f libcrypto.so.3 ] && echo libcrypto.so.3 || echo libcrypto.so )"
+          cp -L "$SSL_SRC" /tmp/android-openssl-libs/libssl.so.3
+          cp -L "$SSL_SRC" /tmp/android-openssl-libs/libssl.so
+          cp -L "$CRYPTO_SRC" /tmp/android-openssl-libs/libcrypto.so
+          if [ "$CRYPTO_SRC" = "libcrypto.so.3" ]; then cp -L "$CRYPTO_SRC" /tmp/android-openssl-libs/libcrypto.so.3; fi
+          llvm-strip --strip-unneeded /tmp/android-openssl-libs/*.so*
 
           # Verify Bionic linkage and required .NET OpenSSL symbol (a2d_ASN1_OBJECT)
           readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -qi 'libc\.so'
           ! readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -qi 'libc\.so\.6'
-          llvm-nm -D /tmp/android-openssl-libs/libcrypto.so.3 | grep -q ' a2d_ASN1_OBJECT'
+          llvm-nm -D /tmp/android-openssl-libs/libcrypto.so | grep -q ' a2d_ASN1_OBJECT'
           ls -lh /tmp/android-openssl-libs/
 
       - name: Publish & archive Linux / macOS (self-contained + framework-dependent) and Android (self-contained)
@@ -190,8 +194,7 @@ jobs:
             -p:DebugType=none \
             -p:DebugSymbols=false \
             -o "publish/linux-bionic-arm64-self-contained"
-          cp /tmp/android-openssl-libs/libssl.so.3 "publish/linux-bionic-arm64-self-contained/libssl.so.3"
-          cp /tmp/android-openssl-libs/libcrypto.so.3 "publish/linux-bionic-arm64-self-contained/libcrypto.so.3"
+          cp /tmp/android-openssl-libs/*.so* "publish/linux-bionic-arm64-self-contained/"
           cp gateway.example.json "publish/linux-bionic-arm64-self-contained/gateway.example.json"
           cp README.md "publish/linux-bionic-arm64-self-contained/README.md"
           cp README.zh-CN.md "publish/linux-bionic-arm64-self-contained/README.zh-CN.md"
