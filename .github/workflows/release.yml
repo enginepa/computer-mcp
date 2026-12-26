@@ -140,9 +140,9 @@ jobs:
           llvm-strip --strip-unneeded /tmp/android-openssl-libs/*.so*
 
           # Verify Bionic linkage and required .NET OpenSSL symbol (a2d_ASN1_OBJECT)
-          readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -qi 'libc\.so'
-          ! readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -qi 'libc\.so\.6'
-          llvm-nm -D /tmp/android-openssl-libs/libcrypto.so | grep -q ' a2d_ASN1_OBJECT'
+          readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -i 'libc\.so'
+          ! readelf -d /tmp/android-openssl-libs/libssl.so.3 | grep -i 'libc\.so\.6'
+          llvm-nm -D /tmp/android-openssl-libs/libcrypto.so | grep ' a2d_ASN1_OBJECT'
           ls -lh /tmp/android-openssl-libs/
 
       - name: Publish & archive Linux / macOS (self-contained + framework-dependent) and Android (self-contained)
