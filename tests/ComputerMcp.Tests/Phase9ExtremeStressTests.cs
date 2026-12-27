@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+// Copyright (C) 2026 enginepa & ComputerMcp contributors
 
 using System.Diagnostics;
 using System.Drawing;

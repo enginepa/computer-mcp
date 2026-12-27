@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
+// Copyright (C) 2026 enginepa & ComputerMcp contributors
 
 namespace ComputerMcp.Gui;
 
