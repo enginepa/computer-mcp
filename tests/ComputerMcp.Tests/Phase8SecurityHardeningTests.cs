@@ -1,4 +1,4 @@
-// Copyright (C) 2026 enginepa & ComputerMcp contributors
+// Copyright (C) 2026 enginepa
 
 using System.Net;
 using System.Net.Http;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (C) 2026 enginepa & ComputerMcp contributors
+// Copyright (C) 2026 enginepa
 
 using ComputerMcp.Core;
 
