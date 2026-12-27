@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
 
+using ComputerMcp.Core;
+
 namespace ComputerMcp.Gateway;
 
 /// <summary>
@@ -9,7 +11,9 @@ namespace ComputerMcp.Gateway;
 /// </summary>
 internal static class SettingsUiPage
 {
-    public const string Html = """
+    public static readonly string Html = RawHtml.Replace("__CMCP_VERSION__", AppVersion.Current, StringComparison.Ordinal);
+
+    private const string RawHtml = """
         <!doctype html>
         <html lang="zh-CN">
         <head>
@@ -392,7 +396,7 @@ internal static class SettingsUiPage
               <span id="hdrDot" class="brand-dot"></span>
               <h1>
                 <span data-i18n="title">ComputerMcp 控制台</span>
-                <span id="hdrVersion" class="badge">v1.7.1</span>
+                <span id="hdrVersion" class="badge">v__CMCP_VERSION__</span>
                 <span id="hdrIl" class="badge">IL</span>
                 <span id="hdrState" class="badge ok" data-i18n="stateRunning">运行中</span>
               </h1>
@@ -886,6 +890,9 @@ internal static class SettingsUiPage
                     <div class="switch-row"><label for="optEdgeGlow" data-i18n="lblEdgeGlow">边缘呼吸灯（EdgeGlowOverlay）</label><input id="optEdgeGlow" type="checkbox" /></div>
                     <div class="switch-row"><label for="optCoachOverlay" data-i18n="lblCoachOverlay">引导标注浮层（CoachOverlay）</label><input id="optCoachOverlay" type="checkbox" /></div>
                     <div class="switch-row"><label for="optHoldMs" data-i18n="lblHoldMs">默认点击驻留 holdMs (0-500)</label><input id="optHoldMs" type="number" min="0" max="500" style="width:100px" /></div>
+                    <div class="switch-row"><label for="optScreenshotFormat">默认截图格式（桌面 &amp; 移动端）</label><select id="optScreenshotFormat" style="width:100px"><option value="jpeg">JPEG</option><option value="png">PNG</option></select></div>
+                    <div class="switch-row"><label for="optScreenshotMaxWidth">默认截图最大宽 px（0=原尺寸）</label><input id="optScreenshotMaxWidth" type="number" min="0" max="3840" style="width:100px" /></div>
+                    <div class="switch-row"><label for="optScreenshotQuality">JPEG 压缩质量 (30-95)</label><input id="optScreenshotQuality" type="number" min="30" max="95" style="width:100px" /></div>
                   </div>
                   <div class="subbox">
                     <h3 data-i18n="subTimeoutsRules">超时与全局规则文件</h3>
@@ -1561,7 +1568,7 @@ internal static class SettingsUiPage
                 const totals = tok.totals || {};
                 const schema = tok.schemaOverhead || {};
 
-                document.getElementById('hdrVersion').textContent = 'v' + (health.version || '1.7.1');
+                document.getElementById('hdrVersion').textContent = 'v' + (health.version || '__CMCP_VERSION__');
                 const il = document.getElementById('hdrIl');
                 il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
                 il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');
@@ -2400,6 +2407,12 @@ internal static class SettingsUiPage
               document.getElementById('optEdgeGlow').checked = !!curSettings.edgeGlowEnabled;
               document.getElementById('optCoachOverlay').checked = !!curSettings.coachOverlayEnabled;
               document.getElementById('optHoldMs').value = curSettings.defaultClickHoldMs ?? 35;
+              const sfEl = document.getElementById('optScreenshotFormat');
+              if (sfEl) sfEl.value = (curSettings.screenshotFormat || 'jpeg').toLowerCase() === 'png' ? 'png' : 'jpeg';
+              const smwEl = document.getElementById('optScreenshotMaxWidth');
+              if (smwEl) smwEl.value = curSettings.screenshotMaxWidth ?? 960;
+              const sqEl = document.getElementById('optScreenshotQuality');
+              if (sqEl) sqEl.value = curSettings.screenshotQuality ?? 75;
               document.getElementById('optRunCmdTimeout').value = curSettings.defaultRunCmdTimeoutMs ?? 15000;
               document.getElementById('optWorkerTimeout').value = curSettings.defaultWorkerTimeoutMs ?? 12000;
               document.getElementById('optGlobalRuleFiles').value = (curSettings.globalRuleFilenames || ['GEMINI.md', 'AGENTS.md']).join(', ');
@@ -2444,6 +2457,9 @@ internal static class SettingsUiPage
                   edgeGlowEnabled: document.getElementById('optEdgeGlow').checked,
                   coachOverlayEnabled: document.getElementById('optCoachOverlay').checked,
                   defaultClickHoldMs: Number(document.getElementById('optHoldMs').value || 35),
+                  screenshotFormat: document.getElementById('optScreenshotFormat')?.value || 'jpeg',
+                  screenshotMaxWidth: Number(document.getElementById('optScreenshotMaxWidth')?.value ?? 960),
+                  screenshotQuality: Number(document.getElementById('optScreenshotQuality')?.value || 75),
                   defaultRunCmdTimeoutMs: Number(document.getElementById('optRunCmdTimeout').value || 15000),
                   defaultWorkerTimeoutMs: Number(document.getElementById('optWorkerTimeout').value || 12000),
                   globalRuleFilenames: ruleFiles,

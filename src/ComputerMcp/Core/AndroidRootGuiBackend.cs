@@ -32,6 +32,7 @@ internal sealed class ProcessAndroidShellRunner : IAndroidShellRunner
             CreateNoWindow = true,
         };
         foreach (string arg in args) psi.ArgumentList.Add(arg);
+        AndroidRootGuiBackend.StripBundledLdLibraryPath(psi.Environment);
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {fileName}");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -82,6 +83,26 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
 
     public bool IsAvailable => true;
     public string BackendName => "android-root-gui";
+
+    /// <summary>
+    /// Removes this process's AppContext.BaseDirectory from LD_LIBRARY_PATH in child processes
+    /// on Android so bundled OpenSSL 3 libraries do not shadow system BoringSSL / Termux libs.
+    /// </summary>
+    internal static void StripBundledLdLibraryPath(IDictionary<string, string?> env)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        if (!env.TryGetValue("LD_LIBRARY_PATH", out string? raw) || string.IsNullOrWhiteSpace(raw)) return;
+        string selfDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+        var kept = raw.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(p =>
+            {
+                try { return !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(p)), selfDir, StringComparison.Ordinal); }
+                catch { return true; }
+            })
+            .ToArray();
+        if (kept.Length == 0) env.Remove("LD_LIBRARY_PATH");
+        else env["LD_LIBRARY_PATH"] = string.Join(':', kept);
+    }
 
     [DllImport("libc", EntryPoint = "geteuid", SetLastError = false)]
     private static extern uint GetEuidUnix();
@@ -139,7 +160,7 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
                 "mouse_scroll" => OkText(idNode, await MouseScrollAsync(args)),
                 "type_text" => OkText(idNode, await TypeTextAsync(args)),
                 "key_press" => OkText(idNode, await KeyPressAsync(args)),
-                "take_screenshot" => await TakeScreenshotAsync(idNode),
+                "take_screenshot" => await TakeScreenshotAsync(idNode, args),
                 "list_windows" => OkText(idNode, await ListWindowsAsync()),
                 "focus_window" => OkText(idNode, await FocusWindowAsync(args)),
                 "run_steps" => OkText(idNode, await RunStepsAsync(args)),
@@ -446,14 +467,21 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
         };
     }
 
-    private async Task<JsonObject> TakeScreenshotAsync(JsonNode idNode)
+    private async Task<JsonObject> TakeScreenshotAsync(JsonNode idNode, JsonObject args)
     {
         var res = await _runner.RunAsync("screencap", ["-p"], timeoutMs: 10000, captureBytes: true);
         if (res.ExitCode != 0 || res.RawStdout is null || res.RawStdout.Length < 8)
         {
             throw new InvalidOperationException($"screencap failed (exit={res.ExitCode}): {res.Stderr}");
         }
+        string requestedFormat = (args["format"]?.GetValue<string>() ?? RuntimeSettings.Current.ScreenshotFormat)
+            .Trim().ToLowerInvariant();
+        int requestedMaxWidth = GetInt(args, "maxWidth", RuntimeSettings.Current.ScreenshotMaxWidth);
+        int requestedQuality = Math.Clamp(GetInt(args, "quality", RuntimeSettings.Current.ScreenshotQuality), 30, 95);
         string b64 = Convert.ToBase64String(res.RawStdout);
+        string note = requestedFormat == "jpeg" || requestedFormat == "jpg" || requestedMaxWidth > 0
+            ? $"[Android screencap] {res.RawStdout.Length} bytes ({_screenW}x{_screenH}) format=png (requested={requestedFormat}, maxWidth={requestedMaxWidth}, quality={requestedQuality}; native JPEG/resize encoder not yet bundled on Android)"
+            : $"[Android screencap] {res.RawStdout.Length} bytes ({_screenW}x{_screenH}) format=png";
         return Ok(idNode, new JsonObject
         {
             ["content"] = new JsonArray
@@ -467,7 +495,7 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
                 new JsonObject
                 {
                     ["type"] = "text",
-                    ["text"] = $"[Android screencap] {res.RawStdout.Length} bytes ({_screenW}x{_screenH})",
+                    ["text"] = note,
                 },
             },
         });
@@ -485,7 +513,7 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
                 if (line.Contains("realActivity=", StringComparison.Ordinal))
                 {
                     int idx = line.IndexOf("realActivity=", StringComparison.Ordinal);
-                    string seg = line[(idx + "realActivity=".Length)..].Trim();
+                    string seg = line[(idx + "realActivity=".Length)..].Trim().TrimStart('{');
                     int sp = seg.IndexOfAny([' ', '}']);
                     string act = sp > 0 ? seg[..sp] : seg;
                     if (!string.IsNullOrWhiteSpace(act) && !apps.Contains(act, StringComparer.Ordinal))
@@ -512,12 +540,29 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
             if (r.ExitCode != 0) throw new InvalidOperationException($"am start failed: {r.Stderr} {r.Stdout}".Trim());
             return JsonSerializer.Serialize(new { ok = true, launched = target, method = "am_start" });
         }
-        else
+
+        // Prefer `cmd package resolve-activity --brief` + `am start -n` over `monkey`
+        // (avoids ENOEXEC / shell-wrapper issues on Android 17 and launches faster).
+        var resolveRes = await _runner.RunAsync("cmd", ["package", "resolve-activity", "--brief", target], timeoutMs: 5000);
+        if (resolveRes.ExitCode == 0)
         {
-            var r = await _runner.RunAsync("monkey", ["-p", target, "-c", "android.intent.category.LAUNCHER", "1"], timeoutMs: 8000);
-            if (r.ExitCode != 0) throw new InvalidOperationException($"monkey launch failed: {r.Stderr} {r.Stdout}".Trim());
-            return JsonSerializer.Serialize(new { ok = true, launched = target, method = "monkey_launcher" });
+            string? component = resolveRes.Stdout
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .LastOrDefault(l => l.Contains('/') && !l.StartsWith("priority=", StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrWhiteSpace(component))
+            {
+                var startRes = await _runner.RunAsync("am", ["start", "-n", component], timeoutMs: 8000);
+                if (startRes.ExitCode == 0)
+                {
+                    return JsonSerializer.Serialize(new { ok = true, launched = component, method = "resolve_am_start" });
+                }
+            }
         }
+
+        // Fallback: invoke monkey through /system/bin/sh because /system/bin/monkey is a shell script
+        var rMonkey = await _runner.RunAsync("/system/bin/sh", ["/system/bin/monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1"], timeoutMs: 8000);
+        if (rMonkey.ExitCode != 0) throw new InvalidOperationException($"App launch failed: {rMonkey.Stderr} {rMonkey.Stdout}".Trim());
+        return JsonSerializer.Serialize(new { ok = true, launched = target, method = "monkey_launcher" });
     }
 
     private async Task<string> RunStepsAsync(JsonObject args)
@@ -568,6 +613,13 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
         if (res.ExitCode == 0)
         {
             var m = FocusAppRegex.Match(res.Stdout);
+            if (m.Success) return m.Groups[1].Value;
+        }
+        // Android 15+/17 often omits mCurrentFocus from `dumpsys window windows`
+        var fallback = await _runner.RunAsync("dumpsys", ["window"], timeoutMs: 5000);
+        if (fallback.ExitCode == 0)
+        {
+            var m = FocusAppRegex.Match(fallback.Stdout);
             if (m.Success) return m.Groups[1].Value;
         }
         return string.Empty;
@@ -658,7 +710,13 @@ public sealed class AndroidRootGuiBackend : IGuiBackend
             }, "text"),
         ToolDef("key_press", "Send an Android keyevent (Enter, Back, Home, Recents, VolumeUp, Power, or KEYCODE_*).",
             new JsonObject { ["key"] = new JsonObject { ["type"] = "string" } }, "key"),
-        ToolDef("take_screenshot", "Capture Android screen PNG via screencap -p.", new JsonObject()),
+        ToolDef("take_screenshot", "Capture Android screen image (honors format/maxWidth/quality settings; falls back to PNG if no JPEG/resize encoder is available).",
+            new JsonObject
+            {
+                ["format"] = new JsonObject { ["type"] = "string" },
+                ["maxWidth"] = new JsonObject { ["type"] = "integer" },
+                ["quality"] = new JsonObject { ["type"] = "integer" },
+            }),
         ToolDef("list_windows", "List current focused Android activity and recent app tasks.", new JsonObject()),
         ToolDef("focus_window", "Launch or focus an Android app by package name or component (pkg/.Activity).",
             new JsonObject { ["package"] = new JsonObject { ["type"] = "string" } }),

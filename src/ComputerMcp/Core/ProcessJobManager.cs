@@ -642,6 +642,7 @@ public sealed class ProcessJobManager
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         psi.Environment["LANG"] = "C.UTF-8";
         psi.Environment["NO_COLOR"] = "1";
+        AndroidRootGuiBackend.StripBundledLdLibraryPath(psi.Environment);
 
         EgressDlp.StripSensitiveEnvVars(psi.Environment, (IEnumerable<string>?)extraEnv?.Keys);
 

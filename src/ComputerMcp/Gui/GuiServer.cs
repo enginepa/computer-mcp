@@ -210,7 +210,7 @@ public sealed class GuiServer : IGuiBackend
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "computer-mcp", version = "1.7.1" },
+                    serverInfo = new { name = "computer-mcp", version = AppVersion.Current },
                 }) : null;
             }
 
@@ -562,11 +562,12 @@ public sealed class GuiServer : IGuiBackend
         }
 
         int? explicitMaxWidth = GetIntNullable(args, "maxWidth");
+        int configuredMaxWidth = RuntimeSettings.Current.ScreenshotMaxWidth;
         int effectiveMaxWidth = explicitMaxWidth ?? captureMode switch
         {
             "around_element" or "region" => 0,
-            "window" => 1280,
-            _ => 960,
+            "window" => configuredMaxWidth > 0 ? Math.Max(configuredMaxWidth, 1280) : 0,
+            _ => configuredMaxWidth,
         };
 
         var cap = ScreenCapture.Capture(
@@ -577,8 +578,8 @@ public sealed class GuiServer : IGuiBackend
             width: width,
             height: height,
             maxWidth: effectiveMaxWidth,
-            format: GetString(args, "format") ?? "jpeg",
-            quality: GetInt(args, "quality", 75),
+            format: GetString(args, "format") ?? RuntimeSettings.Current.ScreenshotFormat,
+            quality: GetInt(args, "quality", RuntimeSettings.Current.ScreenshotQuality),
             includeCursor: GetBool(args, "includeCursor", true),
             savePath: GetString(args, "savePath"),
             region: region,

@@ -9,9 +9,9 @@ set -euo pipefail
 
 PUBLISH_DIR="${1:?publish_dir required}"
 OUTPUT_ZIP="${2:?output_zip required}"
-VERSION_TAG="${3:-v1.8.0}"
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_VER="$(sed -n 's/^version=//p' "$SCRIPT_DIR/module.prop" | head -n1)"
+VERSION_TAG="${3:-${DEFAULT_VER:-v1.8.1}}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 

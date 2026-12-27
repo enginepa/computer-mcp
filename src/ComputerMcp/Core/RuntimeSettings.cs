@@ -453,6 +453,9 @@ public sealed class RuntimeSettingsData
     public bool EdgeGlowEnabled { get; set; } = true;
     public bool CoachOverlayEnabled { get; set; } = true;
     public int DefaultClickHoldMs { get; set; } = 35;
+    public string ScreenshotFormat { get; set; } = "jpeg";
+    public int ScreenshotQuality { get; set; } = 75;
+    public int ScreenshotMaxWidth { get; set; } = 960;
     public int DefaultRunCmdTimeoutMs { get; set; } = 15_000;
     public int DefaultWorkerTimeoutMs { get; set; } = 12_000;
     public int ApprovalSyncWaitMs { get; set; } = ApprovalQueue.DefaultWaitTimeoutMs;
@@ -485,6 +488,9 @@ public sealed class RuntimeSettingsData
         EdgeGlowEnabled = EdgeGlowEnabled,
         CoachOverlayEnabled = CoachOverlayEnabled,
         DefaultClickHoldMs = DefaultClickHoldMs,
+        ScreenshotFormat = ScreenshotFormat,
+        ScreenshotQuality = ScreenshotQuality,
+        ScreenshotMaxWidth = ScreenshotMaxWidth,
         DefaultRunCmdTimeoutMs = DefaultRunCmdTimeoutMs,
         DefaultWorkerTimeoutMs = DefaultWorkerTimeoutMs,
         ApprovalSyncWaitMs = ApprovalSyncWaitMs,
@@ -522,6 +528,9 @@ public sealed class RuntimeSettingsPatch
     public bool? EdgeGlowEnabled { get; set; }
     public bool? CoachOverlayEnabled { get; set; }
     public int? DefaultClickHoldMs { get; set; }
+    public string? ScreenshotFormat { get; set; }
+    public int? ScreenshotQuality { get; set; }
+    public int? ScreenshotMaxWidth { get; set; }
     public int? DefaultRunCmdTimeoutMs { get; set; }
     public int? DefaultWorkerTimeoutMs { get; set; }
     public int? ApprovalSyncWaitMs { get; set; }
@@ -653,6 +662,21 @@ public sealed class RuntimeSettings
     public int DefaultClickHoldMs
     {
         get { lock (_gate) return _data.DefaultClickHoldMs; }
+    }
+
+    public string ScreenshotFormat
+    {
+        get { lock (_gate) return _data.ScreenshotFormat; }
+    }
+
+    public int ScreenshotQuality
+    {
+        get { lock (_gate) return _data.ScreenshotQuality; }
+    }
+
+    public int ScreenshotMaxWidth
+    {
+        get { lock (_gate) return _data.ScreenshotMaxWidth; }
     }
 
     public int DefaultRunCmdTimeoutMs
@@ -825,6 +849,23 @@ public sealed class RuntimeSettings
                 next.DefaultClickHoldMs = Math.Clamp(patch.DefaultClickHoldMs.Value, 0, 500);
             }
 
+            if (!string.IsNullOrWhiteSpace(patch.ScreenshotFormat))
+            {
+                string fmt = patch.ScreenshotFormat.Trim().ToLowerInvariant();
+                next.ScreenshotFormat = fmt is "png" ? "png" : "jpeg";
+            }
+
+            if (patch.ScreenshotQuality.HasValue)
+            {
+                next.ScreenshotQuality = Math.Clamp(patch.ScreenshotQuality.Value, 30, 95);
+            }
+
+            if (patch.ScreenshotMaxWidth.HasValue)
+            {
+                int mw = patch.ScreenshotMaxWidth.Value;
+                next.ScreenshotMaxWidth = mw <= 0 ? 0 : Math.Clamp(mw, 320, 3840);
+            }
+
             if (patch.DefaultRunCmdTimeoutMs.HasValue)
             {
                 next.DefaultRunCmdTimeoutMs = Math.Clamp(patch.DefaultRunCmdTimeoutMs.Value, 1_000, 300_000);
@@ -957,6 +998,9 @@ public sealed class RuntimeSettings
             EdgeGlowEnabled = data.EdgeGlowEnabled,
             CoachOverlayEnabled = data.CoachOverlayEnabled,
             DefaultClickHoldMs = Math.Clamp(data.DefaultClickHoldMs, 0, 500),
+            ScreenshotFormat = string.Equals(data.ScreenshotFormat?.Trim(), "png", StringComparison.OrdinalIgnoreCase) ? "png" : "jpeg",
+            ScreenshotQuality = data.ScreenshotQuality <= 0 ? 75 : Math.Clamp(data.ScreenshotQuality, 30, 95),
+            ScreenshotMaxWidth = data.ScreenshotMaxWidth <= 0 ? 0 : Math.Clamp(data.ScreenshotMaxWidth, 320, 3840),
             DefaultRunCmdTimeoutMs = data.DefaultRunCmdTimeoutMs <= 0 ? 15_000 : Math.Clamp(data.DefaultRunCmdTimeoutMs, 1_000, 300_000),
             DefaultWorkerTimeoutMs = data.DefaultWorkerTimeoutMs <= 0 ? 12_000 : Math.Clamp(data.DefaultWorkerTimeoutMs, 1_000, 300_000),
             ApprovalSyncWaitMs = data.ApprovalSyncWaitMs < 0 ? ApprovalQueue.DefaultWaitTimeoutMs : Math.Clamp(data.ApprovalSyncWaitMs, 0, 60_000),

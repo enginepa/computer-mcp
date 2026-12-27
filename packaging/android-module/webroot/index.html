@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
   <title>ComputerMcp · KernelSU WebUI</title>
   <style>
-    :root { --bg:#0b1120; --card:#131c2e; --border:#24324a; --text:#e5ecf6; --muted:#8fa1bc; --accent:#38bdf8; --ok:#3fb950; --bad:#f85149; }
+    :root { --bg:#0b1120; --card:#131c2e; --border:#24324a; --text:#e5ecf6; --muted:#8fa1bc; --accent:#38bdf8; --ok:#3fb950; --bad:#f85149; --warn:#d29922; }
     * { box-sizing:border-box; }
     body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
     .wrap { max-width:640px; margin:0 auto; display:grid; gap:14px; }
@@ -16,14 +16,16 @@
     .badge { padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; }
     .badge.ok { background:rgba(63,185,80,.18); color:var(--ok); }
     .badge.bad { background:rgba(248,81,73,.18); color:var(--bad); }
+    .badge.warn { background:rgba(210,153,34,.18); color:var(--warn); }
     .btns { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
     button { padding:8px 14px; border-radius:8px; border:1px solid var(--border); background:#1d2a42; color:var(--text); font-size:13px; cursor:pointer; }
     button.primary { background:var(--accent); color:#07131e; border-color:transparent; font-weight:600; }
     button.danger { background:rgba(248,81,73,.16); color:#ff9b96; border-color:rgba(248,81,73,.4); }
     .kv { font-size:13px; line-height:1.7; color:var(--muted); }
-    .kv code { color:var(--text); font-family:ui-monospace,monospace; }
+    .kv code { color:var(--text); font-family:ui-monospace,monospace; word-break:break-all; }
+    .pw-box { margin-top:10px; padding:8px 10px; border-radius:8px; background:#070c17; font-family:ui-monospace,monospace; font-size:13px; color:var(--accent); display:none; word-break:break-all; user-select:all; }
     pre { margin:0; padding:10px; border-radius:8px; background:#070c17; color:#cbd5e1; font-size:11px; line-height:1.45; max-height:260px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
-    .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#1e293b; border:1px solid var(--border); padding:8px 14px; border-radius:8px; font-size:12px; display:none; }
+    .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#1e293b; border:1px solid var(--border); padding:8px 14px; border-radius:8px; font-size:12px; display:none; max-width:90vw; text-align:center; }
   </style>
 </head>
 <body>
@@ -45,8 +47,10 @@
     <div class="card">
       <h2>OAuth 授权密码（.env.local）</h2>
       <div class="kv">用于远程 MCP 客户端（Gemini / Claude / Cursor）在 <code>/authorize</code> 授权。</div>
+      <div id="pwBox" class="pw-box"></div>
       <div class="btns">
         <button onclick="copyOAuthPw()">复制授权密码</button>
+        <button onclick="toggleOAuthPw()">显示/隐藏</button>
         <button class="danger" onclick="regenOAuthPw()">重置随机密码并重启</button>
       </div>
     </div>
@@ -62,11 +66,14 @@
   <div id="toast" class="toast"></div>
 
   <script>
+    let pwVisible = false;
+
     function showToast(msg) {
       const t = document.getElementById('toast');
       t.textContent = msg;
       t.style.display = 'block';
-      setTimeout(() => { t.style.display = 'none'; }, 2400);
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => { t.style.display = 'none'; }, 2400);
     }
 
     function ksuExec(cmd) {
@@ -84,26 +91,79 @@
       });
     }
 
+    function copyTextFallback(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (_) {}
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    const HELPER_SH = `
+      DATA_ROOT=/data/adb/computer-mcp
+      MODDIR=/data/adb/modules/computer_mcp
+      is_proc_match() {
+        [ -n "$1" ] || return 1
+        [ -r "/proc/$1/cmdline" ] || return 1
+        _cmd=$(tr '\\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1
+        case "$_cmd" in *"$2"*) return 0 ;; *) return 1 ;; esac
+      }
+      ensure_watchdog() {
+        WPID=$(cat "$DATA_ROOT/service.lock" 2>/dev/null || true)
+        if ! is_proc_match "$WPID" "computer_mcp/service.sh"; then
+          if command -v setsid >/dev/null 2>&1; then
+            setsid sh "$MODDIR/service.sh" </dev/null >/dev/null 2>&1 &
+          else
+            sh "$MODDIR/service.sh" </dev/null >/dev/null 2>&1 &
+          fi
+        fi
+      }
+    `;
+
     async function refreshAll() {
       const badge = document.getElementById('statusBadge');
       const info = document.getElementById('infoBox');
       try {
         const r = await ksuExec(`
-          PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null || true)
+          ${HELPER_SH}
+          PID=$(cat "$DATA_ROOT/gateway.pid" 2>/dev/null || true)
+          WPID=$(cat "$DATA_ROOT/service.lock" 2>/dev/null || true)
           ALIVE=0
+          WD_ALIVE=0
           RSS=""
-          if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+          if is_proc_match "$PID" "ComputerMcp"; then
             ALIVE=1
-            RSS=$(awk '/VmRSS/{print $2" "$3}' /proc/$PID/status 2>/dev/null || true)
+            RSS=$(awk '/VmRSS/{print $2" "$3}' "/proc/$PID/status" 2>/dev/null || true)
+          fi
+          if is_proc_match "$WPID" "computer_mcp/service.sh"; then
+            WD_ALIVE=1
           fi
           DIS=0
-          [ -f /data/adb/computer-mcp/disabled ] && DIS=1
-          LISTEN=$(grep -o '"listen"[^,]*' /data/adb/computer-mcp/gateway.json 2>/dev/null | head -n1)
+          [ -f "$DATA_ROOT/disabled" ] && DIS=1
+          LISTEN=$(sed -n 's/.*"listen"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$DATA_ROOT/gateway.json" 2>/dev/null | head -n1)
+          [ -z "$LISTEN" ] && LISTEN="127.0.0.1:8090"
+          PORT="\${LISTEN##*:}"
+          case "$PORT" in ''|*[!0-9]*) PORT="8090" ;; esac
+          VER=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+          HEALTH=""
+          if [ "$ALIVE" = "1" ] && command -v curl >/dev/null 2>&1; then
+            HEALTH=$(curl -fsS --max-time 1 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
+          fi
           echo "ALIVE=$ALIVE"
+          echo "WD_ALIVE=$WD_ALIVE"
           echo "PID=$PID"
           echo "RSS=$RSS"
           echo "DISABLED=$DIS"
           echo "LISTEN=$LISTEN"
+          echo "PORT=$PORT"
+          echo "VER=$VER"
+          echo "HEALTH=$HEALTH"
         `);
         const map = {};
         r.stdout.split('\n').forEach(l => {
@@ -111,12 +171,23 @@
           if (i > 0) map[l.slice(0, i).trim()] = l.slice(i + 1).trim();
         });
         const alive = map.ALIVE === '1';
-        badge.textContent = alive ? `运行中 (PID ${map.PID})` : (map.DISABLED === '1' ? '已停止' : '未运行');
-        badge.className = 'badge ' + (alive ? 'ok' : 'bad');
+        const wdAlive = map.WD_ALIVE === '1';
+        if (alive) {
+          badge.textContent = `运行中 (PID ${map.PID})`;
+          badge.className = 'badge ok';
+        } else if (map.DISABLED === '1') {
+          badge.textContent = '已停止';
+          badge.className = 'badge warn';
+        } else {
+          badge.textContent = wdAlive ? '启动中 / 异常' : '未运行';
+          badge.className = 'badge bad';
+        }
+        const port = map.PORT || '8090';
         info.innerHTML =
-          `内存占用: <code>${map.RSS || 'N/A'}</code><br>` +
+          `模块版本: <code>${map.VER || 'unknown'}</code> | 守护进程: <code>${wdAlive ? '在线' : '未运行'}</code><br>` +
+          `内存占用: <code>${map.RSS || 'N/A'}</code> | 健康检查: <code>${map.HEALTH || 'N/A'}</code><br>` +
           `配置监听: <code>${map.LISTEN || '127.0.0.1:8090'}</code><br>` +
-          `控制台: <code>http://127.0.0.1:8090/ui</code>`;
+          `控制台: <code>http://127.0.0.1:${port}/ui</code>`;
       } catch (e) {
         badge.textContent = '非 KSU 环境';
         badge.className = 'badge bad';
@@ -137,47 +208,104 @@
 
     async function startSvc() {
       try {
-        await ksuExec('rm -f /data/adb/computer-mcp/disabled');
-        showToast('已恢复启动，等待守护进程拉起...');
-        setTimeout(refreshAll, 2500);
+        await ksuExec(`
+          ${HELPER_SH}
+          rm -f "$DATA_ROOT/disabled"
+          ensure_watchdog
+        `);
+        showToast('已启动守护进程，正在拉起网关...');
+        setTimeout(refreshAll, 3000);
       } catch (e) { showToast(e.message); }
     }
 
     async function stopSvc() {
       try {
-        await ksuExec('touch /data/adb/computer-mcp/disabled; PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null); [ -n "$PID" ] && kill "$PID" 2>/dev/null || true');
+        await ksuExec(`
+          ${HELPER_SH}
+          touch "$DATA_ROOT/disabled"
+          PID=$(cat "$DATA_ROOT/gateway.pid" 2>/dev/null || true)
+          if is_proc_match "$PID" "ComputerMcp"; then kill "$PID" 2>/dev/null || true; fi
+          rm -f "$DATA_ROOT/gateway.pid"
+        `);
         showToast('已停止网关');
-        setTimeout(refreshAll, 1200);
+        setTimeout(refreshAll, 1500);
       } catch (e) { showToast(e.message); }
     }
 
     async function restartSvc() {
       try {
-        await ksuExec('rm -f /data/adb/computer-mcp/disabled; PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null); [ -n "$PID" ] && kill "$PID" 2>/dev/null || true');
+        await ksuExec(`
+          ${HELPER_SH}
+          rm -f "$DATA_ROOT/disabled"
+          PID=$(cat "$DATA_ROOT/gateway.pid" 2>/dev/null || true)
+          if is_proc_match "$PID" "ComputerMcp"; then kill "$PID" 2>/dev/null || true; fi
+          ensure_watchdog
+        `);
         showToast('正在重启...');
         setTimeout(refreshAll, 4500);
       } catch (e) { showToast(e.message); }
     }
 
+    async function readOAuthPw() {
+      const r = await ksuExec("grep '^COMPUTER_MCP_GATEWAY_PASSWORD=' /data/adb/computer-mcp/.env.local 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '\\r'");
+      return r.stdout.trim();
+    }
+
     async function copyOAuthPw() {
       try {
-        const r = await ksuExec("grep '^COMPUTER_MCP_GATEWAY_PASSWORD=' /data/adb/computer-mcp/.env.local 2>/dev/null | head -n1 | cut -d= -f2-");
-        const pw = r.stdout.trim();
+        const pw = await readOAuthPw();
         if (!pw) { showToast('未找到密码'); return; }
-        if (navigator.clipboard) await navigator.clipboard.writeText(pw);
-        showToast('已复制 OAuth 授权密码');
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(pw); copied = true; } catch (_) {}
+        }
+        if (!copied) copied = copyTextFallback(pw);
+        if (copied) {
+          showToast('已复制 OAuth 授权密码');
+        } else {
+          const box = document.getElementById('pwBox');
+          box.textContent = pw;
+          box.style.display = 'block';
+          pwVisible = true;
+          showToast('剪贴板受限，已显示在上方供长按复制');
+        }
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function toggleOAuthPw() {
+      const box = document.getElementById('pwBox');
+      if (pwVisible) {
+        box.style.display = 'none';
+        box.textContent = '';
+        pwVisible = false;
+        return;
+      }
+      try {
+        const pw = await readOAuthPw();
+        if (!pw) { showToast('未找到密码'); return; }
+        box.textContent = pw;
+        box.style.display = 'block';
+        pwVisible = true;
       } catch (e) { showToast(e.message); }
     }
 
     async function regenOAuthPw() {
       try {
         await ksuExec(`
+          ${HELPER_SH}
           PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
-          printf 'COMPUTER_MCP_GATEWAY_PASSWORD=%s\n' "$PW" > /data/adb/computer-mcp/.env.local
-          chmod 0600 /data/adb/computer-mcp/.env.local
-          PID=$(cat /data/adb/computer-mcp/gateway.pid 2>/dev/null)
-          [ -n "$PID" ] && kill "$PID" 2>/dev/null || true
+          [ -z "$PW" ] && PW="cmcp_$(date +%s)"
+          printf 'COMPUTER_MCP_GATEWAY_PASSWORD=%s\\n' "$PW" > "$DATA_ROOT/.env.local"
+          chmod 0600 "$DATA_ROOT/.env.local"
+          rm -f "$DATA_ROOT/disabled"
+          PID=$(cat "$DATA_ROOT/gateway.pid" 2>/dev/null || true)
+          if is_proc_match "$PID" "ComputerMcp"; then kill "$PID" 2>/dev/null || true; fi
+          ensure_watchdog
         `);
+        if (pwVisible) {
+          const box = document.getElementById('pwBox');
+          box.textContent = await readOAuthPw();
+        }
         showToast('已生成新密码并重启网关');
         setTimeout(refreshAll, 4500);
       } catch (e) { showToast(e.message); }
