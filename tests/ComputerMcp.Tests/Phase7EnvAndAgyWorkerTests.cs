@@ -307,7 +307,6 @@ public sealed class Phase7EnvAndAgyWorkerTests
                         ["taskSpec"] = "background smoke task",
                         ["allowedPaths"] = new JsonArray("README.md"),
                         ["channel"] = "claude",
-                        ["binding"] = "bg-lease-check",
                         ["background"] = true,
                     },
                 },
@@ -331,7 +330,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
 
             Assert.False(string.IsNullOrWhiteSpace(jobId1));
             Assert.True(File.Exists(specFile1));
-            Assert.Equal("bg-lease-check", payload["binding"]!["alias"]!.GetValue<string>());
+            Assert.Equal(jobId1, payload["binding"]!["alias"]!.GetValue<string>());
             Assert.NotNull(payload["stdoutTail"]);
             Assert.NotNull(payload["stderrTail"]);
             Assert.False(string.IsNullOrWhiteSpace(payload["note"]!.GetValue<string>()));
@@ -352,7 +351,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                         ["taskSpec"] = "concurrent background call reusing same alias",
                         ["allowedPaths"] = new JsonArray("README.md"),
                         ["channel"] = "claude",
-                        ["binding"] = "bg-lease-check",
+                        ["fromJobId"] = jobId1,
                         ["background"] = true,
                     },
                 },
@@ -360,7 +359,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.NotNull(respConflict);
             Assert.True(respConflict!["result"]?["isError"]?.GetValue<bool>() == true);
             string conflictText = respConflict["result"]!["content"]![0]!["text"]!.GetValue<string>();
-            Assert.Contains("正在执行中", conflictText);
+            Assert.Contains("ERR_WORKER_JOB_BUSY", conflictText);
 
             // Killing the first background job must release the binding lease so a subsequent call succeeds
             jobManager.KillJob(jobId1);
@@ -389,7 +388,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                         ["taskSpec"] = "second background call after first exited",
                         ["allowedPaths"] = new JsonArray("README.md"),
                         ["channel"] = "claude",
-                        ["binding"] = "bg-lease-check",
+                        ["fromJobId"] = jobId1,
                         ["background"] = true,
                     },
                 },
@@ -468,7 +467,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                 jobManager: jobMgr,
                 model: "gemini-helium-high",
                 resumeSessionId: null,
-                binding: "bg-alias",
+                binding: null,
                 bindingStore: store,
                 bindingSettings: null,
                 verifyCmdApproved: false,
@@ -482,14 +481,14 @@ public sealed class Phase7EnvAndAgyWorkerTests
             jobId = node["jobId"]!.GetValue<string>();
             Assert.False(string.IsNullOrWhiteSpace(jobId));
             Assert.False(string.IsNullOrWhiteSpace(node["specFile"]!.GetValue<string>()));
-            Assert.Equal("bg-alias", node["binding"]!["alias"]!.GetValue<string>());
+            Assert.Equal(jobId, node["binding"]!["alias"]!.GetValue<string>());
             Assert.NotNull(node["stdoutTail"]);
             Assert.NotNull(node["stderrTail"]);
             Assert.Contains("job_ctl", node["note"]!.GetValue<string>());
             Assert.True(sw.ElapsedMilliseconds < 5000, $"Expected fast background return, took {sw.ElapsedMilliseconds}ms");
 
             // Binding lease must stay held while background job is running, then release after kill/exit
-            Assert.False(store.TryAcquire("bg-alias", out IDisposable? blockedLease));
+            Assert.False(store.TryAcquire(jobId, out IDisposable? blockedLease));
             Assert.Null(blockedLease);
 
             jobMgr.KillJob(jobId);
@@ -498,7 +497,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             while (DateTimeOffset.UtcNow < releaseDeadline)
             {
                 _ = jobMgr.GetJobStatus(jobId);
-                if (store.TryAcquire("bg-alias", out nextLease))
+                if (store.TryAcquire(jobId, out nextLease))
                 {
                     break;
                 }
@@ -1069,7 +1068,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                 jobManager: jobMgr,
                 model: "gemini-helium-high",
                 resumeSessionId: null,
-                binding: "bg-agy-reuse",
+                binding: null,
                 bindingStore: store,
                 bindingSettings: null,
                 verifyCmdApproved: false,
@@ -1082,11 +1081,11 @@ public sealed class Phase7EnvAndAgyWorkerTests
 
             JsonObject node1 = System.Text.Json.JsonSerializer.SerializeToNode(res1)!.AsObject();
             Assert.Equal("running", node1["status"]!.GetValue<string>());
-            Assert.Equal("cold_start", node1["binding"]!["status"]!.GetValue<string>());
+            Assert.Equal("new", node1["binding"]!["status"]!.GetValue<string>());
             string jobId1 = node1["jobId"]!.GetValue<string>();
 
             // Lease must be held while job1 is running
-            Assert.False(store.TryAcquire("bg-agy-reuse", out _));
+            Assert.False(store.TryAcquire(jobId1, out _));
 
             // Wait for job1 to finish and verify job_ctl status exposes persisted binding summary
             JsonObject? status1 = null;
@@ -1110,7 +1109,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             // Verify disk persistence
             Assert.True(File.Exists(storePath));
             var reloadedStore = new WorkerBindingStore(storePath);
-            WorkerBindingEntry? persistedEntry = reloadedStore.Get("bg-agy-reuse");
+            WorkerBindingEntry? persistedEntry = reloadedStore.Get(jobId1);
             Assert.NotNull(persistedEntry);
             Assert.Equal("conv-bg-1001", persistedEntry!.SessionId);
             Assert.Equal(1, persistedEntry.DispatchCount);
@@ -1126,7 +1125,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
                 jobManager: jobMgr,
                 model: "gemini-helium-high",
                 resumeSessionId: null,
-                binding: "bg-agy-reuse",
+                binding: jobId1,
                 bindingStore: store,
                 bindingSettings: null,
                 verifyCmdApproved: false,
@@ -1167,7 +1166,7 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Equal(3900L, status2["binding"]!["lastCacheReadTokens"]!.GetValue<long>());
 
             // Lease must be released after job2 completes
-            Assert.True(store.TryAcquire("bg-agy-reuse", out IDisposable? finalLease));
+            Assert.True(store.TryAcquire(jobId1, out IDisposable? finalLease));
             finalLease?.Dispose();
         }
         finally
@@ -1268,6 +1267,146 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Equal(25, custom.WorkerBindings.IdleTtlMinutes);
             Assert.Equal(90_000, custom.WorkerBindings.MaxInputTokens);
             Assert.Equal(10, custom.WorkerBindings.MaxDispatches);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DispatchWorker_FromJobId_AutoPersistsReusesAndFallsBackCleanly()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-fromjob-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string storePath = Path.Combine(tempDir, "worker-bindings.json");
+        var store = new WorkerBindingStore(storePath);
+        var jobManager = new ProcessJobManager();
+
+        try
+        {
+            var seenResumeIds = new List<string?>();
+            (string Command, Dictionary<string, string> Env, bool Available, string? SkipReason) FakeAgy(
+                string channel, string specFile, string? model, string? resumeId)
+            {
+                seenResumeIds.Add(resumeId);
+                string convId = string.IsNullOrWhiteSpace(resumeId) ? "conv-round-1" : resumeId;
+                string script = Path.Combine(tempDir, $"fake-agy-{seenResumeIds.Count}.cmd");
+                File.WriteAllText(script, "@echo off\r\necho {\"conversation_id\":\"" + convId + "\",\"status\":\"SUCCESS\",\"usage\":{\"input_tokens\":1200,\"cache_read_tokens\":800}}\r\n");
+                return ($"\"{script}\"", new Dictionary<string, string>(), true, null);
+            }
+
+            // Round 1: no fromJobId -> auto-persists under returned jobId
+            object r1 = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "round 1",
+                allowedPaths: [],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: 15_000,
+                jobManager: jobManager,
+                model: null,
+                resumeSessionId: null,
+                binding: null,
+                bindingStore: store,
+                bindingSettings: new WorkerBindingSettings { IdleTtlMinutes = 45 },
+                verifyCmdApproved: false,
+                background: false,
+                invocationBuilder: FakeAgy);
+
+            using var doc1 = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(r1));
+            string job1 = doc1.RootElement.GetProperty("jobId").GetString()!;
+            Assert.False(string.IsNullOrWhiteSpace(job1));
+            Assert.Equal("new", doc1.RootElement.GetProperty("sessionStatus").GetString());
+            Assert.NotNull(store.Get(job1));
+
+            // Round 2: pass job1 as fromJobId -> reuses conv-round-1
+            object r2 = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "round 2",
+                allowedPaths: [],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: 15_000,
+                jobManager: jobManager,
+                model: null,
+                resumeSessionId: null,
+                binding: job1,
+                bindingStore: store,
+                bindingSettings: new WorkerBindingSettings { IdleTtlMinutes = 45 },
+                verifyCmdApproved: false,
+                background: false,
+                invocationBuilder: FakeAgy);
+
+            using var doc2 = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(r2));
+            Assert.Equal("reused", doc2.RootElement.GetProperty("sessionStatus").GetString());
+            Assert.Equal("conv-round-1", seenResumeIds[1]);
+
+            // Round 3: unknown fromJobId -> fresh_fallback (not_found), never throws
+            object r3 = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "round 3",
+                allowedPaths: [],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: 15_000,
+                jobManager: jobManager,
+                model: null,
+                resumeSessionId: null,
+                binding: "job-missing-9999",
+                bindingStore: store,
+                bindingSettings: new WorkerBindingSettings { IdleTtlMinutes = 45 },
+                verifyCmdApproved: false,
+                background: false,
+                invocationBuilder: FakeAgy);
+
+            using var doc3 = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(r3));
+            Assert.Equal("fresh_fallback", doc3.RootElement.GetProperty("sessionStatus").GetString());
+            Assert.Equal("not_found", doc3.RootElement.GetProperty("fallbackReason").GetString());
+            Assert.Null(seenResumeIds[2]);
+
+            // In-flight lease blocks concurrent continuation
+            Assert.True(store.TryAcquire(job1, out IDisposable? held));
+            try
+            {
+                var busyEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    WorkerTools.DispatchWorkerCoreAsync(
+                        workdir: tempDir,
+                        taskSpec: "concurrent",
+                        allowedPaths: [],
+                        verifyCmd: null,
+                        channel: "agy",
+                        timeoutMs: 15_000,
+                        jobManager: jobManager,
+                        model: null,
+                        resumeSessionId: null,
+                        binding: job1,
+                        bindingStore: store,
+                        bindingSettings: new WorkerBindingSettings { IdleTtlMinutes = 45 },
+                        verifyCmdApproved: false,
+                        background: false,
+                        invocationBuilder: FakeAgy));
+                Assert.Contains("ERR_WORKER_JOB_BUSY", busyEx.Message);
+            }
+            finally
+            {
+                held?.Dispose();
+            }
+
+            // Public MCP tool schema exposes fromJobId and omits binding
+            var server = new McpServer(jobManager: jobManager, workerBindings: store);
+            JsonObject? listResp = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 1,
+                ["method"] = "tools/list",
+            });
+            JsonObject dispatchTool = listResp!["result"]!["tools"]!.AsArray()
+                .OfType<JsonObject>()
+                .Single(t => t["name"]?.GetValue<string>() == "dispatch_worker");
+            JsonObject props = dispatchTool["inputSchema"]!["properties"]!.AsObject();
+            Assert.True(props.ContainsKey("fromJobId"));
+            Assert.False(props.ContainsKey("binding"));
         }
         finally
         {

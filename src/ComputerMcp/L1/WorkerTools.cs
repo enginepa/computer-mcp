@@ -178,15 +178,16 @@ public static class WorkerTools
             candidates = channelOrder.Select(ch => (Channel: ch, Model: model)).ToList();
         }
 
-        WorkerBindingStore? activeStore = normalizedBinding is not null
-            ? (bindingStore ?? new WorkerBindingStore(WorkerBindingStore.ResolveDefaultPersistPath()))
-            : null;
+        WorkerBindingStore? activeStore = bindingStore
+            ?? (WorkerBindingStore.ResolveDefaultPersistPath() is string defaultPath
+                ? new WorkerBindingStore(defaultPath)
+                : null);
         IDisposable? bindingLease = null;
         if (normalizedBinding is not null && activeStore is not null)
         {
             if (!activeStore.TryAcquire(normalizedBinding, out bindingLease))
             {
-                throw new InvalidOperationException($"Worker 绑定 '{normalizedBinding}' 正在执行中，禁止并发复用同一会话；请等待当前任务结束或使用不同 binding 别名。");
+                throw new InvalidOperationException($"[ERR_WORKER_JOB_BUSY] 上一单 '{normalizedBinding}' 仍在执行中，禁止并发续接同一会话；请等待当前任务完成，或去掉 fromJobId 新开任务。");
             }
         }
 
@@ -306,10 +307,21 @@ public static class WorkerTools
             // If started in background or still running after timeoutMs, immediately return background handle so caller can track via job_ctl
             if (run.Status == "running" && run.JobId is not null)
             {
-                object? initialBindingSummary = normalizedBinding is null ? null : new
+                IDisposable? currentJobLease = null;
+                if (activeStore is not null && !string.Equals(run.JobId, normalizedBinding, StringComparison.OrdinalIgnoreCase))
                 {
-                    alias = normalizedBinding,
-                    status = bindingDecision?.Status ?? "running",
+                    activeStore.TryAcquire(run.JobId, out currentJobLease);
+                }
+                IDisposable? combinedLease = CombineLeases(bindingLease, currentJobLease);
+
+                var (bgSessionStatus, bgFallbackReason) = ClassifySessionStatus(normalizedBinding, bindingDecision, retriedFreshAfterResumeFailure: false);
+                object? initialBindingSummary = activeStore is null ? null : new
+                {
+                    jobId = run.JobId,
+                    fromJobId = normalizedBinding,
+                    alias = run.JobId,
+                    status = bgSessionStatus,
+                    fallbackReason = bgFallbackReason,
                     rotatedReason = bindingDecision?.RotatedReason,
                     persisted = false,
                     state = "running",
@@ -331,7 +343,7 @@ public static class WorkerTools
                     bindingDecision,
                     effectiveResumeId,
                     resumeSessionId,
-                    bindingLease);
+                    combinedLease);
                 specOwnershipTransferred = true;
                 bindingLeaseOwnershipTransferred = true;
                 return new
@@ -340,13 +352,16 @@ public static class WorkerTools
                     tierUsed = resolvedTier?.Name,
                     channelUsed = ch,
                     jobId = run.JobId,
+                    fromJobId = normalizedBinding,
+                    sessionStatus = bgSessionStatus,
+                    fallbackReason = bgFallbackReason,
                     specFile,
                     binding = initialBindingSummary,
                     stdoutTail = run.Stdout,
                     stderrTail = run.Stderr,
                     note = background
-                        ? "Worker 已在后台启动，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。"
-                        : "Worker 已转入后台执行，请使用 job_ctl 轮询状态，完成后再执行 git status 与验收。",
+                        ? "Worker 已在后台启动，请使用 job_ctl 轮询状态；完成后可将此 jobId 传入 fromJobId 续接上下文。"
+                        : "Worker 已转入后台执行，请使用 job_ctl 轮询状态；完成后可将此 jobId 传入 fromJobId 续接上下文。",
                 };
             }
 
@@ -484,14 +499,16 @@ public static class WorkerTools
             ? TryParseAgyJsonOutput(finalRun.Stdout)
             : null;
 
+        string currentJobId = !string.IsNullOrWhiteSpace(finalRun.JobId)
+            ? finalRun.JobId!
+            : $"job-w-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() % 100000}-{Random.Shared.Next(100, 999)}";
+        var (syncSessionStatus, syncFallbackReason) = ClassifySessionStatus(normalizedBinding, bindingDecision, retriedFreshAfterResumeFailure);
+
         object? bindingSummary = null;
-        if (normalizedBinding is not null && activeStore is not null)
+        if (activeStore is not null)
         {
             if (string.Equals(channelUsed, "agy", StringComparison.OrdinalIgnoreCase))
             {
-                string finalStatus = retriedFreshAfterResumeFailure
-                    ? "rotated_resume_failed"
-                    : (bindingDecision?.Status ?? "cold_start");
                 string? finalRotatedReason = retriedFreshAfterResumeFailure
                     ? "上次 --resume 失败，已自动丢弃旧会话并冷启重跑。"
                     : bindingDecision?.RotatedReason;
@@ -501,18 +518,22 @@ public static class WorkerTools
                     bool wasReused = !retriedFreshAfterResumeFailure &&
                                      string.Equals(bindingDecision?.Status, "reused", StringComparison.Ordinal);
                     WorkerBindingEntry saved = activeStore.RecordSuccess(
-                        normalizedBinding,
+                        currentJobId,
                         "agy",
                         ResolveAgyModel(modelUsed),
                         fullWorkDir,
                         agyMeta.ConversationId!,
                         agyMeta.Usage?.InputTokens,
                         agyMeta.Usage?.CacheReadTokens,
-                        wasReused);
+                        wasReused,
+                        previousDispatchCount: bindingDecision?.PreviousDispatchCount);
                     bindingSummary = new
                     {
+                        jobId = saved.Alias,
+                        fromJobId = normalizedBinding,
                         alias = saved.Alias,
-                        status = finalStatus,
+                        status = syncSessionStatus,
+                        fallbackReason = syncFallbackReason,
                         rotatedReason = finalRotatedReason,
                         sessionId = saved.SessionId,
                         dispatchCount = saved.DispatchCount,
@@ -520,24 +541,30 @@ public static class WorkerTools
                         lastCacheReadTokens = saved.LastCacheReadTokens,
                     };
                 }
-                else
+                else if (normalizedBinding is not null)
                 {
                     bindingSummary = new
                     {
-                        alias = normalizedBinding,
-                        status = finalStatus,
+                        jobId = currentJobId,
+                        fromJobId = normalizedBinding,
+                        alias = currentJobId,
+                        status = syncSessionStatus,
+                        fallbackReason = syncFallbackReason,
                         rotatedReason = finalRotatedReason,
                         persisted = false,
                     };
                 }
             }
-            else
+            else if (normalizedBinding is not null)
             {
                 bindingSummary = new
                 {
-                    alias = normalizedBinding,
-                    status = "unsupported_channel",
-                    note = $"通道 '{channelUsed}' 暂不支持持久对话绑定，本次已降级为无状态执行（当前仅 agy 支持）。",
+                    jobId = currentJobId,
+                    fromJobId = normalizedBinding,
+                    alias = currentJobId,
+                    status = "fresh_fallback",
+                    fallbackReason = "unsupported_channel",
+                    note = $"通道 '{channelUsed}' 暂不支持会话续接，已自动新开无状态任务（当前仅 agy 支持）。",
                 };
             }
         }
@@ -545,6 +572,10 @@ public static class WorkerTools
         return new
         {
             status = finalRun.ExitCode == 0 ? "completed" : "failed",
+            jobId = currentJobId,
+            fromJobId = normalizedBinding,
+            sessionStatus = syncSessionStatus,
+            fallbackReason = syncFallbackReason,
             tierUsed = resolvedTier?.Name,
             channelUsed,
             exitCode = finalRun.ExitCode,
@@ -640,14 +671,14 @@ public static class WorkerTools
             {
                 TryDeleteTempSpecFile(specFile);
 
-                if (normalizedBinding is null || activeStore is null)
+                if (activeStore is null)
                 {
                     return;
                 }
 
+                var (finalStatus, finalFallbackReason) = ClassifySessionStatus(normalizedBinding, bindingDecision, retriedFreshAfterResumeFailure: false);
                 if (string.Equals(channel, "agy", StringComparison.OrdinalIgnoreCase))
                 {
-                    string finalStatus = bindingDecision?.Status ?? "cold_start";
                     string? finalRotatedReason = bindingDecision?.RotatedReason;
                     AgyRunMetadata? agyMeta = TryParseAgyJsonOutput(completion.Stdout);
                     bool hitRateLimit = RateLimitRegex.IsMatch(completion.Stdout) || RateLimitRegex.IsMatch(completion.Stderr);
@@ -659,19 +690,23 @@ public static class WorkerTools
                     {
                         bool wasReused = string.Equals(bindingDecision?.Status, "reused", StringComparison.Ordinal);
                         WorkerBindingEntry saved = activeStore.RecordSuccess(
-                            normalizedBinding,
+                            jobId,
                             "agy",
                             ResolveAgyModel(candidateModel),
                             fullWorkDir,
                             agyMeta.ConversationId!,
                             agyMeta.Usage?.InputTokens,
                             agyMeta.Usage?.CacheReadTokens,
-                            wasReused);
+                            wasReused,
+                            previousDispatchCount: bindingDecision?.PreviousDispatchCount);
 
                         jobManager.SetJobBindingSummary(jobId, new
                         {
+                            jobId = saved.Alias,
+                            fromJobId = normalizedBinding,
                             alias = saved.Alias,
                             status = finalStatus,
+                            fallbackReason = finalFallbackReason,
                             rotatedReason = finalRotatedReason,
                             persisted = true,
                             state = "persisted",
@@ -684,7 +719,8 @@ public static class WorkerTools
                     else
                     {
                         bool invalidated = false;
-                        if (completion.Status != JobStatus.Killed &&
+                        if (normalizedBinding is not null &&
+                            completion.Status != JobStatus.Killed &&
                             completion.ExitCode != 0 &&
                             !hitRateLimit &&
                             !string.IsNullOrWhiteSpace(effectiveResumeId) &&
@@ -704,8 +740,11 @@ public static class WorkerTools
 
                         jobManager.SetJobBindingSummary(jobId, new
                         {
-                            alias = normalizedBinding,
+                            jobId,
+                            fromJobId = normalizedBinding,
+                            alias = jobId,
                             status = finalStatus,
+                            fallbackReason = finalFallbackReason,
                             rotatedReason = finalRotatedReason,
                             persisted = false,
                             state = invalidated ? "invalidated" : "not_persisted",
@@ -714,15 +753,18 @@ public static class WorkerTools
                         });
                     }
                 }
-                else
+                else if (normalizedBinding is not null)
                 {
                     jobManager.SetJobBindingSummary(jobId, new
                     {
-                        alias = normalizedBinding,
-                        status = "unsupported_channel",
+                        jobId,
+                        fromJobId = normalizedBinding,
+                        alias = jobId,
+                        status = "fresh_fallback",
+                        fallbackReason = "unsupported_channel",
                         persisted = false,
                         state = "unsupported_channel",
-                        note = $"通道 '{channel}' 暂不支持持久对话绑定，本次已降级为无状态执行（当前仅 agy 支持）。",
+                        note = $"通道 '{channel}' 暂不支持会话续接，本次已自动新开无状态任务（当前仅 agy 支持）。",
                     });
                 }
             }
@@ -934,6 +976,53 @@ public static class WorkerTools
     internal static bool LooksLikeResumeSessionError(string? stdout, string? stderr) =>
         (!string.IsNullOrEmpty(stdout) && ResumeSessionErrorRegex.IsMatch(stdout)) ||
         (!string.IsNullOrEmpty(stderr) && ResumeSessionErrorRegex.IsMatch(stderr));
+
+    internal static (string Status, string? FallbackReason) ClassifySessionStatus(
+        string? fromJobId,
+        WorkerBindingDecision? decision,
+        bool retriedFreshAfterResumeFailure)
+    {
+        if (string.IsNullOrWhiteSpace(fromJobId))
+        {
+            return ("new", null);
+        }
+        if (retriedFreshAfterResumeFailure)
+        {
+            return ("fresh_fallback", "resume_failed");
+        }
+        if (decision is null)
+        {
+            return ("fresh_fallback", "not_found");
+        }
+        return decision.Status switch
+        {
+            "reused" => ("reused", null),
+            "cold_start" => ("fresh_fallback", "not_found"),
+            "rotated_idle_ttl" => ("fresh_fallback", "expired"),
+            "rotated_drift" => ("fresh_fallback", "workdir_or_model_changed"),
+            "rotated_token_budget" => ("fresh_fallback", "token_budget"),
+            "rotated_max_dispatches" => ("fresh_fallback", "max_dispatches"),
+            _ => ("fresh_fallback", decision.Status),
+        };
+    }
+
+    private static IDisposable? CombineLeases(IDisposable? first, IDisposable? second)
+    {
+        if (first is null) return second;
+        if (second is null) return first;
+        return new CompositeLease(first, second);
+    }
+
+    private sealed class CompositeLease(IDisposable first, IDisposable second) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { first.Dispose(); } catch { }
+            try { second.Dispose(); } catch { }
+        }
+    }
 
     public static List<string> ParseGitStatusPaths(string gitStatusOutput)
     {

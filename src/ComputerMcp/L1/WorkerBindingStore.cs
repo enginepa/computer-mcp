@@ -189,7 +189,8 @@ public sealed class WorkerBindingStore
         long? inputTokens,
         long? cacheReadTokens,
         bool wasReused,
-        DateTimeOffset? nowUtc = null)
+        DateTimeOffset? nowUtc = null,
+        int? previousDispatchCount = null)
     {
         string key = NormalizeAndValidateAlias(alias);
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
@@ -198,9 +199,16 @@ public sealed class WorkerBindingStore
         lock (_gate)
         {
             int nextCount = 1;
-            if (wasReused && _entries.TryGetValue(key, out WorkerBindingEntry? existing))
+            if (wasReused)
             {
-                nextCount = existing.DispatchCount + 1;
+                if (previousDispatchCount.HasValue && previousDispatchCount.Value > 0)
+                {
+                    nextCount = previousDispatchCount.Value + 1;
+                }
+                else if (_entries.TryGetValue(key, out WorkerBindingEntry? existing))
+                {
+                    nextCount = existing.DispatchCount + 1;
+                }
             }
 
             var updated = new WorkerBindingEntry
@@ -218,8 +226,22 @@ public sealed class WorkerBindingStore
             };
 
             _entries[key] = updated;
+            PruneOldestUnsafe(maxEntries: 200);
             SaveToDiskUnsafe();
             return updated.Clone();
+        }
+    }
+
+    private void PruneOldestUnsafe(int maxEntries)
+    {
+        if (_entries.Count <= maxEntries) return;
+        foreach (string staleKey in _entries.Values
+            .OrderByDescending(e => e.LastUsedAtUtc)
+            .Skip(maxEntries)
+            .Select(e => e.Alias)
+            .ToList())
+        {
+            _entries.Remove(staleKey);
         }
     }
 

@@ -267,7 +267,7 @@ public sealed class McpServer
         ["grep_code"] = ["pattern", "patterns", "path", "glob", "ignoreCase", "maxResults", "contextLines"],
         ["find_files"] = ["path", "pattern", "extension", "maxResults", "includeIgnored"],
         ["fs_ops"] = ["action", "path", "destination", "recursive", "confirmToken"],
-        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "tier", "channel", "model", "resumeSessionId", "binding", "timeoutMs", "background", "confirmToken"],
+        ["dispatch_worker"] = ["workdir", "taskSpec", "task_spec", "allowedPaths", "allowed_paths", "verifyCmd", "verify_cmd", "tier", "channel", "model", "resumeSessionId", "fromJobId", "from_job_id", "timeoutMs", "background", "confirmToken"],
         ["upstream_tools"] = ["route", "filter", "includeSchema"],
         ["upstream_call"] = ["route", "tool", "arguments"],
     };
@@ -1295,7 +1295,7 @@ public sealed class McpServer
 
         string? model = GetString(args, "model");
         string? resumeSessionId = GetString(args, "resumeSessionId");
-        string? binding = GetString(args, "binding");
+        string? fromJobId = GetString(args, "fromJobId") ?? GetString(args, "from_job_id");
         int defaultWorkerTimeout = _settings.DefaultWorkerTimeoutMs > 0 ? _settings.DefaultWorkerTimeoutMs : WorkerTools.DefaultTimeoutMs;
         int timeoutMs = ResolveEffectiveSyncTimeoutMs(args, sessionId, defaultWorkerTimeout, isWorker: true);
         bool background = GetBool(args, "background", false);
@@ -1312,7 +1312,7 @@ public sealed class McpServer
                 _jobManager,
                 model,
                 resumeSessionId,
-                binding,
+                fromJobId,
                 _workerBindings,
                 _settings.WorkerBindings,
                 verifyCmdApproved,
@@ -1886,7 +1886,7 @@ public sealed class McpServer
         new
         {
             name = "dispatch_worker",
-            description = "CLI worker (tier; fixed binding reuses agy).",
+            description = "CLI worker (tier; pass fromJobId to resume agy).",
             annotations = Annot(false, true, false),
             inputSchema = new
             {
@@ -1902,7 +1902,7 @@ public sealed class McpServer
                     channel = new { type = "string", @enum = new[] { "auto", "agy", "dsh", "opencode", "claude" } },
                     model = new { type = "string" },
                     resumeSessionId = new { type = "string" },
-                    binding = new { type = "string" },
+                    fromJobId = new { type = "string" },
                     timeoutMs = new { type = "integer" },
                     background = new { type = "boolean" },
                     confirmToken = new { type = "string" },
