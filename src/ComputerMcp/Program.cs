@@ -117,7 +117,7 @@ public static class Program
             getTokenSummary: () => host.TokenMetrics.GetQuickSummary(),
             onExitRequested: () => cts.Cancel());
 
-        host.Notifier.SetToastHandler((title, text) => tray.ShowBalloonTip(title, text));
+        host.Notifier.SetToastHandler((title, text, clickUrl) => tray.ShowBalloonTip(title, text, clickUrl: clickUrl));
 
         Console.CancelKeyPress += (_, e) =>
         {
@@ -133,7 +133,7 @@ public static class Program
         }
         finally
         {
-            host.Notifier.SetToastHandler(null);
+            host.Notifier.SetToastHandler((Action<string, string, string?>?)null);
         }
 
         cts.Cancel();

@@ -123,7 +123,8 @@ public sealed class McpGatewayHost
             isPausedProvider: () => _settings.Paused);
         _approvalQueue.OnCreated += req =>
         {
-            string link = $"{_config.ExternalUrl.TrimEnd('/')}/ui/approve/{req.Id}?sig={req.Signature}";
+            string approvePath = $"/ui/approve/{req.Id}?sig={req.Signature}";
+            string link = $"{_config.ExternalUrl.TrimEnd('/')}{approvePath}";
             string preview = Core.AuditLogger.RedactSensitiveText(req.Target.Length > 240 ? req.Target[..240] + "..." : req.Target);
             string? sourceLine = JobNotifier.FormatSourceLine(req.Attribution);
             string? workerLine = JobNotifier.FormatWorkerLine(req.Attribution);
@@ -136,11 +137,15 @@ public sealed class McpGatewayHost
             sb.AppendLine();
             sb.AppendLine("点此审批（5分钟有效）:");
             sb.Append(link);
-            _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", sb.ToString(), eventName: "approval_required"));
+            var notifyVars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["clickPath"] = approvePath,
+                ["approveUrl"] = link,
+            };
+            _ = Task.Run(() => _jobNotifier.SendAsync("ComputerMcp 待审批", sb.ToString(), eventName: "approval_required", vars: notifyVars));
             if (_webPush.SubscriptionCount > 0)
             {
                 string pushBody = $"{req.RiskLabel} · {req.Tool}\n{preview}";
-                string approvePath = $"/ui/approve/{req.Id}?sig={req.Signature}";
                 _ = Task.Run(() => _webPush.BroadcastAsync(
                     "ComputerMcp 待审批",
                     pushBody,
@@ -2589,10 +2594,10 @@ public sealed class McpGatewayHost
         static string Esc(string s) => System.Net.WebUtility.HtmlEncode(s);
         string buttons = (id is not null && sig is not null && status == ApprovalStatus.Pending)
             ? $"""
-              <form method="post" action="/ui/approve/{Esc(id)}" style="display:flex;gap:12px;margin-top:20px;">
+              <form method="post" action="/ui/approve/{Esc(id)}" style="display:flex;flex-wrap:nowrap;gap:12px;margin-top:20px;">
                 <input type="hidden" name="sig" value="{Esc(sig)}" />
-                <button type="submit" name="decision" value="approve" style="flex:1;padding:14px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-size:16px;font-weight:600;">允许执行</button>
-                <button type="submit" name="decision" value="deny" style="flex:1;padding:14px;border:0;border-radius:10px;background:#dc2626;color:#fff;font-size:16px;font-weight:600;">拒绝</button>
+                <button type="submit" name="decision" value="approve" style="flex:1;padding:14px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-size:16px;font-weight:600;white-space:nowrap;cursor:pointer;">允许执行</button>
+                <button type="submit" name="decision" value="deny" style="flex:1;padding:14px;border:0;border-radius:10px;background:#dc2626;color:#fff;font-size:16px;font-weight:600;white-space:nowrap;cursor:pointer;">拒绝</button>
               </form>
               """
             : string.Empty;
@@ -2603,7 +2608,7 @@ public sealed class McpGatewayHost
             <style>body{margin:0;padding:20px;background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;}
             .card{max-width:520px;margin:24px auto;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;}
             h1{font-size:19px;margin:0 0 12px;}pre{white-space:pre-wrap;word-break:break-all;background:#0f172a;padding:12px;border-radius:8px;font-size:13px;line-height:1.5;}</style>
-            </head><body><div class="card"><h1>{{Esc(heading)}}</h1><pre>{{Esc(detail)}}</pre>{{buttons}}</div></body></html>
+            </head><body><div class="card"><h1>{{Esc(heading)}}</h1><pre>{{Esc(detail)}}</pre>{{buttons}}<div style="margin-top:14px;text-align:center;"><a href="/ui" style="color:#94a3b8;font-size:13px;text-decoration:none;">打开控制台 /ui</a></div></div></body></html>
             """;
     }
 

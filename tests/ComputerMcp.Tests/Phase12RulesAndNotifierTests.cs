@@ -212,6 +212,59 @@ public sealed class Phase12RulesAndNotifierTests : IDisposable
     }
 
     [Fact]
+    public async Task JobNotifier_ForwardsClickPathToToastHandler_AndUiRendersHorizontalApprovalActions()
+    {
+        var settings = new RuntimeSettings(Path.Combine(_tempDir, "toast-click-settings.json"));
+        settings.ApplyPatch(new RuntimeSettingsPatch
+        {
+            Notifications = new NotificationSettings
+            {
+                Enabled = true,
+                Events = ["approval_required"],
+                Channels = [new NotificationChannelConfig { Id = "local-toast", Type = "toast", Enabled = true }],
+            },
+        });
+
+        string? gotTitle = null;
+        string? gotText = null;
+        string? gotClick = null;
+        using var notifier = new JobNotifier(settings, logError: _ => { });
+        notifier.SetToastHandler((title, text, clickUrl) =>
+        {
+            gotTitle = title;
+            gotText = text;
+            gotClick = clickUrl;
+        });
+
+        NotificationDispatchResult res = await notifier.SendAsync(
+            "ComputerMcp 待审批",
+            "风险: 高危命令",
+            eventName: "approval_required",
+            vars: new Dictionary<string, string> { ["clickPath"] = "/ui/approve/apr-123?sig=abc" });
+
+        Assert.True(res.Ok);
+        Assert.Equal("ComputerMcp 待审批", gotTitle);
+        Assert.Equal("风险: 高危命令", gotText);
+        Assert.Equal("/ui/approve/apr-123?sig=abc", gotClick);
+
+#if WINDOWS_GUI
+        Assert.Equal(
+            "http://127.0.0.1:8090/ui/approve/apr-123?sig=abc",
+            ComputerMcp.Gui.TrayIconHost.ResolveBalloonClickUrl("http://127.0.0.1:8090/ui", "http://127.0.0.1:8090", "/ui/approve/apr-123?sig=abc"));
+        Assert.Equal(
+            "http://127.0.0.1:8090/ui",
+            ComputerMcp.Gui.TrayIconHost.ResolveBalloonClickUrl("http://127.0.0.1:8090/ui", "http://127.0.0.1:8090", null));
+        Assert.Equal(
+            "http://127.0.0.1:8090/ui",
+            ComputerMcp.Gui.TrayIconHost.ResolveBalloonClickUrl("http://127.0.0.1:8090/ui", "http://127.0.0.1:8090", "javascript:alert(1)"));
+#endif
+
+        Assert.Contains(".approval-actions", ComputerMcp.Gateway.SettingsUiPage.Html);
+        Assert.Contains("flex-wrap: nowrap", ComputerMcp.Gateway.SettingsUiPage.Html);
+        Assert.Contains("<div class=\"approval-actions\">", ComputerMcp.Gateway.SettingsUiPage.Html);
+    }
+
+    [Fact]
     public void WorkspaceRulesInjector_IndexesConditionalRulesWithoutInjectingBodies()
     {
         string projectDir = Path.Combine(_tempDir, "repo-cond-index");

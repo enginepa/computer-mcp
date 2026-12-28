@@ -180,6 +180,9 @@ internal static class SettingsUiPage
             tr:last-child td { border-bottom: none; }
             code { font-family: var(--mono); font-size: 11px; color: #93c5fd; background: rgba(56,189,248,.08); padding: 1px 5px; border-radius: 4px; }
             .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+            .approval-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; white-space: nowrap; }
+            .approval-actions .btn { white-space: nowrap; flex-shrink: 0; }
+            @media (max-width: 720px) { .approval-actions .btn { padding: 6px 12px; font-size: 12px; } }
             .switch-row {
               display: flex; align-items: center; justify-content: space-between;
               padding: 7px 0; border-bottom: 1px solid rgba(42,52,65,.55); gap: 10px;
@@ -1542,7 +1545,7 @@ internal static class SettingsUiPage
                   <td><code>${esc(item.tool)}</code></td>
                   <td title="${esc(rawTarget)}"><code>${esc(preview)}</code></td>
                   <td class="muted">${esc(exp)}</td>
-                  <td><div class="actions">
+                  <td><div class="approval-actions">
                     <button class="btn primary small" onclick="decideApproval('${esc(item.id)}', true)">${esc(t('btnApprove'))}</button>
                     <button class="btn danger small" onclick="decideApproval('${esc(item.id)}', false)">${esc(t('btnDeny'))}</button>
                   </div></td>

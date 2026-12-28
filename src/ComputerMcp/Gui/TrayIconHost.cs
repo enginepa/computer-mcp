@@ -27,6 +27,7 @@ public sealed class TrayIconHost : ApplicationContext
     private static extern bool DestroyIcon(IntPtr hIcon);
 
     private readonly string _uiUrl;
+    private readonly string _uiOrigin;
     private readonly string _logDir;
     private readonly int _port;
     private readonly RuntimeSettings _settings;
@@ -47,6 +48,7 @@ public sealed class TrayIconHost : ApplicationContext
 
     private IntPtr _currentIconHandle;
     private TrayState _currentState;
+    private string? _lastBalloonClickUrl;
     private bool _disposed;
 
     public TrayIconHost(
@@ -59,6 +61,9 @@ public sealed class TrayIconHost : ApplicationContext
         Action onExitRequested)
     {
         _uiUrl = uiUrl;
+        _uiOrigin = Uri.TryCreate(uiUrl, UriKind.Absolute, out Uri? parsedUi)
+            ? parsedUi.GetLeftPart(UriPartial.Authority)
+            : $"http://127.0.0.1:{port}";
         _port = port;
         _logDir = logDir;
         _settings = settings;
@@ -96,6 +101,7 @@ public sealed class TrayIconHost : ApplicationContext
             Visible = true,
         };
         _notifyIcon.DoubleClick += (_, _) => OpenUrl(_uiUrl);
+        _notifyIcon.BalloonTipClicked += (_, _) => OpenUrl(Volatile.Read(ref _lastBalloonClickUrl) ?? _uiUrl);
 
         _currentState = ResolveState();
         ApplyIcon(_currentState);
@@ -114,7 +120,24 @@ public sealed class TrayIconHost : ApplicationContext
         _pollTimer.Start();
     }
 
-    public bool ShowBalloonTip(string title, string text, ToolTipIcon icon = ToolTipIcon.Info, int timeoutMs = 4000)
+    internal static string ResolveBalloonClickUrl(string uiUrl, string uiOrigin, string? clickUrl)
+    {
+        if (string.IsNullOrWhiteSpace(clickUrl)) return uiUrl;
+        string trimmed = clickUrl.Trim();
+        if (trimmed.StartsWith('/'))
+        {
+            return uiOrigin.TrimEnd('/') + trimmed;
+        }
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)
+            && (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            return uri.AbsoluteUri;
+        }
+        return uiUrl;
+    }
+
+    public bool ShowBalloonTip(string title, string text, ToolTipIcon icon = ToolTipIcon.Info, int timeoutMs = 4000, string? clickUrl = null)
     {
         if (_disposed) return false;
 
@@ -123,12 +146,14 @@ public sealed class TrayIconHost : ApplicationContext
         string safeText = (text ?? string.Empty).Trim();
         if (safeText.Length == 0) return false;
         if (safeText.Length > 255) safeText = safeText[..252] + "...";
+        string resolvedUrl = ResolveBalloonClickUrl(_uiUrl, _uiOrigin, clickUrl);
 
         void Show()
         {
             if (_disposed) return;
             try
             {
+                Volatile.Write(ref _lastBalloonClickUrl, resolvedUrl);
                 _notifyIcon.ShowBalloonTip(Math.Max(1000, timeoutMs), safeTitle, safeText, icon);
             }
             catch

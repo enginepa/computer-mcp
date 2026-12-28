@@ -81,7 +81,7 @@ public sealed class JobNotifier : IDisposable
     private readonly HttpClient _httpClient;
     private readonly Action<string> _logError;
     private readonly TimeSpan _timeout;
-    private Action<string, string>? _toastHandler;
+    private Action<string, string, string?>? _toastHandler;
     private bool _disposed;
 
     public JobNotifier(
@@ -94,7 +94,7 @@ public sealed class JobNotifier : IDisposable
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _sendUpstreamToolAsync = sendUpstreamToolAsync;
-        _toastHandler = showToast;
+        _toastHandler = showToast is null ? null : (title, text, _) => showToast(title, text);
         _httpClient = httpHandler is not null
             ? new HttpClient(httpHandler, disposeHandler: false)
             : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }, disposeHandler: true);
@@ -103,7 +103,11 @@ public sealed class JobNotifier : IDisposable
         _timeout = timeout ?? DefaultTimeout;
     }
 
-    public void SetToastHandler(Action<string, string>? handler) => Volatile.Write(ref _toastHandler, handler);
+    public void SetToastHandler(Action<string, string>? handler) =>
+        Volatile.Write(ref _toastHandler, handler is null ? null : (title, text, _) => handler(title, text));
+
+    public void SetToastHandler(Action<string, string, string?>? handler) =>
+        Volatile.Write(ref _toastHandler, handler);
 
     public static (string Title, string Text) FormatJobCompletion(JobCompletionInfo info)
     {
@@ -412,14 +416,27 @@ public sealed class JobNotifier : IDisposable
 
     private NotificationChannelResult DispatchToast(NotificationChannelConfig ch, NotificationPayload payload)
     {
-        Action<string, string>? handler = Volatile.Read(ref _toastHandler);
+        Action<string, string, string?>? handler = Volatile.Read(ref _toastHandler);
         if (handler is null)
         {
             SafeLogError($"[JobNotifier] Toast fallback (no tray): {payload.Title} | {payload.Text.Replace('\r', ' ').Replace('\n', ' ')}");
             return new NotificationChannelResult(ch.Id, "toast", true);
         }
 
-        handler(payload.Title, payload.Text);
+        string? clickUrl = null;
+        if (payload.ExtraVars is not null)
+        {
+            if (payload.ExtraVars.TryGetValue("clickUrl", out string? rawUrl) && !string.IsNullOrWhiteSpace(rawUrl))
+            {
+                clickUrl = rawUrl.Trim();
+            }
+            else if (payload.ExtraVars.TryGetValue("clickPath", out string? rawPath) && !string.IsNullOrWhiteSpace(rawPath))
+            {
+                clickUrl = rawPath.Trim();
+            }
+        }
+
+        handler(payload.Title, payload.Text, clickUrl);
         return new NotificationChannelResult(ch.Id, "toast", true);
     }
 
