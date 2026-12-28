@@ -211,6 +211,117 @@ public sealed class Phase12RulesAndNotifierTests : IDisposable
         Assert.Equal(1, canceledAttempts);
     }
 
+    [Fact]
+    public void WorkspaceRulesInjector_IndexesConditionalRulesWithoutInjectingBodies()
+    {
+        string projectDir = Path.Combine(_tempDir, "repo-cond-index");
+        string rulesDir = Path.Combine(projectDir, ".agents", "rules");
+        Directory.CreateDirectory(rulesDir);
+
+        File.WriteAllText(Path.Combine(projectDir, "AGENTS.md"), "# Required Project Rules\nALWAYS_READ_ME", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(rulesDir, "cpp-style.md"), "# CPP Rule\nCONDITIONAL_BODY_SHOULD_NOT_INJECT", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(rulesDir, "ui-style.md"), "# UI Rule\nUI_BODY_SHOULD_NOT_INJECT", Encoding.UTF8);
+
+        string globalFile = Path.Combine(_tempDir, "GLOBAL_COND.md");
+        File.WriteAllText(globalFile, "# Global Rule\nGLOBAL_REQUIRED_BODY", Encoding.UTF8);
+
+        string? prevEnv = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
+        try
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", globalFile);
+            var injector = new WorkspaceRulesInjector();
+            string? injected = injector.CollectNewRulesForPath("sess-cond-index", projectDir);
+
+            Assert.NotNull(injected);
+            Assert.Contains("ALWAYS_READ_ME", injected);
+            Assert.Contains("GLOBAL_REQUIRED_BODY", injected);
+            Assert.Contains("<!-- [rules-index]", injected);
+            Assert.Contains("cpp-style", injected);
+            Assert.Contains("ui-style", injected);
+            Assert.DoesNotContain("CONDITIONAL_BODY_SHOULD_NOT_INJECT", injected);
+            Assert.DoesNotContain("UI_BODY_SHOULD_NOT_INJECT", injected);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", prevEnv);
+        }
+    }
+
+    [Fact]
+    public void WorkspaceRulesInjector_EmitsLightweightPointerKeepaliveByCallCountAndIdleTime()
+    {
+        string parentDir = Path.Combine(_tempDir, "nested-root");
+        string childDir = Path.Combine(parentDir, "sub-repo");
+        string rulesDir = Path.Combine(childDir, ".agents", "rules");
+        string skillDir = Path.Combine(parentDir, ".agents", "skills", "nested-skill");
+        Directory.CreateDirectory(rulesDir);
+        Directory.CreateDirectory(skillDir);
+
+        string parentAgents = Path.Combine(parentDir, "AGENTS.md");
+        string childAgents = Path.Combine(childDir, "AGENTS.md");
+        File.WriteAllText(parentAgents, "# Parent\nPARENT_BODY_MARKER", Encoding.UTF8);
+        File.WriteAllText(childAgents, "# Child\nCHILD_BODY_MARKER", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(rulesDir, "scoped.md"), "SCOPED_BODY", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(skillDir, "SKILL.md"), "---\nname: nested-skill\ndescription: \"Nested\"\n---\n", Encoding.UTF8);
+
+        string globalFile = Path.Combine(_tempDir, "GLOBAL_KEEPALIVE.md");
+        File.WriteAllText(globalFile, "# Global\nGLOBAL_BODY_MARKER", Encoding.UTF8);
+
+        string? prevEnv = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
+        try
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", globalFile);
+            DateTimeOffset clock = new(2026, 12, 28, 10, 0, 0, TimeSpan.Zero);
+            var injector = new WorkspaceRulesInjector(
+                reminderEveryCalls: 3,
+                reminderIdleInterval: TimeSpan.FromMinutes(15),
+                utcNowProvider: () => clock);
+
+            // 1st call: full required bodies + indexes
+            string? first = injector.CollectNewRulesForPath("sess-keepalive", childDir);
+            Assert.NotNull(first);
+            Assert.Contains("CHILD_BODY_MARKER", first);
+            Assert.Contains("PARENT_BODY_MARKER", first);
+            Assert.Contains("GLOBAL_BODY_MARKER", first);
+
+            // Next 2 calls: silent
+            Assert.Null(injector.CollectNewRulesForPath("sess-keepalive", childDir));
+            Assert.Null(injector.CollectNewRulesForPath("sess-keepalive", childDir));
+
+            // 3rd silent call triggers compact pointer reminder (no rule bodies)
+            string? byCalls = injector.CollectNewRulesForPath("sess-keepalive", childDir);
+            Assert.NotNull(byCalls);
+            Assert.Contains("<!-- [rules-reminder]", byCalls);
+            Assert.Contains(childAgents, byCalls);
+            Assert.Contains(parentAgents, byCalls);
+            Assert.Contains(globalFile, byCalls);
+            Assert.Contains(rulesDir, byCalls);
+            Assert.DoesNotContain("CHILD_BODY_MARKER", byCalls);
+            Assert.DoesNotContain("PARENT_BODY_MARKER", byCalls);
+            Assert.DoesNotContain("GLOBAL_BODY_MARKER", byCalls);
+
+            // Immediately after reminder, silent again
+            Assert.Null(injector.CollectNewRulesForPath("sess-keepalive", childDir));
+
+            // Advance clock past idle threshold: next call emits reminder
+            clock = clock.AddMinutes(16);
+            string? byIdle = injector.CollectNewRulesForPath("sess-keepalive", childDir);
+            Assert.NotNull(byIdle);
+            Assert.Contains("<!-- [rules-reminder]", byIdle);
+            Assert.DoesNotContain("CHILD_BODY_MARKER", byIdle);
+
+            // ClearSession resets both dedup and keepalive state
+            injector.ClearSession("sess-keepalive");
+            string? afterClear = injector.CollectNewRulesForPath("sess-keepalive", childDir);
+            Assert.NotNull(afterClear);
+            Assert.Contains("CHILD_BODY_MARKER", afterClear);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", prevEnv);
+        }
+    }
+
     private sealed class TransientFailHttpHandler(int failuresBeforeSuccess) : HttpMessageHandler
     {
         private int _attempts;

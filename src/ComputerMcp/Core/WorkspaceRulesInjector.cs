@@ -9,15 +9,35 @@ public sealed class WorkspaceRulesInjector
 {
     private const int DefaultMaxBytes = 16 * 1024;
     private const int DefaultSkillsReserveBytes = 3 * 1024;
+    public const int DefaultReminderEveryCalls = 20;
+    public static readonly TimeSpan DefaultReminderIdleInterval = TimeSpan.FromMinutes(15);
+
     private sealed record CachedRuleSnapshot(long MtimeTicks, long FileLength, string ShortHash, string HeadContent);
+    private sealed class SessionKeepaliveState
+    {
+        public int CallsSinceLastEmit;
+        public DateTimeOffset LastEmitUtc = DateTimeOffset.MinValue;
+    }
+
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _sessionInjected = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SessionKeepaliveState> _sessionKeepalive = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, object> _sessionLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CachedRuleSnapshot> _ruleFileCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly int _maxBytes;
+    private readonly int _reminderEveryCalls;
+    private readonly TimeSpan _reminderIdleInterval;
+    private readonly Func<DateTimeOffset> _utcNowProvider;
 
-    public WorkspaceRulesInjector(int maxBytes = DefaultMaxBytes)
+    public WorkspaceRulesInjector(
+        int maxBytes = DefaultMaxBytes,
+        int reminderEveryCalls = DefaultReminderEveryCalls,
+        TimeSpan? reminderIdleInterval = null,
+        Func<DateTimeOffset>? utcNowProvider = null)
     {
         _maxBytes = Math.Max(2048, maxBytes);
+        _reminderEveryCalls = Math.Max(0, reminderEveryCalls);
+        _reminderIdleInterval = reminderIdleInterval ?? DefaultReminderIdleInterval;
+        _utcNowProvider = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
     }
 
     public static bool IsWorkspaceTrusted(string? targetPath, IEnumerable<string>? trustedWorkspaceRoots)
@@ -70,45 +90,52 @@ public sealed class WorkspaceRulesInjector
         }
 
         var seen = _sessionInjected.GetOrAdd(sessionId, _ => new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        var keepalive = _sessionKeepalive.GetOrAdd(sessionId, _ => new SessionKeepaliveState());
         object sessionLock = _sessionLocks.GetOrAdd(sessionId, _ => new object());
         lock (sessionLock)
         {
-            return CollectNewRulesLocked(startDir, seen, excluded, globalRuleFilenames, isTrusted);
+            return CollectNewRulesLocked(startDir, seen, keepalive, excluded, globalRuleFilenames, isTrusted);
         }
     }
 
     private string? CollectNewRulesLocked(
         string startDir,
         ConcurrentDictionary<string, string> seen,
+        SessionKeepaliveState keepalive,
         HashSet<string>? excluded,
         IEnumerable<string>? globalRuleFilenames,
         bool isWorkspaceTrusted)
     {
         var sb = new StringBuilder();
-        // Reserve dedicated budget slices for global GEMINI.md and skills-index so oversized workspace
-        // or global rules can never starve global rules or silently drop the skills index.
+        // Reserve dedicated budget slices for global GEMINI.md and on-demand indexes so oversized workspace
+        // or global rules can never starve global rules or silently drop the rules/skills indexes.
         int skillsReserve = _maxBytes >= 8192 ? Math.Min(DefaultSkillsReserveBytes, _maxBytes / 4) : 0;
         int globalReserve = Math.Min(4096, (_maxBytes - skillsReserve) / 3);
         int projectRemaining = Math.Max(1024, _maxBytes - globalReserve - skillsReserve);
 
         // Priority order (nearest to farthest) so project-level rules are never truncated by global rules:
-        // 1. Current project & ancestor AGENTS.md / GEMINI.md / .agents/rules/*.md (closest directory first)
+        // 1. Current project & ancestor AGENTS.md / GEMINI.md bodies (closest directory first).
+        //    Conditional rules (.agents/rules/*.md) are indexed on-demand in step 3 to preserve body budget.
         //    Skipped completely when TrustedWorkspaceRoots is configured and this directory is untrusted.
         var chainNearestFirst = isWorkspaceTrusted ? BuildDirectoryChainNearestFirst(startDir) : [];
+        var activeRuleFiles = new List<string>();
+        var activeConditionalRuleDirs = new List<string>();
         if (isWorkspaceTrusted)
         {
             foreach (string dir in chainNearestFirst)
             {
-                TryAppendRuleFile(sb, seen, Path.Combine(dir, "AGENTS.md"), "project-agents", ref projectRemaining, excluded);
-                TryAppendRuleFile(sb, seen, Path.Combine(dir, "GEMINI.md"), "project-gemini", ref projectRemaining, excluded);
+                string agentsFile = Path.Combine(dir, "AGENTS.md");
+                if (File.Exists(agentsFile)) activeRuleFiles.Add(agentsFile);
+                TryAppendRuleFile(sb, seen, agentsFile, "project-agents", ref projectRemaining, excluded);
+
+                string geminiFile = Path.Combine(dir, "GEMINI.md");
+                if (File.Exists(geminiFile)) activeRuleFiles.Add(geminiFile);
+                TryAppendRuleFile(sb, seen, geminiFile, "project-gemini", ref projectRemaining, excluded);
 
                 string rulesDir = Path.Combine(dir, ".agents", "rules");
                 if (Directory.Exists(rulesDir))
                 {
-                    foreach (string ruleFile in Directory.EnumerateFiles(rulesDir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-                    {
-                        TryAppendRuleFile(sb, seen, ruleFile, "conditional-rule", ref projectRemaining, excluded);
-                    }
+                    activeConditionalRuleDirs.Add(rulesDir);
                 }
             }
         }
@@ -120,6 +147,7 @@ public sealed class WorkspaceRulesInjector
         {
             if (File.Exists(globalRulesPath))
             {
+                activeRuleFiles.Add(globalRulesPath);
                 TryAppendRuleFile(sb, seen, globalRulesPath, "global-rules", ref globalRemaining, excluded);
             }
         }
@@ -139,14 +167,21 @@ public sealed class WorkspaceRulesInjector
                     string candidate = Path.Combine(geminiDir, fileName);
                     if (File.Exists(candidate))
                     {
+                        activeRuleFiles.Add(candidate);
                         TryAppendRuleFile(sb, seen, candidate, "global-rules", ref globalRemaining, excluded);
                     }
                 }
             }
         }
 
-        // 3. Skills index (guaranteed at least skillsReserve bytes + any unused rule budget; nearest first, then global)
+        // 3. On-demand indexes (conditional rules + skills; guaranteed at least skillsReserve + unused budget)
         int remaining = skillsReserve + Math.Max(0, globalRemaining);
+        foreach (string rulesDir in activeConditionalRuleDirs)
+        {
+            string canonicalRulesDir = CanonicalizeDirectoryPath(rulesDir);
+            TryAppendConditionalRulesIndex(sb, seen, rulesDir, canonicalRulesDir, ref remaining);
+        }
+
         var skillRoots = new List<string>();
         foreach (string dir in chainNearestFirst)
         {
@@ -161,15 +196,45 @@ public sealed class WorkspaceRulesInjector
             if (Directory.Exists(globalSkills)) skillRoots.Add(globalSkills);
         }
 
+        var activeSkillRoots = new List<string>();
         var seenCanonicalRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string skillRoot in skillRoots)
         {
             string canonical = CanonicalizeDirectoryPath(skillRoot);
             if (!seenCanonicalRoots.Add(canonical)) continue;
+            activeSkillRoots.Add(skillRoot);
             TryAppendSkillsIndex(sb, seen, skillRoot, canonical, ref remaining);
         }
 
-        return sb.Length > 0 ? sb.ToString().TrimEnd() : null;
+        DateTimeOffset now = _utcNowProvider();
+        if (sb.Length > 0)
+        {
+            keepalive.CallsSinceLastEmit = 0;
+            keepalive.LastEmitUtc = now;
+            return sb.ToString().TrimEnd();
+        }
+
+        // Compaction-resilient lightweight pointer keepalive:
+        // When a long session reuses the same Mcp-Session-Id after cloud context compaction,
+        // emit a compact 3-5 line path pointer (never full bodies) once call count or idle time crosses threshold.
+        if (keepalive.LastEmitUtc != DateTimeOffset.MinValue)
+        {
+            keepalive.CallsSinceLastEmit++;
+            bool callsDue = _reminderEveryCalls > 0 && keepalive.CallsSinceLastEmit >= _reminderEveryCalls;
+            bool idleDue = _reminderIdleInterval > TimeSpan.Zero && (now - keepalive.LastEmitUtc) >= _reminderIdleInterval;
+            if (callsDue || idleDue)
+            {
+                string? reminder = BuildPointerReminder(activeRuleFiles, activeConditionalRuleDirs, activeSkillRoots);
+                if (!string.IsNullOrWhiteSpace(reminder))
+                {
+                    keepalive.CallsSinceLastEmit = 0;
+                    keepalive.LastEmitUtc = now;
+                    return reminder;
+                }
+            }
+        }
+
+        return null;
     }
 
     public int TrackedSessionCount => _sessionInjected.Count;
@@ -177,6 +242,7 @@ public sealed class WorkspaceRulesInjector
     public void ClearSession(string sessionId)
     {
         _sessionInjected.TryRemove(sessionId, out _);
+        _sessionKeepalive.TryRemove(sessionId, out _);
         _sessionLocks.TryRemove(sessionId, out _);
     }
 
@@ -347,6 +413,144 @@ public sealed class WorkspaceRulesInjector
         }
         catch { }
         return full;
+    }
+
+    private static void TryAppendConditionalRulesIndex(
+        StringBuilder sb,
+        ConcurrentDictionary<string, string> seen,
+        string rulesDir,
+        string canonicalRulesDir,
+        ref int remaining)
+    {
+        if (!Directory.Exists(rulesDir)) return;
+
+        try
+        {
+            List<string> ruleFiles = Directory.EnumerateFiles(rulesDir, "*.md")
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (ruleFiles.Count == 0) return;
+
+            var fullLines = new List<string>(ruleFiles.Count);
+            foreach (string ruleFile in ruleFiles)
+            {
+                string name = Path.GetFileNameWithoutExtension(ruleFile);
+                fullLines.Add($"- {name} ({ruleFile})");
+            }
+
+            string fullBody = string.Join('\n', fullLines);
+            string key = $"rules-index:{canonicalRulesDir}";
+            string fingerprint = ComputeShortHash(fullBody);
+            string skippedMarker = $"budget-skipped:{fingerprint}";
+
+            if (seen.TryGetValue(key, out string? existing) &&
+                string.Equals(existing, skippedMarker, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (remaining <= 128)
+            {
+                TryClaimVersion(seen, key, skippedMarker);
+                return;
+            }
+
+            string header = $"<!-- [rules-index] {rulesDir} (read conditional rules on demand via read_file) -->\n";
+            string fullBlock = $"{header}{fullBody}\n\n";
+            int fullBytes = Encoding.UTF8.GetByteCount(fullBlock);
+            if (fullBytes <= remaining)
+            {
+                if (!TryClaimVersion(seen, key, fingerprint)) return;
+                sb.Append(fullBlock);
+                remaining -= fullBytes;
+                return;
+            }
+
+            int lineBudget = remaining - Encoding.UTF8.GetByteCount(header) - 2;
+            if (lineBudget <= 0)
+            {
+                TryClaimVersion(seen, key, skippedMarker);
+                return;
+            }
+
+            var fittedLines = new List<string>();
+            int usedBytes = 0;
+            for (int i = 0; i < fullLines.Count; i++)
+            {
+                bool hasMoreAfter = i < fullLines.Count - 1;
+                int reserveForNotice = hasMoreAfter
+                    ? Encoding.UTF8.GetByteCount($"\n...[{fullLines.Count - i - 1} more rules omitted due to budget]")
+                    : 0;
+                int sepBytes = fittedLines.Count > 0 ? 1 : 0;
+                int lineBytes = Encoding.UTF8.GetByteCount(fullLines[i]);
+                if (usedBytes + sepBytes + lineBytes + reserveForNotice <= lineBudget)
+                {
+                    fittedLines.Add(fullLines[i]);
+                    usedBytes += sepBytes + lineBytes;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (fittedLines.Count == 0)
+            {
+                TryClaimVersion(seen, key, skippedMarker);
+                return;
+            }
+
+            if (!TryClaimVersion(seen, key, fingerprint)) return;
+
+            int omittedCount = fullLines.Count - fittedLines.Count;
+            var blockSb = new StringBuilder();
+            blockSb.Append(header);
+            blockSb.Append(string.Join('\n', fittedLines));
+            if (omittedCount > 0)
+            {
+                string notice = $"\n...[{omittedCount} more rules omitted due to budget]";
+                if (usedBytes + Encoding.UTF8.GetByteCount(notice) <= lineBudget)
+                {
+                    blockSb.Append(notice);
+                }
+            }
+            blockSb.Append("\n\n");
+
+            string partialBlock = blockSb.ToString();
+            sb.Append(partialBlock);
+            remaining -= Encoding.UTF8.GetByteCount(partialBlock);
+        }
+        catch
+        {
+            // Skip unreadable conditional rules directory
+        }
+    }
+
+    private static string? BuildPointerReminder(
+        List<string> activeRuleFiles,
+        List<string> activeConditionalRuleDirs,
+        List<string> activeSkillRoots)
+    {
+        if (activeRuleFiles.Count == 0 && activeConditionalRuleDirs.Count == 0 && activeSkillRoots.Count == 0)
+        {
+            return null;
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine("<!-- [rules-reminder] If context was compacted, re-read required rules on demand via read_file -->");
+        if (activeRuleFiles.Count > 0)
+        {
+            sb.Append("- rules: ").AppendLine(string.Join(", ", activeRuleFiles));
+        }
+        if (activeConditionalRuleDirs.Count > 0)
+        {
+            sb.Append("- conditional-rules: ").AppendLine(string.Join(", ", activeConditionalRuleDirs));
+        }
+        if (activeSkillRoots.Count > 0)
+        {
+            sb.Append("- skills: ").AppendLine(string.Join(", ", activeSkillRoots));
+        }
+        return sb.ToString().TrimEnd();
     }
 
     private static void TryAppendSkillsIndex(
