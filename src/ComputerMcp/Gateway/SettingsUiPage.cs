@@ -898,6 +898,7 @@ internal static class SettingsUiPage
                     <h3 data-i18n="subTimeoutsRules">超时与全局规则文件</h3>
                     <div class="switch-row"><label for="optRunCmdTimeout" data-i18n="lblRunCmdTimeout">run_cmd 默认同步超时 (ms)</label><input id="optRunCmdTimeout" type="number" min="1000" max="300000" step="1000" style="width:110px" /></div>
                     <div class="switch-row"><label for="optWorkerTimeout" data-i18n="lblWorkerTimeout">dispatch_worker 默认同步超时 (ms)</label><input id="optWorkerTimeout" type="number" min="1000" max="300000" step="1000" style="width:110px" /></div>
+                    <div class="switch-row"><label for="optWorkerBindingIdleTtl" data-i18n="lblWorkerBindingIdleTtl">Worker 会话绑定空闲 TTL (分钟)</label><input id="optWorkerBindingIdleTtl" type="number" min="1" max="1440" step="1" style="width:110px" /></div>
                     <div class="field" style="margin-top:8px">
                       <label for="optGlobalRuleFiles" data-i18n="lblGlobalRuleFiles">全局规则文件名（逗号分隔，从 ~/.gemini 读取）</label>
                       <input id="optGlobalRuleFiles" type="text" placeholder="GEMINI.md, AGENTS.md" data-i18n-placeholder="phGlobalRuleFiles" />
@@ -1077,7 +1078,7 @@ internal static class SettingsUiPage
                 subSwitches: '开关', subTimeoutsRules: '超时与规则文件',
                 lblHighRisk: '高危操作确认', lblDoubleEsc: '双击 Esc 急停',
                 lblEdgeGlow: '边缘提示灯', lblCoachOverlay: '引导标注层',
-                lblHoldMs: '点击驻留毫秒', lblRunCmdTimeout: '命令同步超时（毫秒）', lblWorkerTimeout: 'Worker 同步超时（毫秒）',
+                lblHoldMs: '点击驻留毫秒', lblRunCmdTimeout: '命令同步超时（毫秒）', lblWorkerTimeout: 'Worker 同步超时（毫秒）', lblWorkerBindingIdleTtl: 'Worker 会话绑定空闲 TTL（分钟）',
                 lblGlobalRuleFiles: '全局规则文件', lblProtectedDirs: '受保护目录',
                 secEnvTitle: '环境探测', loadingProbe: '加载中...', btnReprobe: '重新探测',
                 subShell: '默认 Shell', subRuntime: '脚本运行时', subCli: 'CLI 工具', subTools: '加速工具',
@@ -1181,7 +1182,7 @@ internal static class SettingsUiPage
                 subSwitches: 'Safety & Visual Toggles', subTimeoutsRules: 'Timeouts & Global Rule Files',
                 lblHighRisk: 'High-Risk Approval Gate', lblDoubleEsc: 'Double-Esc Abort',
                 lblEdgeGlow: 'EdgeGlowOverlay', lblCoachOverlay: 'CoachOverlay',
-                lblHoldMs: 'Default Click Hold ms (0-500)', lblRunCmdTimeout: 'run_cmd default timeout (ms)', lblWorkerTimeout: 'dispatch_worker default timeout (ms)',
+                lblHoldMs: 'Default Click Hold ms (0-500)', lblRunCmdTimeout: 'run_cmd default timeout (ms)', lblWorkerTimeout: 'dispatch_worker default timeout (ms)', lblWorkerBindingIdleTtl: 'Worker binding idle TTL (min)',
                 lblGlobalRuleFiles: 'Global rule filenames (comma-separated)', lblProtectedDirs: 'Protected directories (one per line)',
                 secEnvTitle: 'Environment Probe', loadingProbe: 'Loading probe report...', btnReprobe: 'Re-probe',
                 subShell: 'Shell', subRuntime: 'Script Runtime', subCli: 'CLI Tools', subTools: 'Acceleration Tools',
@@ -2415,6 +2416,8 @@ internal static class SettingsUiPage
               if (sqEl) sqEl.value = curSettings.screenshotQuality ?? 75;
               document.getElementById('optRunCmdTimeout').value = curSettings.defaultRunCmdTimeoutMs ?? 15000;
               document.getElementById('optWorkerTimeout').value = curSettings.defaultWorkerTimeoutMs ?? 12000;
+              const wbTtlEl = document.getElementById('optWorkerBindingIdleTtl');
+              if (wbTtlEl) wbTtlEl.value = curSettings.workerBindings?.idleTtlMinutes ?? 45;
               document.getElementById('optGlobalRuleFiles').value = (curSettings.globalRuleFilenames || ['GEMINI.md', 'AGENTS.md']).join(', ');
               document.getElementById('optProtectedDirs').value = (curSettings.protectedDirectories || []).join('\n');
               const rlEl = document.getElementById('optRequireLoginOnLoopback');
@@ -2462,6 +2465,11 @@ internal static class SettingsUiPage
                   screenshotQuality: Number(document.getElementById('optScreenshotQuality')?.value || 75),
                   defaultRunCmdTimeoutMs: Number(document.getElementById('optRunCmdTimeout').value || 15000),
                   defaultWorkerTimeoutMs: Number(document.getElementById('optWorkerTimeout').value || 12000),
+                  workerBindings: {
+                    idleTtlMinutes: Number(document.getElementById('optWorkerBindingIdleTtl')?.value || 45),
+                    maxInputTokens: curSettings?.workerBindings?.maxInputTokens ?? 80000,
+                    maxDispatches: curSettings?.workerBindings?.maxDispatches ?? 8
+                  },
                   globalRuleFilenames: ruleFiles,
                   protectedDirectories: dirs,
                   notifications: collectNotifications()

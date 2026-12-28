@@ -337,8 +337,8 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.False(string.IsNullOrWhiteSpace(payload["note"]!.GetValue<string>()));
             Assert.True(sw.ElapsedMilliseconds < 5_000, $"Expected immediate return, took {sw.ElapsedMilliseconds}ms");
 
-            // Lease must be released after returning running handle so the alias is not permanently locked
-            var resp2 = await server.HandleMessageAsync(new JsonObject
+            // Lease must be held while the background worker is still running to prevent concurrent conflicts
+            var respConflict = await server.HandleMessageAsync(new JsonObject
             {
                 ["jsonrpc"] = "2.0",
                 ["id"] = 11,
@@ -349,7 +349,44 @@ public sealed class Phase7EnvAndAgyWorkerTests
                     ["arguments"] = new JsonObject
                     {
                         ["workdir"] = tempRoot,
-                        ["taskSpec"] = "second background call reusing alias",
+                        ["taskSpec"] = "concurrent background call reusing same alias",
+                        ["allowedPaths"] = new JsonArray("README.md"),
+                        ["channel"] = "claude",
+                        ["binding"] = "bg-lease-check",
+                        ["background"] = true,
+                    },
+                },
+            });
+            Assert.NotNull(respConflict);
+            Assert.True(respConflict!["result"]?["isError"]?.GetValue<bool>() == true);
+            string conflictText = respConflict["result"]!["content"]![0]!["text"]!.GetValue<string>();
+            Assert.Contains("正在执行中", conflictText);
+
+            // Killing the first background job must release the binding lease so a subsequent call succeeds
+            jobManager.KillJob(jobId1);
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                string stJson = System.Text.Json.JsonSerializer.Serialize(jobManager.GetJobStatus(jobId1));
+                if (!stJson.Contains("\"status\":\"running\"", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+
+            var resp2 = await server.HandleMessageAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 12,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "dispatch_worker",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["workdir"] = tempRoot,
+                        ["taskSpec"] = "second background call after first exited",
                         ["allowedPaths"] = new JsonArray("README.md"),
                         ["channel"] = "claude",
                         ["binding"] = "bg-lease-check",
@@ -451,9 +488,24 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Contains("job_ctl", node["note"]!.GetValue<string>());
             Assert.True(sw.ElapsedMilliseconds < 5000, $"Expected fast background return, took {sw.ElapsedMilliseconds}ms");
 
-            // Ensure binding lease was released on background return so alias is not permanently locked
-            Assert.True(store.TryAcquire("bg-alias", out IDisposable? nextLease));
-            nextLease?.Dispose();
+            // Binding lease must stay held while background job is running, then release after kill/exit
+            Assert.False(store.TryAcquire("bg-alias", out IDisposable? blockedLease));
+            Assert.Null(blockedLease);
+
+            jobMgr.KillJob(jobId);
+            var releaseDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            IDisposable? nextLease = null;
+            while (DateTimeOffset.UtcNow < releaseDeadline)
+            {
+                _ = jobMgr.GetJobStatus(jobId);
+                if (store.TryAcquire("bg-alias", out nextLease))
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+            Assert.NotNull(nextLease);
+            nextLease!.Dispose();
         }
         finally
         {
@@ -980,6 +1032,242 @@ public sealed class Phase7EnvAndAgyWorkerTests
             Assert.Single(free!.Targets);
             Assert.Equal(new WorkerTierTarget("opencode", "opencode/custom:free"), free.Targets[0]);
             Assert.Null(reloaded.WorkerPolicy.FindTier("deep"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DispatchWorker_BackgroundAgy_PersistsBindingAndReusesResumeOnSecondDispatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-bg-bind-{Guid.NewGuid():N}");
+        string storePath = Path.Combine(tempDir, "worker-bindings.json");
+        Directory.CreateDirectory(tempDir);
+        string script1 = Path.Combine(tempDir, "fake-agy-1.cmd");
+        string script2 = Path.Combine(tempDir, "fake-agy-2.cmd");
+        File.WriteAllText(script1, "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho {\"conversation_id\":\"conv-bg-1001\",\"status\":\"success\",\"duration_seconds\":0.5,\"num_turns\":1,\"usage\":{\"input_tokens\":4200,\"output_tokens\":300,\"cache_read_tokens\":0,\"total_tokens\":4500}}\r\n");
+        File.WriteAllText(script2, "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho {\"conversation_id\":\"conv-bg-1001\",\"status\":\"success\",\"duration_seconds\":0.4,\"num_turns\":1,\"usage\":{\"input_tokens\":5100,\"output_tokens\":260,\"cache_read_tokens\":3900,\"total_tokens\":5360}}\r\n");
+
+        var jobMgr = new ProcessJobManager();
+        var store = new WorkerBindingStore(storePath);
+        var seenResumeIds = new List<string?>();
+
+        try
+        {
+            // 1. First background dispatch (cold_start)
+            object res1 = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "first background agy task",
+                allowedPaths: ["README.md"],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: WorkerTools.DefaultTimeoutMs,
+                jobManager: jobMgr,
+                model: "gemini-helium-high",
+                resumeSessionId: null,
+                binding: "bg-agy-reuse",
+                bindingStore: store,
+                bindingSettings: null,
+                verifyCmdApproved: false,
+                background: true,
+                invocationBuilder: (_, _, _, resumeId) =>
+                {
+                    seenResumeIds.Add(resumeId);
+                    return ($"\"{script1}\"", new Dictionary<string, string>(), true, null);
+                });
+
+            JsonObject node1 = System.Text.Json.JsonSerializer.SerializeToNode(res1)!.AsObject();
+            Assert.Equal("running", node1["status"]!.GetValue<string>());
+            Assert.Equal("cold_start", node1["binding"]!["status"]!.GetValue<string>());
+            string jobId1 = node1["jobId"]!.GetValue<string>();
+
+            // Lease must be held while job1 is running
+            Assert.False(store.TryAcquire("bg-agy-reuse", out _));
+
+            // Wait for job1 to finish and verify job_ctl status exposes persisted binding summary
+            JsonObject? status1 = null;
+            var deadline1 = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (DateTimeOffset.UtcNow < deadline1)
+            {
+                status1 = System.Text.Json.JsonSerializer.SerializeToNode(jobMgr.GetJobStatus(jobId1))!.AsObject();
+                if (status1["status"]!.GetValue<string>() != "running")
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+
+            Assert.NotNull(status1);
+            Assert.Equal("completed", status1!["status"]!.GetValue<string>());
+            Assert.True(status1["binding"]!["persisted"]!.GetValue<bool>());
+            Assert.Equal("conv-bg-1001", status1["binding"]!["sessionId"]!.GetValue<string>());
+            Assert.Equal(1, status1["binding"]!["dispatchCount"]!.GetValue<int>());
+
+            // Verify disk persistence
+            Assert.True(File.Exists(storePath));
+            var reloadedStore = new WorkerBindingStore(storePath);
+            WorkerBindingEntry? persistedEntry = reloadedStore.Get("bg-agy-reuse");
+            Assert.NotNull(persistedEntry);
+            Assert.Equal("conv-bg-1001", persistedEntry!.SessionId);
+            Assert.Equal(1, persistedEntry.DispatchCount);
+
+            // 2. Second background dispatch with same binding -> reused + passes --resume session id
+            object res2 = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "second background agy task",
+                allowedPaths: ["README.md"],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: WorkerTools.DefaultTimeoutMs,
+                jobManager: jobMgr,
+                model: "gemini-helium-high",
+                resumeSessionId: null,
+                binding: "bg-agy-reuse",
+                bindingStore: store,
+                bindingSettings: null,
+                verifyCmdApproved: false,
+                background: true,
+                invocationBuilder: (_, _, _, resumeId) =>
+                {
+                    seenResumeIds.Add(resumeId);
+                    var (builtCmd, _, _, _) = WorkerTools.BuildAgyInvocation("test", "gemini-helium-high", resumeId, agyExePath: "agy.exe");
+                    Assert.Contains("--resume conv-bg-1001", builtCmd);
+                    return ($"\"{script2}\"", new Dictionary<string, string>(), true, null);
+                });
+
+            JsonObject node2 = System.Text.Json.JsonSerializer.SerializeToNode(res2)!.AsObject();
+            Assert.Equal("running", node2["status"]!.GetValue<string>());
+            Assert.Equal("reused", node2["binding"]!["status"]!.GetValue<string>());
+            string jobId2 = node2["jobId"]!.GetValue<string>();
+
+            Assert.Equal(2, seenResumeIds.Count);
+            Assert.Null(seenResumeIds[0]);
+            Assert.Equal("conv-bg-1001", seenResumeIds[1]);
+
+            JsonObject? status2 = null;
+            var deadline2 = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (DateTimeOffset.UtcNow < deadline2)
+            {
+                status2 = System.Text.Json.JsonSerializer.SerializeToNode(jobMgr.GetJobStatus(jobId2))!.AsObject();
+                if (status2["status"]!.GetValue<string>() != "running")
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+
+            Assert.NotNull(status2);
+            Assert.Equal("completed", status2!["status"]!.GetValue<string>());
+            Assert.True(status2["binding"]!["persisted"]!.GetValue<bool>());
+            Assert.Equal(2, status2["binding"]!["dispatchCount"]!.GetValue<int>());
+            Assert.Equal(3900L, status2["binding"]!["lastCacheReadTokens"]!.GetValue<long>());
+
+            // Lease must be released after job2 completes
+            Assert.True(store.TryAcquire("bg-agy-reuse", out IDisposable? finalLease));
+            finalLease?.Dispose();
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DispatchWorker_BackgroundAgy_NonZeroExitReleasesLeaseAndPreservesExistingBinding()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-bg-fail-{Guid.NewGuid():N}");
+        string storePath = Path.Combine(tempDir, "worker-bindings.json");
+        Directory.CreateDirectory(tempDir);
+        string failScript = Path.Combine(tempDir, "fake-agy-fail.cmd");
+        File.WriteAllText(failScript, "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho transient failure 1>&2\r\nexit /b 1\r\n");
+
+        var jobMgr = new ProcessJobManager();
+        var store = new WorkerBindingStore(storePath);
+        store.RecordSuccess("bg-fail-alias", "agy", "gemini-helium-high", tempDir, "conv-keep-me", 1000, 0, wasReused: false);
+
+        try
+        {
+            object res = await WorkerTools.DispatchWorkerCoreAsync(
+                workdir: tempDir,
+                taskSpec: "failing background agy task",
+                allowedPaths: ["README.md"],
+                verifyCmd: null,
+                channel: "agy",
+                timeoutMs: WorkerTools.DefaultTimeoutMs,
+                jobManager: jobMgr,
+                model: "gemini-helium-high",
+                resumeSessionId: null,
+                binding: "bg-fail-alias",
+                bindingStore: store,
+                bindingSettings: null,
+                verifyCmdApproved: false,
+                background: true,
+                invocationBuilder: (_, _, _, _) => ($"\"{failScript}\"", new Dictionary<string, string>(), true, null));
+
+            JsonObject node = System.Text.Json.JsonSerializer.SerializeToNode(res)!.AsObject();
+            string jobId = node["jobId"]!.GetValue<string>();
+
+            JsonObject? status = null;
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                status = System.Text.Json.JsonSerializer.SerializeToNode(jobMgr.GetJobStatus(jobId))!.AsObject();
+                if (status["status"]!.GetValue<string>() != "running")
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+
+            Assert.NotNull(status);
+            Assert.Equal("failed", status!["status"]!.GetValue<string>());
+            Assert.False(status["binding"]!["persisted"]!.GetValue<bool>());
+            Assert.Equal("non_zero_exit", status["binding"]!["reason"]!.GetValue<string>());
+
+            // Existing binding entry should remain intact (not overwritten) and lease must be released
+            WorkerBindingEntry? existing = store.Get("bg-fail-alias");
+            Assert.NotNull(existing);
+            Assert.Equal("conv-keep-me", existing!.SessionId);
+            Assert.True(store.TryAcquire("bg-fail-alias", out IDisposable? lease));
+            lease?.Dispose();
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void WorkerBindingSettings_DefaultIdleTtlIs45Minutes_AndPreservesExistingConfig()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"cmcp-phase7-ttl-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string settingsPath = Path.Combine(tempDir, "runtime-settings.json");
+
+        try
+        {
+            Assert.Equal(45, new WorkerBindingSettings().IdleTtlMinutes);
+
+            var fresh = new RuntimeSettings(settingsPath, persistOnChange: false);
+            Assert.Equal(45, fresh.WorkerBindings.IdleTtlMinutes);
+
+            // Legacy JSON without workerBindings still deserializes cleanly with 45-min default
+            File.WriteAllText(settingsPath, """{"defaultShell":"bash"}""");
+            var legacy = new RuntimeSettings(settingsPath, persistOnChange: false);
+            Assert.Equal(45, legacy.WorkerBindings.IdleTtlMinutes);
+
+            // Explicit existing value is preserved
+            File.WriteAllText(settingsPath, """{"workerBindings":{"idleTtlMinutes":25,"maxInputTokens":90000,"maxDispatches":10}}""");
+            var custom = new RuntimeSettings(settingsPath, persistOnChange: false);
+            Assert.Equal(25, custom.WorkerBindings.IdleTtlMinutes);
+            Assert.Equal(90_000, custom.WorkerBindings.MaxInputTokens);
+            Assert.Equal(10, custom.WorkerBindings.MaxDispatches);
         }
         finally
         {

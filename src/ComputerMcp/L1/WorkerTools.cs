@@ -192,6 +192,7 @@ public static class WorkerTools
 
         string? specFile = null;
         bool specOwnershipTransferred = false;
+        bool bindingLeaseOwnershipTransferred = false;
         try
         {
         string tempRoot = Environment.GetEnvironmentVariable("COMPUTER_MCP_TEMP_DIR") ?? Path.GetTempPath();
@@ -305,8 +306,34 @@ public static class WorkerTools
             // If started in background or still running after timeoutMs, immediately return background handle so caller can track via job_ctl
             if (run.Status == "running" && run.JobId is not null)
             {
-                RegisterBackgroundSpecCleanup(jobManager, run.JobId, specFile);
+                object? initialBindingSummary = normalizedBinding is null ? null : new
+                {
+                    alias = normalizedBinding,
+                    status = bindingDecision?.Status ?? "running",
+                    rotatedReason = bindingDecision?.RotatedReason,
+                    persisted = false,
+                    state = "running",
+                };
+                if (initialBindingSummary is not null)
+                {
+                    jobManager.SetJobBindingSummary(run.JobId, initialBindingSummary);
+                }
+
+                RegisterBackgroundWorkerCompletion(
+                    jobManager,
+                    run.JobId,
+                    specFile,
+                    ch,
+                    candidateModel,
+                    fullWorkDir,
+                    normalizedBinding,
+                    activeStore,
+                    bindingDecision,
+                    effectiveResumeId,
+                    resumeSessionId,
+                    bindingLease);
                 specOwnershipTransferred = true;
+                bindingLeaseOwnershipTransferred = true;
                 return new
                 {
                     status = "running",
@@ -314,12 +341,7 @@ public static class WorkerTools
                     channelUsed = ch,
                     jobId = run.JobId,
                     specFile,
-                    binding = normalizedBinding is null ? null : new
-                    {
-                        alias = normalizedBinding,
-                        status = bindingDecision?.Status ?? "running",
-                        rotatedReason = bindingDecision?.RotatedReason,
-                    },
+                    binding = initialBindingSummary,
                     stdoutTail = run.Stdout,
                     stderrTail = run.Stderr,
                     note = background
@@ -553,7 +575,10 @@ public static class WorkerTools
         }
         finally
         {
-            bindingLease?.Dispose();
+            if (!bindingLeaseOwnershipTransferred)
+            {
+                bindingLease?.Dispose();
+            }
             if (!specOwnershipTransferred && specFile is not null)
             {
                 TryDeleteTempSpecFile(specFile);
@@ -589,42 +614,125 @@ public static class WorkerTools
             && fileName.Length > "worker-spec-.md".Length;
     }
 
-    private static void RegisterBackgroundSpecCleanup(ProcessJobManager jobManager, string jobId, string specFile)
+    private static void RegisterBackgroundWorkerCompletion(
+        ProcessJobManager jobManager,
+        string jobId,
+        string specFile,
+        string channel,
+        string? candidateModel,
+        string fullWorkDir,
+        string? normalizedBinding,
+        WorkerBindingStore? activeStore,
+        WorkerBindingDecision? bindingDecision,
+        string? effectiveResumeId,
+        string? explicitResumeSessionId,
+        IDisposable? bindingLease)
     {
-        int cleaned = 0;
-        void CleanupOnce()
+        int finalized = 0;
+        void FinalizeOnce(JobBackgroundCompletion completion)
         {
-            if (Interlocked.Exchange(ref cleaned, 1) == 0)
+            if (Interlocked.Exchange(ref finalized, 1) != 0)
+            {
+                return;
+            }
+
+            try
             {
                 TryDeleteTempSpecFile(specFile);
+
+                if (normalizedBinding is null || activeStore is null)
+                {
+                    return;
+                }
+
+                if (string.Equals(channel, "agy", StringComparison.OrdinalIgnoreCase))
+                {
+                    string finalStatus = bindingDecision?.Status ?? "cold_start";
+                    string? finalRotatedReason = bindingDecision?.RotatedReason;
+                    AgyRunMetadata? agyMeta = TryParseAgyJsonOutput(completion.Stdout);
+                    bool hitRateLimit = RateLimitRegex.IsMatch(completion.Stdout) || RateLimitRegex.IsMatch(completion.Stderr);
+
+                    if (completion.Status == JobStatus.Completed &&
+                        completion.ExitCode == 0 &&
+                        !hitRateLimit &&
+                        !string.IsNullOrWhiteSpace(agyMeta?.ConversationId))
+                    {
+                        bool wasReused = string.Equals(bindingDecision?.Status, "reused", StringComparison.Ordinal);
+                        WorkerBindingEntry saved = activeStore.RecordSuccess(
+                            normalizedBinding,
+                            "agy",
+                            ResolveAgyModel(candidateModel),
+                            fullWorkDir,
+                            agyMeta.ConversationId!,
+                            agyMeta.Usage?.InputTokens,
+                            agyMeta.Usage?.CacheReadTokens,
+                            wasReused);
+
+                        jobManager.SetJobBindingSummary(jobId, new
+                        {
+                            alias = saved.Alias,
+                            status = finalStatus,
+                            rotatedReason = finalRotatedReason,
+                            persisted = true,
+                            state = "persisted",
+                            sessionId = saved.SessionId,
+                            dispatchCount = saved.DispatchCount,
+                            lastInputTokens = saved.LastInputTokens,
+                            lastCacheReadTokens = saved.LastCacheReadTokens,
+                        });
+                    }
+                    else
+                    {
+                        bool invalidated = false;
+                        if (completion.Status != JobStatus.Killed &&
+                            completion.ExitCode != 0 &&
+                            !hitRateLimit &&
+                            !string.IsNullOrWhiteSpace(effectiveResumeId) &&
+                            string.IsNullOrWhiteSpace(explicitResumeSessionId) &&
+                            LooksLikeResumeSessionError(completion.Stdout, completion.Stderr))
+                        {
+                            invalidated = activeStore.Invalidate(normalizedBinding);
+                        }
+
+                        string reason = completion.Status == JobStatus.Killed
+                            ? "killed"
+                            : hitRateLimit
+                                ? "rate_limited"
+                                : completion.ExitCode != 0
+                                    ? "non_zero_exit"
+                                    : "missing_conversation_id";
+
+                        jobManager.SetJobBindingSummary(jobId, new
+                        {
+                            alias = normalizedBinding,
+                            status = finalStatus,
+                            rotatedReason = finalRotatedReason,
+                            persisted = false,
+                            state = invalidated ? "invalidated" : "not_persisted",
+                            invalidated,
+                            reason,
+                        });
+                    }
+                }
+                else
+                {
+                    jobManager.SetJobBindingSummary(jobId, new
+                    {
+                        alias = normalizedBinding,
+                        status = "unsupported_channel",
+                        persisted = false,
+                        state = "unsupported_channel",
+                        note = $"通道 '{channel}' 暂不支持持久对话绑定，本次已降级为无状态执行（当前仅 agy 支持）。",
+                    });
+                }
             }
-        }
-
-        Action<JobCompletionInfo>? handler = null;
-        handler = info =>
-        {
-            if (!string.Equals(info.JobId, jobId, StringComparison.Ordinal)) return;
-            jobManager.OnJobCompleted -= handler;
-            CleanupOnce();
-        };
-        jobManager.OnJobCompleted += handler;
-
-        // Guard against the narrow race where the background job exited before subscribing
-        try
-        {
-            object statusObj = jobManager.GetJobStatus(jobId, tailLines: 1);
-            string? status = statusObj.GetType().GetProperty("status")?.GetValue(statusObj) as string;
-            if (!string.Equals(status, "running", StringComparison.OrdinalIgnoreCase))
+            finally
             {
-                jobManager.OnJobCompleted -= handler;
-                CleanupOnce();
+                bindingLease?.Dispose();
             }
         }
-        catch
-        {
-            jobManager.OnJobCompleted -= handler;
-            CleanupOnce();
-        }
+
+        jobManager.RegisterJobFinalizer(jobId, FinalizeOnce);
     }
 
     public static string ResolveAgyModel(string? explicitModel = null)

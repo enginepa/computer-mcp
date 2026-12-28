@@ -43,6 +43,13 @@ public sealed record CommandRunResult(
     string? JobId = null,
     string? ShellUsed = null);
 
+public sealed record JobBackgroundCompletion(
+    string JobId,
+    JobStatus Status,
+    int? ExitCode,
+    string Stdout,
+    string Stderr);
+
 public sealed record ManagedJobStatusSnapshot(
     string JobId,
     string Label,
@@ -53,16 +60,21 @@ public sealed record ManagedJobStatusSnapshot(
     string? EndedAt,
     long ElapsedMs,
     string StdoutTail,
-    string StderrTail);
+    string StderrTail,
+    object? Binding = null);
 
 public sealed class ManagedJob
 {
     private readonly object _bufLock = new();
     private readonly StringBuilder _stdout = new();
     private readonly StringBuilder _stderr = new();
+    private readonly TaskCompletionSource _finalizerDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Action<JobBackgroundCompletion>? _finalizer;
+    private object? _bindingSummary;
     private int _isBackground;
     private int _exitObserved;
     private int _completionFired;
+    private int _finalizerExecuted;
 
     public required string JobId { get; init; }
     public required string Label { get; init; }
@@ -74,8 +86,16 @@ public sealed class ManagedJob
     public DateTimeOffset? EndedAt { get; set; }
     public JobStatus Status { get; set; } = JobStatus.Running;
     public int? ExitCode { get; set; }
+    internal Task? OutputDrainTask { get; set; }
+
+    public object? BindingSummary
+    {
+        get => Volatile.Read(ref _bindingSummary);
+        set => Volatile.Write(ref _bindingSummary, value);
+    }
 
     public bool IsBackground => Volatile.Read(ref _isBackground) == 1;
+    internal bool HasFinalizer => Volatile.Read(ref _finalizer) is not null;
     internal bool MarkBackground()
     {
         Volatile.Write(ref _isBackground, 1);
@@ -83,6 +103,55 @@ public sealed class ManagedJob
     }
     internal void MarkExitObserved() => Volatile.Write(ref _exitObserved, 1);
     internal bool TryClaimCompletionEvent() => Interlocked.CompareExchange(ref _completionFired, 1, 0) == 0;
+
+    internal bool TryRegisterFinalizer(Action<JobBackgroundCompletion> finalizer)
+    {
+        Volatile.Write(ref _finalizer, finalizer);
+        return Volatile.Read(ref _exitObserved) == 1;
+    }
+
+    internal void ExecuteFinalizerOnce()
+    {
+        Action<JobBackgroundCompletion>? fn = Volatile.Read(ref _finalizer);
+        if (fn is null)
+        {
+            return;
+        }
+        if (Interlocked.Exchange(ref _finalizerExecuted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var (stdout, stderr) = SnapshotOutput();
+            fn(new JobBackgroundCompletion(JobId, Status, ExitCode, stdout, stderr));
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[ProcessJobManager] Job finalizer failed for {JobId}: {ex.Message}");
+        }
+        finally
+        {
+            _finalizerDone.TrySetResult();
+        }
+    }
+
+    internal void WaitForFinalizerIfNeeded(int timeoutMs = 2000)
+    {
+        if (Status == JobStatus.Running || !HasFinalizer || _finalizerDone.Task.IsCompleted)
+        {
+            return;
+        }
+        try
+        {
+            _finalizerDone.Task.Wait(timeoutMs);
+        }
+        catch
+        {
+            // Best-effort wait; never block status queries indefinitely
+        }
+    }
 
     public void AppendStdout(string? line)
     {
@@ -313,6 +382,7 @@ public sealed class ProcessJobManager
         var exitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var stdoutEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stderrEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        job.OutputDrainTask = Task.WhenAll(stdoutEof.Task, stderrEof.Task);
         proc.OutputDataReceived += (_, e) =>
         {
             if (e.Data is null) stdoutEof.TrySetResult();
@@ -427,6 +497,40 @@ public sealed class ProcessJobManager
         }
     }
 
+    public void SetJobBindingSummary(string jobId, object? bindingSummary)
+    {
+        if (_jobs.TryGetValue(jobId, out ManagedJob? job))
+        {
+            job.BindingSummary = bindingSummary;
+        }
+    }
+
+    public void RegisterJobFinalizer(string jobId, Action<JobBackgroundCompletion> finalizer)
+    {
+        if (!_jobs.TryGetValue(jobId, out ManagedJob? job))
+        {
+            try
+            {
+                finalizer(new JobBackgroundCompletion(jobId, JobStatus.Failed, -1, string.Empty, string.Empty));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[ProcessJobManager] Immediate finalizer failed for missing job {jobId}: {ex.Message}");
+            }
+            return;
+        }
+
+        if (job.TryRegisterFinalizer(finalizer))
+        {
+            Task drain = job.OutputDrainTask ?? Task.CompletedTask;
+            if (!drain.IsCompleted)
+            {
+                try { drain.Wait(1000); } catch { }
+            }
+            job.ExecuteFinalizerOnce();
+        }
+    }
+
     public bool TryGetJobStatusSnapshot(string jobId, int tailLines, out ManagedJobStatusSnapshot? snapshot, string? sessionId = null)
     {
         if (!_jobs.TryGetValue(jobId, out var job))
@@ -436,6 +540,7 @@ public sealed class ProcessJobManager
         }
 
         EnsureJobOwnership(job, sessionId);
+        job.WaitForFinalizerIfNeeded();
         var (stdout, stderr) = job.SnapshotOutput();
         snapshot = new ManagedJobStatusSnapshot(
             job.JobId,
@@ -447,7 +552,8 @@ public sealed class ProcessJobManager
             job.EndedAt?.ToString("O"),
             (long)((job.EndedAt ?? DateTimeOffset.UtcNow) - job.StartedAt).TotalMilliseconds,
             TailLines(stdout, tailLines),
-            TailLines(stderr, Math.Max(20, tailLines / 2)));
+            TailLines(stderr, Math.Max(20, tailLines / 2)),
+            job.BindingSummary);
         return true;
     }
 
@@ -468,6 +574,7 @@ public sealed class ProcessJobManager
             startedAt = snap.StartedAt,
             endedAt = snap.EndedAt,
             elapsedMs = snap.ElapsedMs,
+            binding = snap.Binding,
             stdoutTail = snap.StdoutTail,
             stderrTail = snap.StderrTail,
         };
@@ -490,6 +597,14 @@ public sealed class ProcessJobManager
             }
             job.Status = JobStatus.Killed;
             job.EndedAt = DateTimeOffset.UtcNow;
+            if (job.Process.HasExited)
+            {
+                job.MarkExitObserved();
+                if (job.IsBackground)
+                {
+                    ScheduleCompletionNotification(job, job.OutputDrainTask ?? Task.CompletedTask, Task.CompletedTask);
+                }
+            }
             return new { jobId, killed = true };
         }
         catch (Exception ex)
@@ -512,6 +627,14 @@ public sealed class ProcessJobManager
                 }
                 job.Status = JobStatus.Killed;
                 job.EndedAt = DateTimeOffset.UtcNow;
+                if (job.Process.HasExited)
+                {
+                    job.MarkExitObserved();
+                    if (job.IsBackground)
+                    {
+                        ScheduleCompletionNotification(job, job.OutputDrainTask ?? Task.CompletedTask, Task.CompletedTask);
+                    }
+                }
                 killedCount++;
             }
             catch
@@ -792,9 +915,6 @@ public sealed class ProcessJobManager
     {
         if (!job.TryClaimCompletionEvent()) return;
 
-        var handler = OnJobCompleted;
-        if (handler is null) return;
-
         _ = Task.Run(async () =>
         {
             try
@@ -802,6 +922,11 @@ public sealed class ProcessJobManager
                 await Task.WhenAny(Task.WhenAll(stdoutEof, stderrEof), Task.Delay(1000)).ConfigureAwait(false);
             }
             catch { }
+
+            job.ExecuteFinalizerOnce();
+
+            var handler = OnJobCompleted;
+            if (handler is null) return;
 
             try
             {

@@ -1886,7 +1886,7 @@ public sealed class McpServer
         new
         {
             name = "dispatch_worker",
-            description = "CLI worker (agy/dsh/opencode/claude; pass tier).",
+            description = "CLI worker (tier; fixed binding reuses agy).",
             annotations = Annot(false, true, false),
             inputSchema = new
             {

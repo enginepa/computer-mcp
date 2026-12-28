@@ -202,7 +202,7 @@ public sealed class NotificationSettings
 
 public sealed class WorkerBindingSettings
 {
-    public int IdleTtlMinutes { get; set; } = 10;
+    public int IdleTtlMinutes { get; set; } = 45;
     public long MaxInputTokens { get; set; } = 80_000;
     public int MaxDispatches { get; set; } = 8;
 
