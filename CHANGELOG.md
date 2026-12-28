@@ -2,14 +2,70 @@
 
 All notable changes to `ComputerMcp` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Conditional Rules Indexing & Compaction-Resilient Pointer Keepalive (`WorkspaceRulesInjector`)**:
+  - Indexed `.agents/rules/*.md` as compact `[rules-index]` on-demand paths instead of inflating full rule bodies, with a dedicated 3 KB index reserve (when budget >= 8 KB) and graceful per-line truncation.
+  - Added lightweight `[rules-reminder]` pointer keepalive emitted after 20 calls or 15 minutes idle (configurable) when a long-lived `Mcp-Session-Id` produces no new rule deltas, keeping rule/skill paths visible after context compaction without resending full bodies.
+- **Configurable Screenshot Defaults (`RuntimeSettings`, `GuiServer`, `SettingsUiPage`, `AndroidRootGuiBackend`)**:
+  - Added hot-reloadable `ScreenshotFormat` (`jpeg`/`png`), `ScreenshotQuality` (`30–95`), and `ScreenshotMaxWidth` (`0` or `320–3840`) settings exposed in `/ui`.
+  - Wired defaults into Windows `GuiServer.take_screenshot` and accepted the parameters in `AndroidRootGuiBackend.take_screenshot` (noting PNG fallback while a native JPEG/resize encoder is not bundled on Android).
+- **Dynamic Version Resolution (`AppVersion`)**:
+  - Replaced hardcoded `"1.7.1"` version strings across `Program`, `McpServer`, `GuiServer`, `McpGatewayHost`, `StdioUpstreamHost`, and `SettingsUiPage` with `AppVersion.Current` derived from assembly metadata (`1.8.1`).
+
+### Fixed
+- **Job-ID-Based `agy` Worker Continuation (`WorkerTools`, `WorkerBindingStore`, `McpServer`, `ProcessJobManager`, `RuntimeSettings`, `SettingsUiPage`)**:
+  - Replaced manual `binding` aliases on `dispatch_worker` with `fromJobId`: every `agy` dispatch automatically persists `jobId -> conversationId` (with 200-entry auto-pruning and 45-minute default idle TTL), holds in-flight concurrency leases until background exit (`ERR_WORKER_JOB_BUSY` if still running), and transparently falls back to a fresh session (`sessionStatus: "fresh_fallback"` + `fallbackReason`) when expired, missing, or when `workdir`/model changes.
+  - Registered one-shot job finalizers (`RegisterJobFinalizer` / `WaitForFinalizerIfNeeded`) and persisted session summaries onto `ManagedJobStatusSnapshot.Binding` (`SetJobBindingSummary`).
+- **Approval Notification Click Routing & Mobile Button Layout (`TrayIconHost`, `JobNotifier`, `McpGatewayHost`, `SettingsUiPage`, `Program`)**:
+  - Extended `JobNotifier` toast handler to pass `clickPath`/`clickUrl` (`approvePath` / `approveUrl`) so clicking a Windows tray balloon opens `/ui/approve/{id}?sig=...` directly via `TrayIconHost.ResolveBalloonClickUrl`.
+  - Kept Approve/Deny buttons on a single horizontal row (`flex-wrap: nowrap`, `white-space: nowrap`) on both `/ui/approve` and mobile `/ui` viewports, and added a link back to `/ui` on the approval page.
+- **Android Root Module & Android 17 GUI Compatibility (`packaging/android-module/`, `AndroidRootGuiBackend`)**:
+  - Hardened `service.sh` with atomic `busybox flock` locking, boot-completed wait, `.env.local` loading, and 5 MB log rotation; updated `action.sh` and `uninstall.sh` with cmdline-verified PID matching and health polling.
+  - Expanded `webroot/index.html` WebUI with gateway start/stop/restart controls, OAuth password copy/show/reset, and live log viewing.
+  - Added `StripBundledLdLibraryPath` in child processes so bundled OpenSSL 3 libraries do not shadow system BoringSSL/Termux libraries; added `dumpsys window` fallback for `mCurrentFocus`; switched app launch to `cmd package resolve-activity --brief` + `am start -n` (with `/system/bin/sh /system/bin/monkey` fallback); trimmed leading `{` from `realActivity=` parsing.
+
+### Changed
+- **Copyright Header Cleanup**:
+  - Unified and simplified GPL-3.0-only SPDX copyright headers across source and test files to `enginepa` (`b5ad407`, `7304634`).
+
+## [1.8.1] - 2026-12-27
+
+### Added
+- **Zero-Dependency Web Push Notifications (`WebPushService`, `StateStore`, `McpGatewayHost`, `SettingsUiPage`)**:
+  - Implemented RFC 8291 (`aes128gcm`) payload encryption and RFC 8292 (VAPID ES256) signing with persistent VAPID keys and subscriptions in SQLite (`computermcp.db`), zero third-party push SDKs.
+  - Added `/ui/sw.js`, `/ui/manifest.webmanifest`, `/api/webpush/status`, `/api/webpush/subscribe`, `/api/webpush/unsubscribe`, `/api/webpush/test`, and subscription controls in `/ui`.
+  - Automatic pruning on HTTP `404`/`410` push responses and SSRF/HTTPS validation on push endpoints; wired to long-running job completion and `approval_required` events.
+- **Android Root GUI Backend, Bionic SQLite Resolver & Root Module (`AndroidRootGuiBackend`, `BionicSqliteResolver`, `packaging/android-module/`)**:
+  - Added `AndroidRootGuiBackend` implementing `IGuiBackend` with 12 tools (`get_screen_snapshot`, `click_element`, `type_into_element`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `type_text`, `key_press`, `take_screenshot`, `list_windows`, `focus_window`, `run_steps`) using native `uiautomator`, `screencap`, `input`, `wm`, `dumpsys`, and `am`/`monkey`.
+  - Added `BionicSqliteResolver` to fall back to `/system/lib64/libsqlite.so` (or `/system/lib/libsqlite.so`) on Android Bionic hosts where glibc-linked `libe_sqlite3.so` cannot load.
+  - Added generic Magisk / KernelSU / APatch module packaging (`packaging/android-module/build-android-module.sh`, renamed from `packaging/android-ksu/`).
+- **OAuth `/authorize` Bilingual i18n (`McpGatewayHost`, `scripts/install.ps1`)**:
+  - Added zh/en localization (`lang` query/form param + `Accept-Language` detection) and clearer `COMPUTER_MCP_GATEWAY_PASSWORD` hints to `/authorize` error/CSRF/rate-limit responses and the Windows installer.
+
+### Changed
+- **Windows Logon Launch Wrapper (`scripts/install.ps1`)**:
+  - Switched scheduled-task startup to a zero-flash `wscript.exe` wrapper (`start-gateway.vbs`) with a 5-second logon delay (`PT5S`).
+- **Release Packaging & Prerelease Gating (`.github/workflows/release.yml`)**:
+  - Bundled Bionic OpenSSL 3 (`libssl.so.3` / `libcrypto.so.3`) for `linux-bionic-arm64`, handled unversioned OpenSSL 3 build outputs, and fixed `pipefail` SIGPIPE on `llvm-nm | grep -q`.
+  - Auto-detected prerelease tags (`*-*` -> `--prerelease`) and gated stable releases to exclude unverified experimental assets (`*-android-module-*.zip`, `*-linux-bionic-*.tar.gz`, `*-osx-*.tar.gz`).
+
 ## [1.7.1] - 2026-12-25
 
 ### Added
+- **Browser Bridge `run_steps` Batch Tool (`extensions/browser-bridge`)**:
+  - Added `run_steps` (1–25 sequential browser actions: `click`, `type`, `select_option`, `press_key`, `scroll`, `wait_for`, `wait_ms`, `navigate`, `get_text`) with `stopOnError`, optional `includeSnapshotAfter`, and sensitive input redaction (15 browser-bridge tools total).
+- **Dual-Package Release Workflow & Windows Installer (`.github/workflows/release.yml`, `scripts/install.ps1`)**:
+  - Added automated multi-platform release packaging (`self-contained` and `framework-dependent` variants) and an interactive Windows PowerShell installer supporting standard user, elevated admin, and portable modes.
 - **`/ui` Sensitive Read Blocking & Non-Readable Directories (`SettingsUiPage`, `FileTools`, `SearchTools`)**:
   - Exposed **Egress DLP toggle (`egressDlpEnabled`)** and **Non-Readable Directories / Path Rules (`sensitiveReadDenyPaths`)** directly in `/ui` under Security & Workspace Trust, giving users full control to restrict directories or allow reading keys when needed.
   - Enforced `EgressDlp.CheckReadPath` consistently across `list_dir` (including group `AllowedReadRoots`), `find_files` (with `--` separator before `fd` pattern), and `read_file` / `grep_code`.
 
 ### Fixed
+- **Post-Tag Security Hardening & Clean Defaults (`4e268cd`)**:
+  - Enforced per-group `AllowedReadRoots` even when `EgressDlpEnabled` is `false`, expanded `~` and normalized trailing separators in custom deny rules, passed `group` and `sessionId` consistently through `SearchTools`, `FileTools`, and `WorkerTools`, handled early spawned-job completions in `ApprovalQueue`, and enforced single `Origin` header plus scheme/port matching on mutating control-plane APIs.
+  - Removed hardcoded client timeout overrides and model IDs from `RuntimeSettings` defaults (`CreateDefaultClientTimeoutOverrides` now empty; `WorkerPolicySettings` default tiers omit fixed model names).
 - **Approval Queue Concurrency, Session Isolation & Paused Guard (`ApprovalQueue`, `ProcessJobManager`, `McpServer`, `McpGatewayHost`)**:
   - Replaced boolean `SyncWaitActive` with lock-protected `SyncWaiters` refcount, merged waiter decrement and decision consumption under a single lock, and handled external cancellation cleanly (`approved_awaiting_retry` for no-executor tools).
   - Bound `ManagedJob` to its originating `SessionId`, rejected wildcard `Mcp-Session-Id: *`, and enforced session ownership (`ERR_APPROVAL_MISMATCH`) across `job_ctl` (`list`/`status`/`read_output`/`send_input`/`kill`).
