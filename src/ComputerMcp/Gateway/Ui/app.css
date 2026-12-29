@@ -1262,12 +1262,12 @@ select.compact-select {
   background: rgba(0, 0, 0, 0.32);
 }
 
-/* Main Canvas — anchored left beside primary rail so sub-navs never float detached in the center */
+/* Main Canvas — full-width fluid workspace beside primary rail (no center void, no right-edge cutoff) */
 main.main-canvas {
   width: 100%;
-  max-width: 1680px;
+  max-width: none;
   margin: 0;
-  padding: 28px 32px 48px;
+  padding: 28px 36px 48px;
   flex: 1 1 auto;
   min-width: 0;
 }
