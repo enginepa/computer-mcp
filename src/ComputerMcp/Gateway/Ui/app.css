@@ -1262,12 +1262,12 @@ select.compact-select {
   background: rgba(0, 0, 0, 0.32);
 }
 
-/* Main Canvas — full-width fluid workspace beside primary rail (no center void, no right-edge cutoff) */
+/* Main Canvas — fluid shell; standard views center cleanly, sub-nav views dock flush to primary rail */
 main.main-canvas {
   width: 100%;
   max-width: none;
   margin: 0;
-  padding: 28px 36px 48px;
+  padding: 0;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -1276,6 +1276,23 @@ main.main-canvas {
   display: none;
   gap: 20px;
   min-width: 0;
+  width: 100%;
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 28px 36px 48px;
+}
+
+#pane-logs,
+#pane-jobs {
+  max-width: 1500px;
+}
+
+#pane-groups,
+#pane-settings {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  min-height: calc(100vh - var(--topbar-h));
 }
 
 .view-pane.active {
@@ -2101,12 +2118,13 @@ main.main-canvas {
   font-weight: var(--weight-medium);
 }
 
-/* ==================== VIEW 2: Groups (Master-Detail) ==================== */
+/* ==================== VIEW 2: Groups (Docked Master-Detail) ==================== */
 .master-detail {
   display: grid;
-  grid-template-columns: 304px minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: 296px minmax(0, 1fr);
+  gap: 0;
   align-items: start;
+  min-height: calc(100vh - var(--topbar-h));
 }
 
 .md-list-pane {
@@ -2114,6 +2132,22 @@ main.main-canvas {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  position: sticky;
+  top: var(--topbar-h);
+  height: calc(100vh - var(--topbar-h));
+  border-radius: 0;
+  border-top: 0;
+  border-bottom: 0;
+  border-left: 0;
+  border-right: 1px solid var(--border-hairline);
+  background: rgba(13, 17, 23, 0.62);
+  box-shadow: none;
+}
+
+.md-detail-pane {
+  width: calc(100% - 72px);
+  max-width: 1080px;
+  margin: 28px auto 48px;
 }
 
 .md-list-head {
@@ -2994,25 +3028,26 @@ main.main-canvas {
   min-height: 340px;
 }
 
-/* ==================== VIEW 7: Settings (Sub-Navigated Key-Control) ==================== */
+/* ==================== VIEW 7: Settings (Docked Sub-Nav + Centered Content) ==================== */
 .settings-layout {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr);
-  gap: 24px;
+  grid-template-columns: 244px minmax(0, 1fr);
+  gap: 0;
   align-items: start;
+  min-height: calc(100vh - var(--topbar-h));
 }
 
 .settings-subnav {
   position: sticky;
-  top: calc(var(--topbar-h) + 24px);
+  top: var(--topbar-h);
+  height: calc(100vh - var(--topbar-h));
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-card);
+  padding: 20px 14px;
+  border-radius: 0;
+  border-right: 1px solid var(--border-hairline);
+  background: rgba(13, 17, 23, 0.62);
 }
 
 .subnav-item {
@@ -3060,6 +3095,10 @@ main.main-canvas {
 
 .settings-content {
   min-width: 0;
+  width: 100%;
+  max-width: 1060px;
+  margin: 0 auto;
+  padding: 28px 36px 48px;
 }
 
 .settings-pane {
@@ -3623,8 +3662,32 @@ main.main-canvas {
     text-align: left;
   }
 
+  .view-pane,
+  #pane-groups,
+  #pane-settings {
+    padding: 16px 14px 36px;
+    min-height: 0;
+  }
+
   .master-detail {
     grid-template-columns: 1fr;
+    gap: var(--space-3);
+    min-height: 0;
+  }
+
+  .md-list-pane {
+    position: static;
+    height: auto;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-card);
+  }
+
+  .md-detail-pane {
+    width: 100%;
+    max-width: none;
+    margin: 0;
   }
 
   .module-matrix {
@@ -3664,14 +3727,24 @@ main.main-canvas {
   .settings-layout {
     grid-template-columns: 1fr;
     gap: var(--space-3);
+    min-height: 0;
   }
 
   .settings-subnav {
     position: static;
+    height: auto;
     flex-direction: row;
     overflow-x: auto;
-    padding-bottom: 4px;
+    padding: 6px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
     gap: 6px;
+  }
+
+  .settings-content {
+    max-width: none;
+    padding: 0;
   }
 
   .subnav-item {
