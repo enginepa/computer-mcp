@@ -46,7 +46,7 @@
   <div id="appShell" class="app-shell">
     <div id="railBackdrop" class="rail-backdrop" onclick="closeMobileRail()" aria-hidden="true"></div>
 
-    <!-- Grouped Left Navigation Rail (232px / 64px collapsed) -->
+    <!-- Grouped Left Navigation Rail (256px / 68px collapsed) -->
     <aside id="appRail" class="rail" aria-label="Primary navigation">
       <div class="rail-header">
         <a class="rail-brand" href="#overview" onclick="event.preventDefault();switchTab('overview')" title="ComputerMcp 控制台">
@@ -198,23 +198,43 @@
           <!-- Unified 5-Metric Segmented Telemetry Strip -->
           <div class="telemetry-strip" aria-label="Telemetry metrics">
             <div class="metric-seg">
-              <div class="metric-label" data-i18n="kpiCalls">累计调用</div>
+              <div class="metric-label-row">
+                <span class="metric-label" data-i18n="kpiCalls">累计调用</span>
+                <span class="metric-icon tone-sky" aria-hidden="true">
+                  <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                </span>
+              </div>
               <div id="kpiCalls" class="metric-value mono">0</div>
               <div class="metric-meta mono" id="kpiCallsMeta">-</div>
             </div>
             <div class="metric-seg">
-              <div class="metric-label" data-i18n="kpiErrors">错误数</div>
+              <div class="metric-label-row">
+                <span class="metric-label" data-i18n="kpiErrors">错误数</span>
+                <span class="metric-icon tone-rose" aria-hidden="true">
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                </span>
+              </div>
               <div id="kpiErrors" class="metric-value mono">0</div>
               <div class="metric-meta mono" id="kpiErrorsMeta">0%</div>
             </div>
             <div class="metric-seg">
-              <div class="metric-label" data-i18n="kpiTotalTok">估算 Token</div>
+              <div class="metric-label-row">
+                <span class="metric-label" data-i18n="kpiTotalTok">估算 Token</span>
+                <span class="metric-icon tone-indigo" aria-hidden="true">
+                  <svg class="icon" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                </span>
+              </div>
               <div id="kpiTotalTok" class="metric-value mono">0</div>
               <div class="metric-meta mono" id="kpiTotalTokMeta">-</div>
             </div>
             <div class="metric-seg metric-hero">
               <div class="metric-label-row">
-                <span class="metric-label" data-i18n="kpiSavedTok">省下图像 Token</span>
+                <span class="metric-label-with-icon">
+                  <span class="metric-icon tone-emerald" aria-hidden="true">
+                    <svg class="icon" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  </span>
+                  <span class="metric-label" data-i18n="kpiSavedTok">省下图像 Token</span>
+                </span>
                 <span id="kpiSavedPct" class="metric-accent-pct mono">0%</span>
               </div>
               <div id="kpiSavedTok" class="metric-value mono is-accent">0</div>
@@ -223,7 +243,12 @@
               </div>
             </div>
             <div class="metric-seg">
-              <div class="metric-label" data-i18n="kpiSchemaTok">Schema 开销</div>
+              <div class="metric-label-row">
+                <span class="metric-label" data-i18n="kpiSchemaTok">Schema 开销</span>
+                <span class="metric-icon tone-amber" aria-hidden="true">
+                  <svg class="icon" viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                </span>
+              </div>
               <div id="kpiSchemaTok" class="metric-value mono">0</div>
               <div class="metric-meta mono" id="kpiSchemaPct">0% of 200k</div>
             </div>

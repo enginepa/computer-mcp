@@ -2617,29 +2617,29 @@ public sealed class McpGatewayHost
               <title>ComputerMcp 审批</title>
               <style>
                 *,*::before,*::after{box-sizing:border-box;}
-                html{color-scheme:dark;background:#090b0f;overflow-x:clip;}
-                body{margin:0;min-height:100vh;padding:20px 16px;background:#090b0f;color:#e8edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-size:14px;line-height:1.5;display:flex;align-items:center;justify-content:center;-webkit-font-smoothing:antialiased;overflow-x:clip;}
-                .card{width:100%;max-width:520px;background:#0f1318;border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:24px;}
-                .brand{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:16px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.08);}
-                .brand-left{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#e8edf3;}
-                .brand-mark{width:28px;height:28px;border-radius:6px;background:#161b22;border:1px solid rgba(255,255,255,0.08);display:inline-flex;align-items:center;justify-content:center;color:#38bdf8;flex-shrink:0;}
-                .badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:500;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border:1px solid rgba(255,255,255,0.1);background:#161b22;color:#9aa5b4;white-space:nowrap;}
-                .badge.ok{color:#34d399;border-color:rgba(52,211,153,0.28);background:rgba(52,211,153,0.1);}
-                .badge.warn{color:#f5b942;border-color:rgba(245,185,66,0.3);background:rgba(245,185,66,0.1);}
-                .badge.bad{color:#f87171;border-color:rgba(248,113,113,0.3);background:rgba(248,113,113,0.1);}
-                h1{font-size:16px;font-weight:600;margin:0 0 12px;color:#e8edf3;}
-                pre{margin:0;white-space:pre-wrap;word-break:break-word;background:#090b0f;border:1px solid rgba(255,255,255,0.08);padding:12px 16px;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.55;color:#e8edf3;max-height:50vh;overflow:auto;}
-                .approval-form{display:flex;flex-wrap:nowrap;gap:12px;margin-top:20px;}
-                .btn{flex:1 1 0;min-height:48px;padding:0 16px;border:1px solid transparent;border-radius:8px;font-family:inherit;font-size:15px;font-weight:600;white-space:nowrap;cursor:pointer;transition:background 140ms ease,border-color 140ms ease,transform 140ms ease;}
+                html{color-scheme:dark;background:#090c12;overflow-x:clip;}
+                body{margin:0;min-height:100vh;padding:24px 16px;background-color:#090c12;background-image:radial-gradient(ellipse 75% 38% at 50% -12%,rgba(56,189,248,0.10),transparent 68%),radial-gradient(ellipse 46% 32% at 92% -4%,rgba(14,165,233,0.06),transparent 62%);color:#ecf1f7;font-family:"Segoe UI Variable Display","Segoe UI Variable Text","Inter","MiSans","HarmonyOS Sans SC","PingFang SC",-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif;font-size:15px;line-height:1.55;display:flex;align-items:center;justify-content:center;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;font-feature-settings:"cv02","cv03","cv04","cv11";overflow-x:clip;}
+                .card{width:100%;max-width:560px;background:linear-gradient(180deg,rgba(255,255,255,0.032) 0%,rgba(255,255,255,0) 100%),rgba(20,27,38,0.90);backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%);border:1px solid rgba(255,255,255,0.12);border-radius:14px;padding:28px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.09),0 18px 44px rgba(0,0,0,0.46);}
+                .brand{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:18px;margin-bottom:18px;border-bottom:1px solid rgba(255,255,255,0.09);}
+                .brand-left{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:600;letter-spacing:-0.015em;color:#f6f9fc;}
+                .brand-mark{width:32px;height:32px;border-radius:8px;background:linear-gradient(180deg,rgba(56,189,248,0.16) 0%,rgba(14,165,233,0.06) 100%),#1b2432;border:1px solid rgba(56,189,248,0.32);box-shadow:inset 0 1px 0 rgba(125,211,252,0.22);display:inline-flex;align-items:center;justify-content:center;color:#7dd3fc;flex-shrink:0;}
+                .badge{display:inline-flex;align-items:center;height:24px;padding:0 10px;border-radius:9999px;font-size:12px;font-weight:500;font-family:"Cascadia Code","JetBrains Mono","Fira Code","SF Mono",ui-monospace,Consolas,monospace;border:1px solid rgba(255,255,255,0.12);background:#1b2432;color:#b8c4d4;white-space:nowrap;}
+                .badge.ok{color:#34d399;border-color:rgba(52,211,153,0.34);background:rgba(52,211,153,0.12);}
+                .badge.warn{color:#f5b942;border-color:rgba(245,185,66,0.36);background:rgba(245,185,66,0.12);}
+                .badge.bad{color:#f87171;border-color:rgba(248,113,113,0.34);background:rgba(248,113,113,0.12);}
+                h1{font-size:18px;font-weight:600;letter-spacing:-0.015em;margin:0 0 14px;color:#f6f9fc;}
+                pre{margin:0;white-space:pre-wrap;word-break:break-word;background:#06090f;border:1px solid rgba(255,255,255,0.09);padding:14px 18px;border-radius:10px;font-family:"Cascadia Code","JetBrains Mono","Fira Code","SF Mono",ui-monospace,Consolas,monospace;font-size:13.5px;line-height:1.6;color:#ecf1f7;max-height:50vh;overflow:auto;}
+                .approval-form{display:flex;flex-wrap:nowrap;gap:12px;margin-top:22px;}
+                .btn{flex:1 1 0;min-height:48px;padding:0 18px;border:1px solid transparent;border-radius:10px;font-family:inherit;font-size:15px;font-weight:600;white-space:nowrap;cursor:pointer;transition:background 140ms ease,border-color 140ms ease,box-shadow 140ms ease,transform 140ms ease;}
                 .btn:active{transform:scale(0.98);}
-                .btn:focus-visible,a:focus-visible{outline:none;box-shadow:0 0 0 2px #090b0f,0 0 0 4px #38bdf8;}
-                .btn-approve{background:#15803d;border-color:rgba(52,211,153,0.35);color:#f4f7fa;}
-                .btn-approve:hover{background:#166534;}
-                .btn-deny{background:#b91c1c;border-color:rgba(248,113,113,0.35);color:#f4f7fa;}
-                .btn-deny:hover{background:#991b1b;}
-                .footer{margin-top:16px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;}
-                .footer a{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border-radius:6px;color:#9aa5b4;font-size:13px;text-decoration:none;transition:color 140ms ease,background 140ms ease;}
-                .footer a:hover{color:#e8edf3;background:#161b22;}
+                .btn:focus-visible,a:focus-visible{outline:none;box-shadow:0 0 0 2px #090c12,0 0 0 4px #38bdf8;}
+                .btn-approve{background:linear-gradient(180deg,#047857 0%,#065f46 100%);border-color:rgba(52,211,153,0.45);box-shadow:inset 0 1px 0 rgba(255,255,255,0.20),0 4px 12px rgba(4,120,87,0.34);color:#f6f9fc;}
+                .btn-approve:hover{background:linear-gradient(180deg,#059669 0%,#047857 100%);border-color:rgba(110,231,183,0.60);}
+                .btn-deny{background:linear-gradient(180deg,#b91c1c 0%,#991b1b 100%);border-color:rgba(248,113,113,0.45);box-shadow:inset 0 1px 0 rgba(255,255,255,0.16),0 4px 12px rgba(185,28,28,0.32);color:#f6f9fc;}
+                .btn-deny:hover{background:linear-gradient(180deg,#dc2626 0%,#b91c1c 100%);border-color:rgba(252,165,165,0.58);}
+                .footer{margin-top:20px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.09);text-align:center;}
+                .footer a{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 14px;border-radius:8px;color:#b8c4d4;font-size:14px;text-decoration:none;transition:color 140ms ease,background 140ms ease;}
+                .footer a:hover{color:#f6f9fc;background:rgba(255,255,255,0.06);}
                 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { transition-duration:0.01ms !important; animation-duration:0.01ms !important; } }
               </style>
             </head>

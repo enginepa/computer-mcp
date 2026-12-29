@@ -1,33 +1,42 @@
-/* ComputerMcp WebUI v2 — Precision Mission-Control Design Tokens
+/* ComputerMcp WebUI v2 — Obsidian-Glass Mission-Control Design Tokens
  * Strict 3-layer architecture: Primitive -> Semantic -> Component
- * Graphite neutral ramp, one cyan instrument accent, zero hue gradients.
+ * High-DPI scale, zero-CDN modern system + dev typography, obsidian-glass depth.
  */
 
 :root {
   /* Layer 1: Primitive */
-  --gray-975: #07090d;
-  --gray-950: #090b0f;
-  --gray-925: #0d1117;
-  --gray-900: #11161f;
-  --gray-850: #141922;
-  --gray-800: #1b222d;
-  --gray-750: #222b38;
-  --gray-700: #2b3545;
-  --gray-600: #3d4a5d;
-  --gray-500: #5b697c;
-  --gray-400: #8a98ab;
-  --gray-300: #aab6c6;
-  --gray-100: #e8edf3;
-  --gray-50: #f4f7fa;
+  --gray-975: #06090f;
+  --gray-950: #090c12;
+  --gray-925: #0d121a;
+  --gray-900: #111722;
+  --gray-850: #141b26;
+  --gray-800: #1b2432;
+  --gray-750: #232e3f;
+  --gray-700: #2d3a4e;
+  --gray-600: #415168;
+  --gray-500: #64748b;
+  --gray-400: #94a3b8;
+  --gray-300: #b8c4d4;
+  --gray-100: #ecf1f7;
+  --gray-50: #f6f9fc;
 
-  /* Single instrument accent + muted semantic hues */
+  /* Instrument cyan accent + semantic hues */
   --cyan-300: #7dd3fc;
   --cyan-400: #38bdf8;
   --cyan-500: #0ea5e9;
+  --cyan-600: #0284c7;
 
   --emerald-400: #34d399;
+  --emerald-500: #10b981;
+  --emerald-700: #047857;
+  --emerald-800: #065f46;
+
   --amber-400: #f5b942;
+  --amber-500: #d97706;
+
   --red-400: #f87171;
+  --red-700: #b91c1c;
+  --red-800: #991b1b;
 
   /* Strict 4px spacing scale */
   --space-0: 0px;
@@ -43,23 +52,24 @@
   --space-12: 48px;
 
   /* Nested radius scale */
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-xs: 5px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
   --radius-full: 9999px;
 
-  /* Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  /* Zero-CDN Modern System + Dev Typography */
+  --font-sans: "Segoe UI Variable Display", "Segoe UI Variable Text", "Inter", "MiSans", "HarmonyOS Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, Consolas, monospace;
 
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 13px;
-  --text-md: 14px;
-  --text-lg: 16px;
-  --text-xl: 20px;
-  --text-2xl: 24px;
+  /* Comfortable high-DPI type scale (min 12px for readable UI) */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14.5px;
+  --text-md: 16px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+  --text-2xl: 30px;
 
   --weight-regular: 400;
   --weight-medium: 500;
@@ -67,73 +77,83 @@
 
   /* Single motion curve & durations */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --dur-fast: 120ms;
-  --dur-base: 170ms;
-  --dur-slow: 220ms;
+  --dur-fast: 130ms;
+  --dur-base: 180ms;
+  --dur-slow: 240ms;
 
   /* Layer 2: Semantic */
   --bg-terminal: var(--gray-975);
   --bg-canvas: var(--gray-950);
-  --bg-rail: var(--gray-925);
+  --bg-rail: rgba(13, 18, 26, 0.80);
+  --bg-topbar: rgba(13, 18, 26, 0.76);
   --bg-surface: var(--gray-850);
+  --bg-surface-glass: rgba(20, 27, 38, 0.88);
   --bg-elevated: var(--gray-800);
   --bg-subtle: var(--gray-750);
-  --bg-hover: rgba(255, 255, 255, 0.045);
-  --bg-active: rgba(255, 255, 255, 0.08);
-  --bg-backdrop: rgba(7, 9, 13, 0.82);
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-backdrop: rgba(6, 9, 15, 0.74);
 
-  /* Quiet hairline borders */
-  --border-subtle: rgba(255, 255, 255, 0.05);
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
+  /* Obsidian specular craft & glass sheen */
+  --surface-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.028) 0%, rgba(255, 255, 255, 0) 100%);
+  --shadow-surface: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 8px 24px rgba(0, 0, 0, 0.24);
+  --shadow-surface-hover: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 12px 28px rgba(0, 0, 0, 0.30);
+
+  /* Crisp hairline borders */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
   --border-focus: var(--cyan-400);
 
-  /* Three WCAG >= 4.5:1 text roles against #090b0f .. #1b222d */
+  /* Three WCAG >= 4.5:1 text roles against obsidian surfaces */
   --text-primary: var(--gray-100);
   --text-secondary: var(--gray-300);
   --text-muted: var(--gray-400);
-  --text-on-accent: var(--gray-975);
+  --text-on-accent: #06131c;
 
   /* Accent */
   --accent: var(--cyan-400);
   --accent-hover: var(--cyan-300);
-  --accent-surface: rgba(56, 189, 248, 0.10);
-  --accent-border: rgba(56, 189, 248, 0.34);
+  --accent-surface: rgba(56, 189, 248, 0.12);
+  --accent-surface-soft: rgba(56, 189, 248, 0.09);
+  --accent-border: rgba(56, 189, 248, 0.40);
 
   /* Semantic states */
   --status-ok: var(--emerald-400);
-  --status-ok-bg: rgba(52, 211, 153, 0.10);
-  --status-ok-border: rgba(52, 211, 153, 0.28);
+  --status-ok-bg: rgba(52, 211, 153, 0.12);
+  --status-ok-border: rgba(52, 211, 153, 0.34);
 
   --status-warn: var(--amber-400);
-  --status-warn-bg: rgba(245, 185, 66, 0.10);
-  --status-warn-bg-hover: rgba(245, 185, 66, 0.16);
-  --status-warn-border: rgba(245, 185, 66, 0.30);
+  --status-warn-bg: rgba(245, 185, 66, 0.12);
+  --status-warn-bg-hover: rgba(245, 185, 66, 0.18);
+  --status-warn-border: rgba(245, 185, 66, 0.36);
 
   --status-bad: var(--red-400);
-  --status-bad-bg: rgba(248, 113, 113, 0.10);
-  --status-bad-bg-hover: rgba(248, 113, 113, 0.16);
-  --status-bad-border: rgba(248, 113, 113, 0.30);
+  --status-bad-bg: rgba(248, 113, 113, 0.12);
+  --status-bad-bg-hover: rgba(248, 113, 113, 0.18);
+  --status-bad-border: rgba(248, 113, 113, 0.34);
 
   /* Layer 3: Component */
-  --rail-w: 232px;
-  --rail-w-collapsed: 64px;
-  --topbar-h: 52px;
-  --content-max-w: 1440px;
+  --sidebar-w: 256px;
+  --sidebar-w-collapsed: 68px;
+  --rail-w: var(--sidebar-w);
+  --rail-w-collapsed: var(--sidebar-w-collapsed);
+  --topbar-h: 60px;
+  --content-max-w: 1480px;
 
-  --btn-h: 32px;
-  --btn-h-sm: 28px;
+  --btn-h: 38px;
+  --btn-h-sm: 34px;
   --touch-min: 44px;
   --btn-radius: var(--radius-md);
 
-  --input-h: 32px;
+  --input-h: 38px;
   --input-radius: var(--radius-sm);
 
-  --nav-item-h: 34px;
-  --nav-item-radius: var(--radius-sm);
+  --nav-item-h: 42px;
+  --nav-item-radius: var(--radius-md);
 
-  --shadow-overlay: 0 20px 48px rgba(0, 0, 0, 0.56);
-  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.50);
+  --shadow-overlay: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 24px 56px rgba(0, 0, 0, 0.60);
+  --shadow-toast: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 14px 36px rgba(0, 0, 0, 0.54);
 }
 
 @media (prefers-reduced-motion: reduce) {
