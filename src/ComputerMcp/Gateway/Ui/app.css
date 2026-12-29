@@ -142,7 +142,7 @@
 
 html,
 body {
-  overflow-x: clip;
+  max-width: 100%;
 }
 
 body {
@@ -379,12 +379,29 @@ main {
 }
 
 /* Cards */
+main,
+.tab-pane > *,
+.grid-2 > *,
+.grid-3 > *,
+.kpi-grid > *,
+.subbox,
+.group-card,
+.pool-card,
+.channel-card,
+.worker-card,
+.field {
+  min-width: 0;
+  max-width: 100%;
+}
+
 section.card {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 16px 18px;
   box-shadow: var(--shadow-card);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card-head {
@@ -628,13 +645,21 @@ code {
 
 @media (max-width: 720px) {
   header {
+    position: static;
     padding: 10px 14px;
   }
   .tab-bar {
+    top: 0;
     padding: 6px 14px;
   }
+  .global-approval-banner {
+    top: 44px;
+  }
   main {
-    padding: 14px 14px 40px;
+    padding: 12px 12px 40px;
+  }
+  section.card {
+    padding: 12px 14px;
   }
   .global-approval-inner {
     padding: 8px 14px;
@@ -642,6 +667,14 @@ code {
   .approval-actions .btn {
     padding: 6px 12px;
     font-size: 12px;
+  }
+  .sub, .warn-box, .card-head h2 {
+    overflow-wrap: anywhere;
+  }
+  pre {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
 }
 
@@ -971,7 +1004,7 @@ textarea {
   background: var(--bad-bg);
 }
 
-.kv-table-scroll { overflow: auto; }
+.kv-table-scroll { width: 100%; max-width: 100%; overflow-x: auto; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 
 /* Auth Modal */
 .auth-overlay {
