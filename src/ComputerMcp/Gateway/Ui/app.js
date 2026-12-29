@@ -8,38 +8,39 @@ const I18N = {
     btnApprove: '允许', btnDeny: '拒绝', noPendingApprovals: '暂无待审批',
     approvalApproved: '已允许', approvalDenied: '已拒绝', approvalFailed: '操作失败: ',
     secMetricsTitle: '运行指标', secMetricsSub: '调用量与 Token 估算',
-    kpiCalls: '调用', kpiErrors: '错误', kpiTotalTok: '估算 Token', kpiSavedTok: '省下图像 Token', kpiSchemaTok: 'Schema 开销',
+    kpiCalls: '累计调用', kpiErrors: '错误数', kpiTotalTok: '估算 Token', kpiSavedTok: '省下图像 Token', kpiSchemaTok: 'Schema 开销',
     secActiveGroupsTitle: '端点分组', secActiveGroupsSub: '点击复制地址', btnManageGroups: '管理分组',
     secRoutesAndWorkers: '上游与 Worker', secRoutesAndWorkersSub: '已挂载路由与本机 CLI', btnManageModels: '管理模型',
     subWorkerStatus: 'Worker CLI', subRoutes: '路由状态',
     secAuditTitle: '近期调用', secAuditSub: '最近记录',
     subRouteTok: '路由用量', secRouteTokSub: '按路径统计',
-    secQuickConnectTitle: '首次接入引导（Gemini / Claude / Cursor）', secQuickConnectSub: '选择客户端复制对应 MCP 配置片段', btnCopySnippet: '复制配置',
+    secQuickConnectTitle: '首次接入引导（Gemini / Claude / Cursor）', secQuickConnectSub: '选择客户端复制对应 MCP 配置片段', btnCopySnippet: '复制配置', btnCopied: '已复制',
     thPath: '路径', thName: '名称', thModules: '模块', thStatus: '状态', thMode: '模式', thTime: '时间', thDetail: '耗时 / 错误',
     thRoute: '路由', thCalls: '调用', thIoTok: '入 / 出 / 图像', thSaved: '省流', thVersion: '版本', thImpact: '缺失影响',
     secGroupsTitle: '端点分组', secGroupsSub: '自定义 /<slug> 路径，保存即生效',
-    btnNewGroup: '+ 新建分组', hdrCreateGroup: '创建新分组', lblGroupPath: '路径', lblGroupName: '名称', lblGroupQuick: '预设',
+    btnNewGroup: '新建分组', hdrCreateGroup: '创建新分组', lblGroupPath: '路径', lblGroupName: '名称', lblGroupQuick: '预设',
     btnCreate: '创建', btnCancel: '取消', btnSave: '保存', btnDelete: '删除', btnCopyUrl: '复制地址',
     secPoolsTitle: '模型池', secPoolsSub: '默认含 coding / deep / free，按列表顺序回退',
-    btnNewPool: '+ 新建模型池', lblPoolName: '名称', lblPoolDesc: '说明',
+    btnNewPool: '新建模型池', lblPoolName: '名称', lblPoolDesc: '说明',
     secWorkersTitle: 'CLI 与模型', secWorkersSub: '通道开关、禁用规则与 429 跳过',
-    btnRefreshAllModels: '刷新模型', btnFetchModels: '获取模型', btnSaveWorkerPolicy: '保存策略',
+    btnRefreshAllModels: '刷新模型', btnFetchModels: '获取模型', btnSaveWorkerPolicy: '保存策略', lblRefreshing: '刷新中...',
     subUpstreamApps: '上游路由', subGlobalPatterns: '禁用模型通配符',
     globalPatternsHint: '逗号分隔，可用 *，命中直接拦截',
     secStratTitle: '策略表', secStratSub: '按进程、窗口类与控件记录首选操作',
     btnExportJson: '导出 JSON', btnImportJson: '导入 JSON', btnClearCache: '清空全部',
     hdrImportStrategy: '导入规则', lblImportReplace: '覆盖现有规则', btnDoImport: '导入',
     thWinSig: '进程 / 窗口类 / 控件', thRanked: '当前排序', thStats: '执行统计', thPin: '手动锁定',
-    secGeneralTitle: '常规设置', secGeneralSub: '保存即生效', btnSaveSettings: '保存',
-    subSwitches: '开关', subTimeoutsRules: '超时与规则文件',
+    secGeneralTitle: '运行与安全设置', secGeneralSub: '保存后持久化至 runtime-settings.json 并即时生效', btnSaveSettings: '保存',
+    subSwitches: '开关与采集参数', subTimeoutsRules: '超时与规则文件',
     lblHighRisk: '高危操作确认', lblDoubleEsc: '双击 Esc 急停',
     lblEdgeGlow: '边缘提示灯', lblCoachOverlay: '引导标注层',
-    lblHoldMs: '点击驻留毫秒', lblRunCmdTimeout: '命令同步超时（毫秒）', lblWorkerTimeout: 'Worker 同步超时（毫秒）', lblWorkerBindingIdleTtl: 'Worker 会话绑定空闲 TTL（分钟）',
+    lblHoldMs: '点击驻留毫秒', lblScreenshotFormat: '默认截图格式', lblScreenshotMaxWidth: '默认截图最大宽 px（0=原尺寸）', lblScreenshotQuality: 'JPEG 压缩质量 (30-95)',
+    lblRunCmdTimeout: '命令同步超时（毫秒）', lblWorkerTimeout: 'Worker 同步超时（毫秒）', lblWorkerBindingIdleTtl: 'Worker 会话绑定空闲 TTL（分钟）',
     lblGlobalRuleFiles: '全局规则文件', lblProtectedDirs: '受保护目录',
     secEnvTitle: '环境探测', loadingProbe: '加载中...', btnReprobe: '重新探测',
     subShell: '默认 Shell', subRuntime: '脚本运行时', subCli: 'CLI 工具', subTools: '加速工具',
-    secNotifyTitle: '通知', secNotifySub: '凭据填写环境变量名',
-    btnAddChannel: '+ 添加通道', btnTestAll: '测试全部', btnSaveNotify: '保存',
+    secNotifyTitle: 'WebPush 与通知通道', secNotifySub: '凭据仅填环境变量名（CMCP_* / COMPUTER_MCP_NOTIFY_*）',
+    btnAddChannel: '添加通道', btnTestAll: '测试全部', btnSaveNotify: '保存',
     lblNotifyEnabled: '启用通知', lblNotifyMinSec: '最小耗时（秒）', subEvents: '触发事件',
     subWebPush: '浏览器离线推送（Web Push）', wpChecking: '正在检查浏览器推送状态...',
     btnWpSubscribe: '开启浏览器推送', btnWpUnsubscribe: '取消订阅', btnWpTest: '测试浏览器推送',
@@ -60,19 +61,19 @@ const I18N = {
     jobStatusRunning: '运行中', jobStatusCompleted: '已完成', jobStatusFailed: '失败', jobStatusKilled: '已终止',
     jobKillConfirm: '终止该任务？', procKillConfirm: '结束该进程及其子进程？',
     jobsLoadFailed: '加载任务失败: ', procsLoadFailed: '加载进程失败: ',
-    adminSetupHint: '创建本地管理员账号，密码至少 8 位。',
-    authSubLogin: '输入管理员账号和密码。',
+    adminSetupHint: '创建本地管理员账号，密码至少 8 位',
+    authSubLogin: '输入管理员账号和密码',
     authTitleLogin: '管理员登录',
     btnCreateAndEdit: '创建并编辑', btnExportGroups: '导出分组', btnImportGroups: '导入分组',
     btnInitAdmin: '创建管理员', btnInitAdminShort: '初始化账号', btnLogin: '登录',
     btnSaveSecurity: '保存安全设置', btnSkipSetup: '暂不设置', btnUpdatePassword: '更新密码',
-    btnUploadIcon: '上传图标', btnDelete: '删除',
+    btnUploadIcon: '上传图标',
     hdrImportGroups: '导入分组', hdrImportPools: '导入模型池',
     lblAutoRefresh: '自动刷新', lblCurrentPassword: '当前密码',
     lblIconFile: 'PNG 图标文件', lblIconName: '图标名称',
     lblImportGroupsReplace: '替换现有分组', lblImportPoolsReplace: '替换现有模型池',
     lblNewPassword: '新密码', lblPassword: '密码', lblPasswordConfirm: '确认密码',
-    lblRequireLoopbackLogin: '本机访问也需要登录', lblTrustedRoots: '信任目录', lblEgressDlp: '启用敏感读取拦截与出站脱敏（关闭后可自由读取密钥）', lblDenyReadPaths: '不可读取目录 / 路径规则（每行一个）',
+    lblRequireLoopbackLogin: '本机访问也需要登录', lblTrustedRoots: '信任目录', lblEgressDlp: '启用敏感读取拦截与出站脱敏', lblDenyReadPaths: '不可读取目录 / 路径规则（每行一个）',
     lblUsername: '用户名',
     logSourceAudit: '审计日志', logSourceGateway: '网关日志',
     noIcons: '暂无图标', noLogs: '暂无日志', noStrategyRecords: '暂无记录',
@@ -87,12 +88,12 @@ const I18N = {
     phStratImport: '{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button"}}',
     phStratSearch: '搜索进程 / 窗口类 / 控件...', phTrustedRoots: 'e.g. ~/Projects', phDenyReadPaths: '每行一个目录或通配符，如 ~/.ssh 或 *.vault',
     presetCode: '代码', presetFull: '全部', presetGui: 'GUI', presetReadonly: '只读',
-    secIconsSub: 'find_icon 用的 PNG 模板',
-    secIconsTitle: '图标库',
+    secIconsSub: 'find_icon 用的 PNG 模板，支持上传或删除自定义图标',
+    secIconsTitle: '图标模板库',
     secLogsSub: '审计记录与网关输出',
     secLogsTitle: '日志',
-    secSecuritySub: '管理员账号与目录白名单',
-    secSecurityTitle: '安全',
+    secSecuritySub: '访问控制、工作区白名单与管理员密码',
+    secSecurityTitle: '安全与管理员账号',
     subAccessControl: '访问控制', subAdminAccount: '管理员账号',
     thElapsed: '耗时', thOrigin: '来源', thTier: '层级',
     sourceBuiltin: '内置', sourceCustom: '自定义',
@@ -102,6 +103,32 @@ const I18N = {
     iconsLoadFailed: '加载图标库失败: ', logsLoadFailed: '加载日志失败: ',
     copiedText: '已复制: ', copyPrompt: '请手动复制:',
     statusOk: '成功', statusErr: '失败',
+    statusEnabled: '启用', statusDisabled: '禁用', statusGuardOff: '护栏关',
+    statusReady: '就绪', statusMissing: '缺失', statusAvailable: '可用',
+    badgeDefaultEndpoint: '默认主端', badgeDefaultPool: '默认池', badgeCustomPool: '自定义',
+    noneText: '无', noCalls: '暂无调用', noAuditRecords: '暂无审计记录', noGroups: '暂无端点分组',
+    noPools: '暂无模型池', noUpstreams: '无上游路由', noChannels: '暂无通知通道',
+    noTargetsHint: '暂无候选目标，点击「添加候选」', noCachedModelsHint: '暂无缓存模型，点击「获取模型」实时拉取',
+    noMatchingStrategy: '暂无匹配的策略记录',
+    lblEnabledModules: '启用模块 (enabledModules)', lblDisabledTools: '禁用指定工具 (disabledTools，逗号分隔)',
+    lblSafetyAndRules: '安全护栏与规则注入', lblSafetyGuard: '安全护栏', lblInjectRules: '注入工作区规则',
+    lblAllowedPools: '允许的模型池 (allowedModelPools，不选=全部允许)',
+    safetyGuardWarning: '安全护栏已关闭：将跳过软性命令拦截与人工审批门禁，仅保留电源控制硬拦截与密钥脱敏。请仅用于自带安全钩子的外部 Agent 引擎。',
+    btnAddTarget: '添加候选', phPoolDescInline: '池说明', phDefaultModelOpt: '默认模型（可留空）',
+    ariaMoveUp: '上移目标', ariaMoveDown: '下移目标', ariaRemoveTarget: '移除目标',
+    lblLastRefresh: '上次刷新: ', lblDefaultModel: '默认: ',
+    lblAutoMethod: '自动 (auto)', lblWindowLevel: '窗口级', lblControlPrefix: '控件: ', lblDemoted: '降级',
+    btnReset: '重置', btnTest: '测试',
+    lblAvailableWorkers: '可用 Worker CLI: ',
+    toastHint: '本机托盘气泡提醒（无托盘时自动降级日志）',
+    lblUpstreamRoute: '上游路由', lblToolName: '工具名', lblArgsTemplate: '参数 JSON 模板',
+    lblMethod: '方法', lblAuthHeader: '鉴权头名', lblAuthEnv: '凭据环境变量 (authEnv)',
+    lblAuthPrefix: '前缀', lblBodyTemplate: '请求体模板 (支持 {{callerClient}} / {{endpointGroup}})',
+    auditTotal: '总', auditErrors: '错', auditBlocked: '拦',
+    kvListen: '监听地址 (listen)', kvExternalUrl: '外部访问地址 (externalUrl)',
+    kvOauthConfigured: 'OAuth 密码已配置', kvOauthClients: '已注册 OAuth 客户端',
+    kvActiveTokensSessions: '活跃 Token / 会话', kvProcessIl: '进程权限等级', kvUptime: '运行时间',
+    yesText: '是', noText: '否', ilHigh: 'High-IL (管理员)', ilMedium: 'Medium-IL (普通)',
   },
   en: {
     title: 'ComputerMcp Console', stateRunning: 'Running', statePaused: 'Paused',
@@ -118,32 +145,33 @@ const I18N = {
     subWorkerStatus: 'Worker CLI Channels', subRoutes: 'Route Health',
     secAuditTitle: 'Recent Audit & Blocks', secAuditSub: 'Tail of redacted local JSONL audit log',
     subRouteTok: 'Tokens by Route', secRouteTokSub: 'Breakdown by endpoint group and upstream route',
-    secQuickConnectTitle: 'Quick Connect (Gemini / Claude / Cursor)', secQuickConnectSub: 'Pick your client and copy the ready-to-use MCP config snippet', btnCopySnippet: 'Copy Snippet',
+    secQuickConnectTitle: 'Quick Connect (Gemini / Claude / Cursor)', secQuickConnectSub: 'Pick your client and copy the ready-to-use MCP config snippet', btnCopySnippet: 'Copy Snippet', btnCopied: 'Copied',
     thPath: 'Path', thName: 'Name', thModules: 'Modules', thStatus: 'Status', thMode: 'Mode', thTime: 'Time', thDetail: 'Duration / Error',
     thRoute: 'Route', thCalls: 'Calls', thIoTok: 'In / Out / Img', thSaved: 'Saved', thVersion: 'Version', thImpact: 'Missing Impact',
     secGroupsTitle: 'Dynamic Endpoint Groups', secGroupsSub: 'Create, edit, or delete custom /<slug> (and /<slug>/mcp) endpoints live without restart',
-    btnNewGroup: '+ New Group', hdrCreateGroup: 'Create Group', lblGroupPath: 'Path (/slug)', lblGroupName: 'Display Name', lblGroupQuick: 'Preset',
+    btnNewGroup: 'New Group', hdrCreateGroup: 'Create Group', lblGroupPath: 'Path (/slug)', lblGroupName: 'Display Name', lblGroupQuick: 'Preset',
     btnCreate: 'Create', btnCancel: 'Cancel', btnSave: 'Save', btnDelete: 'Delete', btnCopyUrl: 'Copy URL',
     secPoolsTitle: 'Custom Named Model Pools', secPoolsSub: 'coding / deep / free remain defaults; add/edit/reorder pools referenced by group allowedModelPools',
-    btnNewPool: '+ New Pool', lblPoolName: 'Pool Name (a-z0-9_-)', lblPoolDesc: 'Description',
+    btnNewPool: 'New Pool', lblPoolName: 'Pool Name (a-z0-9_-)', lblPoolDesc: 'Description',
     secWorkersTitle: 'Connected CLI / Apps & Model Policy', secWorkersSub: 'Live model discovery, channel/model toggles, and 429 auto-skip',
-    btnRefreshAllModels: 'Refresh All', btnFetchModels: 'Fetch Models', btnSaveWorkerPolicy: 'Save Policy',
+    btnRefreshAllModels: 'Refresh All', btnFetchModels: 'Fetch Models', btnSaveWorkerPolicy: 'Save Policy', lblRefreshing: 'Refreshing...',
     subUpstreamApps: 'Mounted Upstream Routes', subGlobalPatterns: 'Global Disabled Patterns (comma-separated)',
-    globalPatternsHint: 'Supports exact match and * wildcards (case-insensitive); enforced server-side.',
+    globalPatternsHint: 'Supports exact match and * wildcards (case-insensitive); enforced server-side',
     secStratTitle: 'StrategyCache v2 Decision Table', secStratSub: 'View ranking, demotions, and manual lockedMethod pin per (process, windowClass, controlType)',
     btnExportJson: 'Export JSON', btnImportJson: 'Import JSON', btnClearCache: 'Clear All',
     hdrImportStrategy: 'Import Strategy Rules JSON', lblImportReplace: 'Replace all existing rules (default: merge)', btnDoImport: 'Import',
     thWinSig: 'Process / Class / Control', thRanked: 'Ranked Methods', thStats: 'Stats', thPin: 'Manual Pin',
-    secGeneralTitle: 'General & Runtime Settings', secGeneralSub: 'Persisted to runtime-settings.json and applied live', btnSaveSettings: 'Save Settings',
-    subSwitches: 'Safety & Visual Toggles', subTimeoutsRules: 'Timeouts & Global Rule Files',
+    secGeneralTitle: 'Runtime & Safety Settings', secGeneralSub: 'Persisted to runtime-settings.json and applied live', btnSaveSettings: 'Save Settings',
+    subSwitches: 'Safety, Visual & Capture', subTimeoutsRules: 'Timeouts & Global Rule Files',
     lblHighRisk: 'High-Risk Approval Gate', lblDoubleEsc: 'Double-Esc Abort',
     lblEdgeGlow: 'EdgeGlowOverlay', lblCoachOverlay: 'CoachOverlay',
-    lblHoldMs: 'Default Click Hold ms (0-500)', lblRunCmdTimeout: 'run_cmd default timeout (ms)', lblWorkerTimeout: 'dispatch_worker default timeout (ms)', lblWorkerBindingIdleTtl: 'Worker binding idle TTL (min)',
+    lblHoldMs: 'Default Click Hold ms (0-500)', lblScreenshotFormat: 'Default Screenshot Format', lblScreenshotMaxWidth: 'Max Screenshot Width px (0 = native)', lblScreenshotQuality: 'JPEG Quality (30-95)',
+    lblRunCmdTimeout: 'run_cmd default timeout (ms)', lblWorkerTimeout: 'dispatch_worker default timeout (ms)', lblWorkerBindingIdleTtl: 'Worker binding idle TTL (min)',
     lblGlobalRuleFiles: 'Global rule filenames (comma-separated)', lblProtectedDirs: 'Protected directories (one per line)',
     secEnvTitle: 'Environment Probe', loadingProbe: 'Loading probe report...', btnReprobe: 'Re-probe',
     subShell: 'Shell', subRuntime: 'Script Runtime', subCli: 'CLI Tools', subTools: 'Acceleration Tools',
-    secNotifyTitle: 'Outbound Notifications', secNotifySub: 'toast / mcp / webhook / http adapters (secrets via CMCP_* / COMPUTER_MCP_NOTIFY_* env vars).',
-    btnAddChannel: '+ Add Channel', btnTestAll: 'Test All', btnSaveNotify: 'Save Notifications',
+    secNotifyTitle: 'WebPush & Notification Channels', secNotifySub: 'toast / mcp / webhook / http adapters (secrets via CMCP_* / COMPUTER_MCP_NOTIFY_* env vars)',
+    btnAddChannel: 'Add Channel', btnTestAll: 'Test All', btnSaveNotify: 'Save Notifications',
     lblNotifyEnabled: 'Enable Notifications', lblNotifyMinSec: 'Min Elapsed (sec)', subEvents: 'Events',
     subWebPush: 'Browser Push (Web Push)', wpChecking: 'Checking browser push status...',
     btnWpSubscribe: 'Enable Browser Push', btnWpUnsubscribe: 'Unsubscribe', btnWpTest: 'Test Browser Push',
@@ -165,12 +193,12 @@ const I18N = {
     jobKillConfirm: 'Terminate this job?', procKillConfirm: 'End this process tree?',
     jobsLoadFailed: 'Failed to load jobs: ', procsLoadFailed: 'Failed to load processes: ',
     adminSetupHint: 'Create a local admin account (password >= 8 chars). You can require login on loopback later in Settings.',
-    authSubLogin: 'Sign in with your administrator credentials to access the control plane.',
+    authSubLogin: 'Sign in with your administrator credentials to access the control plane',
     authTitleLogin: 'Admin Login',
     btnCreateAndEdit: 'Create & Edit', btnExportGroups: 'Export Groups', btnImportGroups: 'Import Groups',
     btnInitAdmin: 'Create Admin', btnInitAdminShort: 'Init Account', btnLogin: 'Sign In',
     btnSaveSecurity: 'Save Security Settings', btnSkipSetup: 'Skip for Now', btnUpdatePassword: 'Update Password',
-    btnUploadIcon: 'Upload Icon', btnDelete: 'Delete',
+    btnUploadIcon: 'Upload Icon',
     hdrImportGroups: 'Import Groups JSON', hdrImportPools: 'Import Pools JSON',
     lblAutoRefresh: 'Auto Refresh', lblCurrentPassword: 'Current Password',
     lblIconFile: 'PNG Icon File', lblIconName: 'Icon Name (a-z0-9_-, max 64 chars)',
@@ -192,11 +220,11 @@ const I18N = {
     phStratSearch: 'Search process / class / control...', phTrustedRoots: 'e.g. ~/Projects', phDenyReadPaths: 'One directory or glob per line, e.g. ~/.ssh or *.vault',
     presetCode: 'Coding', presetFull: 'Full Access', presetGui: 'GUI Automation', presetReadonly: 'Read-only Audit',
     secIconsSub: 'Browse built-in and custom PNG templates used by find_icon. Upload or delete custom icons.',
-    secIconsTitle: 'Icon Library',
+    secIconsTitle: 'Icon Template Library',
     secLogsSub: 'Inspect redacted local audit entries or gateway log tail with keyword filtering',
     secLogsTitle: 'Runtime & Audit Logs',
     secSecuritySub: 'Manage local admin account, loopback login enforcement, and trusted workspace roots',
-    secSecurityTitle: 'Security & Access Control',
+    secSecurityTitle: 'Security & Admin Access',
     subAccessControl: 'Access Control', subAdminAccount: 'Admin Account',
     thElapsed: 'Elapsed', thOrigin: 'Origin', thTier: 'Tier',
     sourceBuiltin: 'builtin', sourceCustom: 'custom',
@@ -206,6 +234,32 @@ const I18N = {
     iconsLoadFailed: 'Failed to load icons: ', logsLoadFailed: 'Failed to load logs: ',
     copiedText: 'Copied: ', copyPrompt: 'Copy manually:',
     statusOk: 'OK', statusErr: 'Error',
+    statusEnabled: 'Enabled', statusDisabled: 'Disabled', statusGuardOff: 'Guard Off',
+    statusReady: 'Ready', statusMissing: 'Missing', statusAvailable: 'Available',
+    badgeDefaultEndpoint: 'Default', badgeDefaultPool: 'Default', badgeCustomPool: 'Custom',
+    noneText: 'None', noCalls: 'No calls yet', noAuditRecords: 'No audit entries', noGroups: 'No endpoint groups',
+    noPools: 'No model pools', noUpstreams: 'No upstream routes', noChannels: 'No notification channels',
+    noTargetsHint: 'No targets yet. Select Add Target to configure fallback order.', noCachedModelsHint: 'No cached models. Select Fetch Models to probe live.',
+    noMatchingStrategy: 'No matching strategy records',
+    lblEnabledModules: 'Enabled Modules (enabledModules)', lblDisabledTools: 'Disabled Tools (disabledTools, comma-separated)',
+    lblSafetyAndRules: 'Safety Guard & Rule Injection', lblSafetyGuard: 'Safety Guard', lblInjectRules: 'Inject Workspace Rules',
+    lblAllowedPools: 'Allowed Model Pools (empty = all allowed)',
+    safetyGuardWarning: 'Safety guard is disabled: soft command blocking and human approval gates are bypassed (only power hard-blocks and secret redaction remain). Use only with external agent engines that enforce their own safety hooks.',
+    btnAddTarget: 'Add Target', phPoolDescInline: 'Pool description', phDefaultModelOpt: 'Default model (optional)',
+    ariaMoveUp: 'Move target up', ariaMoveDown: 'Move target down', ariaRemoveTarget: 'Remove target',
+    lblLastRefresh: 'Last refresh: ', lblDefaultModel: 'Default: ',
+    lblAutoMethod: 'Auto', lblWindowLevel: 'Window level', lblControlPrefix: 'Control: ', lblDemoted: 'demoted',
+    btnReset: 'Reset', btnTest: 'Test',
+    lblAvailableWorkers: 'Available Worker CLI: ',
+    toastHint: 'Local desktop toast notification (falls back to logs when tray is unavailable)',
+    lblUpstreamRoute: 'Upstream Route', lblToolName: 'Tool Name', lblArgsTemplate: 'Arguments JSON Template',
+    lblMethod: 'Method', lblAuthHeader: 'Auth Header', lblAuthEnv: 'Secret Env Var (authEnv)',
+    lblAuthPrefix: 'Prefix', lblBodyTemplate: 'Body Template (supports {{callerClient}} / {{endpointGroup}})',
+    auditTotal: 'Total', auditErrors: 'Err', auditBlocked: 'Blocked',
+    kvListen: 'Listen Address', kvExternalUrl: 'External URL',
+    kvOauthConfigured: 'OAuth Password Set', kvOauthClients: 'Registered OAuth Clients',
+    kvActiveTokensSessions: 'Active Tokens / Sessions', kvProcessIl: 'Process Integrity Level', kvUptime: 'Uptime',
+    yesText: 'Yes', noText: 'No', ilHigh: 'High-IL (Admin)', ilMedium: 'Medium-IL (Standard)',
   }
 };
 
@@ -216,6 +270,7 @@ let curTab = 'overview';
 let curSettings = null;
 let curEnv = null;
 let curOverview = null;
+let curAuditRecent = null;
 let curApprovals = [];
 let curGroupsMeta = { groups: [], modules: ['file','search','shell','worker','gui','upstream'], toolsByModule: {}, modelPools: [], reservedPaths: [] };
 let curWorkerOverview = null;
@@ -242,6 +297,8 @@ const ICONS = {
   arrowUp: '<path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/>',
   arrowDown: '<path d="M12 5v14"/><polyline points="19 12 12 19 5 12"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  chevronRight: '<polyline points="9 18 15 12 9 6"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
 };
 const TAB_TITLE_KEYS = {
   overview: 'tabOverview',
@@ -267,6 +324,10 @@ function setBtnLabel(el, text) {
 
 function t(k) { return (I18N[curLang] && I18N[curLang][k]) || (I18N.zh && I18N.zh[k]) || k; }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtNum(n) {
+  const v = Number(n ?? 0);
+  return Number.isFinite(v) ? v.toLocaleString() : '0';
+}
 function toast(msg, isError = false) {
   const el = document.getElementById('toast');
   if (!el) return;
@@ -327,8 +388,8 @@ async function checkAdminAuth(forceShow = false) {
     authMode = curAuthStatus.initialized ? 'login' : 'setup';
     document.getElementById('authTitle').textContent = authMode === 'setup' ? '初始化管理员账号' : 'ComputerMcp 管理员登录';
     document.getElementById('authSub').textContent = authMode === 'setup'
-      ? '首次使用请创建单管理员密码（PBKDF2-SHA256 哈希存储）。'
-      : '请输入管理员账号与密码以访问控制台（与 MCP Bearer Token 严格隔离）。';
+      ? '首次使用请创建单管理员密码（PBKDF2-SHA256 哈希存储）'
+      : '请输入管理员账号与密码以访问控制台（与 MCP Bearer Token 严格隔离）';
     document.getElementById('authConfirmWrap').classList.toggle('hide', authMode !== 'setup');
     document.getElementById('authSubmitBtn').textContent = authMode === 'setup' ? '创建并进入' : '登录';
     const skipBtn = document.getElementById('authSkipBtn');
@@ -396,14 +457,14 @@ async function saveSecuritySettings() {
 async function changeAdminPassword() {
   const currentPassword = document.getElementById('pwCurrent').value;
   const newPassword = document.getElementById('pwNew').value;
-  if (!currentPassword || !newPassword) { toast('请填写当前密码和新密码'); return; }
+  if (!currentPassword || !newPassword) { toast('请填写当前密码和新密码', true); return; }
   try {
     await api('/api/admin/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) });
     document.getElementById('pwCurrent').value = '';
     document.getElementById('pwNew').value = '';
     toast('管理员密码已更新，其他会话已失效');
     await checkAdminAuth();
-  } catch (e) { toast('更新密码失败: ' + e.message); }
+  } catch (e) { toast('更新密码失败: ' + e.message, true); }
 }
 function toggleGroupsImportBox() { document.getElementById('groupsImportBox').classList.toggle('hide'); }
 async function exportGroupsJson() {
@@ -412,7 +473,7 @@ async function exportGroupsJson() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'endpoint-groups.json'; a.click(); URL.revokeObjectURL(a.href);
     toast('已导出 endpoint-groups.json');
-  } catch (e) { toast('导出失败: ' + e.message); }
+  } catch (e) { toast('导出失败: ' + e.message, true); }
 }
 async function importGroupsJson() {
   try {
@@ -423,7 +484,7 @@ async function importGroupsJson() {
     toast(`已导入 ${res.imported ?? 0} 个分组`);
     toggleGroupsImportBox();
     await loadGroups();
-  } catch (e) { toast('导入失败: ' + e.message); }
+  } catch (e) { toast('导入失败: ' + e.message, true); }
 }
 function togglePoolsImportBox() { document.getElementById('poolsImportBox').classList.toggle('hide'); }
 async function exportPoolsJson() {
@@ -432,7 +493,7 @@ async function exportPoolsJson() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'model-pools.json'; a.click(); URL.revokeObjectURL(a.href);
     toast('已导出 model-pools.json');
-  } catch (e) { toast('导出失败: ' + e.message); }
+  } catch (e) { toast('导出失败: ' + e.message, true); }
 }
 async function importPoolsJson() {
   try {
@@ -443,14 +504,28 @@ async function importPoolsJson() {
     toast(`已导入 ${res.imported ?? 0} 个模型池`);
     togglePoolsImportBox();
     await loadWorkerOverview();
-  } catch (e) { toast('导入失败: ' + e.message); }
+  } catch (e) { toast('导入失败: ' + e.message, true); }
 }
-async function copyText(text) {
+async function copyText(text, btnEl = null) {
+  let ok = false;
   try {
     await navigator.clipboard.writeText(text);
     toast(t('copiedText') + text);
+    ok = true;
   } catch {
     prompt(t('copyPrompt'), text);
+  }
+  if (ok && btnEl) {
+    if (!btnEl.dataset.copying) {
+      btnEl._origHtml = btnEl.innerHTML;
+      btnEl.dataset.copying = '1';
+    }
+    btnEl.innerHTML = `${svgIcon('check', 16)}<span class="btn-label">${esc(t('btnCopied'))}</span>`;
+    clearTimeout(btnEl._copyTimer);
+    btnEl._copyTimer = setTimeout(() => {
+      if (btnEl._origHtml) btnEl.innerHTML = btnEl._origHtml;
+      delete btnEl.dataset.copying;
+    }, 1600);
   }
 }
 
@@ -492,10 +567,15 @@ function toggleLang() {
   localStorage.setItem('cmcp_lang', curLang);
   applyI18n();
   renderApprovals();
+  if (curOverview) renderOverviewData(curOverview);
+  if (curAuditRecent) renderAuditRecentData(curAuditRecent);
   renderGroups();
   renderPools();
   renderWorkers();
   renderStrategyTable();
+  renderEnv();
+  renderNotifyChannels();
+  refreshWebPushStatus();
   renderIcons();
   if (curLogsData) renderLogs(curLogsData);
   renderJobs();
@@ -552,9 +632,10 @@ function switchTab(name) {
   closeMobileSidebar();
   if (name === 'groups') loadGroups();
   if (name === 'models') loadWorkerOverview();
-  if (name === 'strategy') { loadStrategy(); loadIcons(); }
+  if (name === 'strategy') loadStrategy();
   if (name === 'logs') loadLogs();
   if (name === 'jobs') refreshJobsPane();
+  if (name === 'settings') { loadIcons(); refreshWebPushStatus(); }
   if (name === 'overview') { loadOverview(); loadAuditRecent(); loadApprovals(); }
 }
 
@@ -578,16 +659,27 @@ function updateHeaderState() {
 // -------- Overview & Approvals & Audit --------
 function renderApprovals() {
   const pending = (curApprovals || []).filter(i => i && i.status === 'pending');
+  const card = document.getElementById('approvalsCard');
+  const emptyBar = document.getElementById('approvalsEmptyBar');
+  const activeWrap = document.getElementById('approvalsActiveWrap');
   const badge = document.getElementById('approvalPendingCount');
   const tabBadge = document.getElementById('tabApprovalBadge');
-  if (badge) { badge.textContent = pending.length; badge.className = 'badge ' + (pending.length ? 'warn' : ''); }
+  const hasPending = pending.length > 0;
+
+  if (card) {
+    card.classList.toggle('approvals-empty', !hasPending);
+    card.classList.toggle('has-pending', hasPending);
+  }
+  if (emptyBar) emptyBar.classList.toggle('hide', hasPending);
+  if (activeWrap) activeWrap.classList.toggle('hide', !hasPending);
+  if (badge) { badge.textContent = pending.length; badge.className = 'badge ' + (hasPending ? 'warn' : ''); }
   if (tabBadge) {
     tabBadge.textContent = pending.length;
-    tabBadge.className = pending.length ? 'badge warn' : 'badge hide';
+    tabBadge.className = hasPending ? 'badge warn' : 'badge hide';
   }
   const tbody = document.querySelector('#approvalsTable tbody');
   if (!tbody) return;
-  if (!pending.length) {
+  if (!hasPending) {
     tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(t('noPendingApprovals'))}</td></tr>`;
     return;
   }
@@ -601,11 +693,11 @@ function renderApprovals() {
       <td><span class="badge info">${esc(src)}</span></td>
       <td><span class="badge warn">${esc(item.riskLabel)}</span></td>
       <td><code>${esc(item.tool)}</code></td>
-      <td title="${esc(rawTarget)}"><code>${esc(preview)}</code></td>
-      <td class="muted">${esc(exp)}</td>
-      <td><div class="approval-actions">
-        <button class="btn primary small" onclick="decideApproval('${esc(item.id)}', true)">${esc(t('btnApprove'))}</button>
-        <button class="btn danger small" onclick="decideApproval('${esc(item.id)}', false)">${esc(t('btnDeny'))}</button>
+      <td class="cell-trunc" title="${esc(rawTarget)}"><code>${esc(preview)}</code></td>
+      <td class="mono muted">${esc(exp)}</td>
+      <td class="col-act"><div class="approval-actions">
+        <button type="button" class="btn primary small" onclick="decideApproval('${esc(item.id)}', true)">${esc(t('btnApprove'))}</button>
+        <button type="button" class="btn danger small" onclick="decideApproval('${esc(item.id)}', false)">${esc(t('btnDeny'))}</button>
       </div></td>
     </tr>`;
   }).join('');
@@ -618,76 +710,95 @@ async function decideApproval(id, approve) {
     await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { method: 'POST', body: JSON.stringify({ approve: !!approve }) });
     toast(approve ? t('approvalApproved') : t('approvalDenied'));
     await loadApprovals();
-  } catch (e) { toast(t('approvalFailed') + e.message); }
+  } catch (e) { toast(t('approvalFailed') + e.message, true); }
+}
+
+function renderOverviewData(data) {
+  const health = data.health || {};
+  const tok = data.tokens || {};
+  const totals = tok.totals || {};
+  const schema = tok.schemaOverhead || {};
+
+  document.getElementById('hdrVersion').textContent = 'v' + (health.version || '__CMCP_VERSION__');
+  const il = document.getElementById('hdrIl');
+  il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
+  il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');
+
+  document.getElementById('kpiCalls').textContent = fmtNum(totals.calls ?? 0);
+  const errEl = document.getElementById('kpiErrors');
+  errEl.textContent = fmtNum(totals.errors ?? 0);
+  errEl.className = 'val ' + ((totals.errors ?? 0) > 0 ? 'bad' : '');
+  document.getElementById('kpiTotalTok').textContent = fmtNum(totals.totalTokens ?? 0);
+  document.getElementById('kpiSavedTok').textContent = fmtNum(totals.savedImageTokens ?? 0);
+  const schemaEl = document.getElementById('kpiSchemaTok');
+  if (schemaEl) {
+    schemaEl.innerHTML = `${esc(fmtNum(schema.totalEstimatedTokens ?? 0))}<span class="val-unit">${esc(schema.context200kPercent ?? 0)}%</span>`;
+  }
+  document.getElementById('metricsUpdated').textContent = t('updatedAt') + new Date().toLocaleTimeString();
+
+  const groups = data.groups || [];
+  const ovGrpBody = document.querySelector('#ovGroupsTable tbody');
+  if (ovGrpBody) {
+    ovGrpBody.innerHTML = groups.map(g => {
+      const url = `${location.origin}${g.path}`;
+      const mods = (g.enabledModules || []).map(m => `<span class="tag-quiet">${esc(m)}</span>`).join(' ');
+      const stDot = g.enabled ? 'ok' : 'bad';
+      const stText = g.enabled ? t('statusEnabled') : t('statusDisabled');
+      const guard = g.safetyGuardEnabled === false ? ` <span class="badge bad">${esc(t('statusGuardOff'))}</span>` : '';
+      return `<tr>
+        <td><code>${esc(g.path)}</code></td>
+        <td>${esc(g.name)}</td>
+        <td><div class="chip-row">${mods || '<span class="muted">-</span>'}</div></td>
+        <td><span class="cell-status"><span class="status-dot ${stDot}" aria-hidden="true"></span><span>${esc(stText)}</span></span>${guard}</td>
+        <td class="col-act"><button type="button" class="btn small" onclick="copyText('${esc(url)}', this)">${svgIcon('copy', 16)}<span class="btn-label">${esc(t('btnCopyUrl'))}</span></button></td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="5" class="muted">-</td></tr>';
+  }
+
+  const routes = Object.entries(health.routes || {});
+  document.querySelector('#routesTable tbody').innerHTML = routes.map(([p, r]) => {
+    const dotCls = r.state === 'connected' ? 'ok' : (r.state === 'disabled' ? 'warn' : 'bad');
+    return `<tr>
+      <td><code>${esc(p)}</code></td>
+      <td class="mono">${esc(r.id)}</td>
+      <td class="muted">${esc(r.mode)}</td>
+      <td><span class="cell-status"><span class="status-dot ${dotCls}" aria-hidden="true"></span><span>${esc(r.state)}</span></span></td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="4" class="muted">${esc(t('noneText'))}</td></tr>`;
+
+  const byRoute = Object.entries(tok.byRoute || {});
+  document.querySelector('#routeTokTable tbody').innerHTML = byRoute.map(([p, r]) =>
+    `<tr>
+      <td><code>${esc(p)}</code></td>
+      <td class="num">${esc(fmtNum(r.calls ?? 0))}</td>
+      <td class="num muted">${esc(fmtNum(r.inputTokens ?? 0))} / ${esc(fmtNum(r.outputTextTokens ?? 0))} / ${esc(fmtNum(r.outputImageTokens ?? 0))}</td>
+      <td class="num cell-ok">${esc(fmtNum(r.savedImageTokens ?? 0))}</td>
+    </tr>`
+  ).join('') || `<tr><td colspan="4" class="muted">${esc(t('noCalls'))}</td></tr>`;
+
+  const oauth = data.oauth || {};
+  window._qcBaseUrl = (health.externalUrl || location.origin || 'http://127.0.0.1:8090').replace(/\/+$/, '');
+  window._qcRoutePath = health.computerRoutePath || '/computer';
+  renderQuickConnect();
+  const authInfo = document.getElementById('authNetInfo');
+  if (authInfo) {
+    authInfo.innerHTML = [
+      [t('kvListen'), health.listen],
+      [t('kvExternalUrl'), health.externalUrl],
+      [t('kvOauthConfigured'), oauth.passwordConfigured ? t('yesText') : t('noText')],
+      [t('kvOauthClients'), oauth.registeredClients ?? 0],
+      [t('kvActiveTokensSessions'), `${oauth.activeTokens ?? 0} / ${oauth.activeSessions ?? 0}`],
+      [t('kvProcessIl'), data.elevated ? t('ilHigh') : t('ilMedium')],
+      [t('kvUptime'), `${health.uptimeSec ?? 0}s`],
+    ].map(([k, v]) => `<div class="kv-row"><span class="kv-k">${esc(k)}</span><code>${esc(v)}</code></div>`).join('');
+  }
 }
 
 async function loadOverview() {
   try {
     const data = await api('/api/overview');
     curOverview = data;
-    const health = data.health || {};
-    const tok = data.tokens || {};
-    const totals = tok.totals || {};
-    const schema = tok.schemaOverhead || {};
-
-    document.getElementById('hdrVersion').textContent = 'v' + (health.version || '__CMCP_VERSION__');
-    const il = document.getElementById('hdrIl');
-    il.textContent = data.elevated ? 'High-IL' : 'Medium-IL';
-    il.className = 'badge ' + (data.elevated ? 'warn' : 'ok');
-
-    document.getElementById('kpiCalls').textContent = totals.calls ?? 0;
-    const errEl = document.getElementById('kpiErrors');
-    errEl.textContent = totals.errors ?? 0;
-    errEl.className = 'val ' + ((totals.errors ?? 0) > 0 ? 'bad' : '');
-    document.getElementById('kpiTotalTok').textContent = totals.totalTokens ?? 0;
-    document.getElementById('kpiSavedTok').textContent = totals.savedImageTokens ?? 0;
-    document.getElementById('kpiSchemaTok').textContent = `${schema.totalEstimatedTokens ?? 0} (${schema.context200kPercent ?? 0}%)`;
-    document.getElementById('metricsUpdated').textContent = t('updatedAt') + new Date().toLocaleTimeString();
-
-    const groups = data.groups || [];
-    const ovGrpBody = document.querySelector('#ovGroupsTable tbody');
-    if (ovGrpBody) {
-      ovGrpBody.innerHTML = groups.map(g => {
-        const url = `${location.origin}${g.path}`;
-        const mods = (g.enabledModules || []).map(m => `<code>${esc(m)}</code>`).join(' ');
-        const st = g.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge bad">禁用</span>';
-        const guard = g.safetyGuardEnabled === false ? ' <span class="badge bad">护栏关</span>' : '';
-        return `<tr>
-          <td><code>${esc(g.path)}</code></td>
-          <td>${esc(g.name)}</td>
-          <td>${mods || '-'}</td>
-          <td>${st}${guard}</td>
-          <td><button class="btn small" onclick="copyText('${esc(url)}')">${esc(t('btnCopyUrl'))}</button></td>
-        </tr>`;
-      }).join('') || '<tr><td colspan="5" class="muted">-</td></tr>';
-    }
-
-    const routes = Object.entries(health.routes || {});
-    document.querySelector('#routesTable tbody').innerHTML = routes.map(([p, r]) =>
-      `<tr><td><code>${esc(p)}</code></td><td>${esc(r.id)}</td><td class="muted">${esc(r.mode)}</td><td><span class="badge ${r.state === 'connected' ? 'ok' : (r.state === 'disabled' ? 'warn' : 'bad')}">${esc(r.state)}</span></td></tr>`
-    ).join('') || '<tr><td colspan="4" class="muted">无</td></tr>';
-
-    const byRoute = Object.entries(tok.byRoute || {});
-    document.querySelector('#routeTokTable tbody').innerHTML = byRoute.map(([p, r]) =>
-      `<tr><td><code>${esc(p)}</code></td><td>${r.calls ?? 0}</td><td class="muted">${r.inputTokens ?? 0} / ${r.outputTextTokens ?? 0} / ${r.outputImageTokens ?? 0}</td><td style="color:var(--ok)">${r.savedImageTokens ?? 0}</td></tr>`
-    ).join('') || '<tr><td colspan="4" class="muted">暂无调用</td></tr>';
-
-    const oauth = data.oauth || {};
-    window._qcBaseUrl = (health.externalUrl || location.origin || 'http://127.0.0.1:8090').replace(/\/+$/, '');
-    window._qcRoutePath = health.computerRoutePath || '/computer';
-    renderQuickConnect();
-    const authInfo = document.getElementById('authNetInfo');
-    if (authInfo) {
-      authInfo.innerHTML = [
-        ['监听地址 (listen)', health.listen],
-        ['外部访问地址 (externalUrl)', health.externalUrl],
-        ['OAuth 密码已配置', oauth.passwordConfigured ? '是' : '否'],
-        ['已注册 OAuth 客户端', oauth.registeredClients ?? 0],
-        ['活跃 Token / 会话', `${oauth.activeTokens ?? 0} / ${oauth.activeSessions ?? 0}`],
-        ['进程权限等级', data.elevated ? 'High-IL (管理员)' : 'Medium-IL (普通)'],
-        ['运行时间', `${health.uptimeSec ?? 0}s`],
-      ].map(([k, v]) => `<div class="kv-row"><span class="kv-k">${esc(k)}</span><code>${esc(v)}</code></div>`).join('');
-    }
+    renderOverviewData(data);
   } catch {}
 }
 
@@ -696,7 +807,11 @@ function setQuickConnectClient(client) {
   _qcClient = client;
   for (const k of ['gemini', 'claude', 'cursor']) {
     const btn = document.getElementById('qcBtn' + k[0].toUpperCase() + k.slice(1));
-    if (btn) btn.classList.toggle('primary', k === client);
+    if (btn) {
+      const isAct = k === client;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    }
   }
   renderQuickConnect();
 }
@@ -717,30 +832,38 @@ function renderQuickConnect() {
   if (el) el.textContent = buildQuickConnectSnippet(_qcClient);
 }
 function copyQuickConnect() {
-  copyText(buildQuickConnectSnippet(_qcClient));
+  const btn = document.getElementById('qcCopyBtn');
+  copyText(buildQuickConnectSnippet(_qcClient), btn);
+}
+
+function renderAuditRecentData(data) {
+  const badges = document.getElementById('auditSummaryBadges');
+  if (badges) {
+    badges.innerHTML =
+      `<span class="meta-stat">${esc(t('auditTotal'))} ${esc(data.total ?? 0)}</span>` +
+      `<span class="meta-stat"><span class="status-dot ${(data.errors ?? 0) > 0 ? 'bad' : ''}" aria-hidden="true"></span>${esc(t('auditErrors'))} ${esc(data.errors ?? 0)}</span>` +
+      `<span class="meta-stat"><span class="status-dot ${(data.blocked ?? 0) > 0 ? 'warn' : ''}" aria-hidden="true"></span>${esc(t('auditBlocked'))} ${esc(data.blocked ?? 0)}</span>`;
+  }
+  const tbody = document.querySelector('#auditTable tbody');
+  if (!tbody) return;
+  const items = data.items || [];
+  tbody.innerHTML = items.length ? items.map(it => {
+    const tm = it.ts ? new Date(it.ts).toLocaleTimeString() : '-';
+    const detail = it.ok ? `${it.elapsedMs ?? 0}ms` : `${it.elapsedMs ?? 0}ms · ${it.error || 'error'}`;
+    return `<tr>
+      <td class="mono muted">${esc(tm)}</td>
+      <td><code>${esc(it.tool || '-')}</code></td>
+      <td><span class="cell-status"><span class="status-dot ${it.ok ? 'ok' : 'bad'}" aria-hidden="true"></span><span class="mono">${it.ok ? 'OK' : 'ERR'}</span></span></td>
+      <td class="mono ${it.ok ? 'muted' : 'cell-err'} cell-trunc" title="${esc(detail)}">${esc(detail.slice(0, 120))}</td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="4" class="muted">${esc(t('noAuditRecords'))}</td></tr>`;
 }
 
 async function loadAuditRecent() {
   try {
     const data = await api('/api/audit/recent?limit=30');
-    const badges = document.getElementById('auditSummaryBadges');
-    if (badges) {
-      badges.innerHTML = `<span class="badge">总 ${data.total ?? 0}</span>` +
-        `<span class="badge ${(data.errors ?? 0) > 0 ? 'bad' : ''}">错 ${data.errors ?? 0}</span>` +
-        `<span class="badge ${(data.blocked ?? 0) > 0 ? 'warn' : ''}">拦 ${data.blocked ?? 0}</span>`;
-    }
-    const tbody = document.querySelector('#auditTable tbody');
-    const items = data.items || [];
-    tbody.innerHTML = items.length ? items.map(it => {
-      const tm = it.ts ? new Date(it.ts).toLocaleTimeString() : '-';
-      const detail = it.ok ? `${it.elapsedMs ?? 0}ms` : `${it.elapsedMs ?? 0}ms · ${it.error || 'error'}`;
-      return `<tr>
-        <td class="muted">${esc(tm)}</td>
-        <td><code>${esc(it.tool || '-')}</code></td>
-        <td><span class="badge ${it.ok ? 'ok' : 'bad'}">${it.ok ? 'OK' : 'ERR'}</span></td>
-        <td class="${it.ok ? 'muted' : ''}" style="${it.ok ? '' : 'color:#fca5a5'}">${esc(detail.slice(0, 120))}</td>
-      </tr>`;
-    }).join('') : '<tr><td colspan="4" class="muted">暂无审计记录</td></tr>';
+    curAuditRecent = data;
+    renderAuditRecentData(data);
   } catch {}
 }
 
@@ -763,7 +886,7 @@ async function loadGroups() {
     curGroupsMeta = await api('/api/groups');
     draftGroups = (curGroupsMeta.groups || []).map(cloneGroup);
     renderGroups();
-  } catch (e) { toast('加载分组失败: ' + e.message); }
+  } catch (e) { toast('加载分组失败: ' + e.message, true); }
 }
 function openNewGroupForm() { document.getElementById('newGroupBox').classList.remove('hide'); }
 function closeNewGroupForm() { document.getElementById('newGroupBox').classList.add('hide'); }
@@ -783,12 +906,9 @@ async function createGroup() {
     await api('/api/groups', {
       method: 'POST',
       body: JSON.stringify({
-        path, name, enabled: true,
-        enabledModules: presetMods,
-        disabledTools: [],
-        safetyGuardEnabled: true,
-        injectWorkspaceRules: preset !== 'gui',
-        allowedModelPools: []
+        path, name, enabled: true, enabledModules: presetMods,
+        disabledTools: [], safetyGuardEnabled: true, injectWorkspaceRules: true,
+        allowedModelPools: [], allowedReadRoots: []
       })
     });
     closeNewGroupForm();
@@ -797,19 +917,21 @@ async function createGroup() {
     toast('已创建分组 ' + path);
     await loadGroups();
     await loadOverview();
-  } catch (e) { toast('创建失败: ' + e.message); }
+  } catch (e) { toast('创建失败: ' + e.message, true); }
 }
-function toggleGroupModule(idx, mod, checked) {
+function toggleGroupModule(idx, mod, checked, inputEl) {
   const g = draftGroups[idx]; if (!g) return;
   const set = new Set((g.enabledModules || []).map(x => x.toLowerCase()));
   if (checked) set.add(mod); else set.delete(mod);
   g.enabledModules = Array.from(set);
+  if (inputEl && inputEl.parentElement) inputEl.parentElement.classList.toggle('checked', !!checked);
 }
-function toggleGroupPool(idx, poolName, checked) {
+function toggleGroupPool(idx, poolName, checked, inputEl) {
   const g = draftGroups[idx]; if (!g) return;
   const set = new Set((g.allowedModelPools || []).map(x => x.toLowerCase()));
   if (checked) set.add(poolName.toLowerCase()); else set.delete(poolName.toLowerCase());
   g.allowedModelPools = Array.from(set);
+  if (inputEl && inputEl.parentElement) inputEl.parentElement.classList.toggle('checked', !!checked);
 }
 function updateGroupField(idx, field, val) {
   if (!draftGroups[idx]) return;
@@ -830,7 +952,7 @@ async function saveGroup(idx) {
     toast(`分组 ${g.path} 已保存并生效`);
     await loadGroups();
     await loadOverview();
-  } catch (e) { toast('保存失败: ' + e.message); }
+  } catch (e) { toast('保存失败: ' + e.message, true); }
 }
 async function deleteGroup(path) {
   if (!confirm(`确认删除端点分组 ${path} ？`)) return;
@@ -839,7 +961,7 @@ async function deleteGroup(path) {
     toast(`已删除分组 ${path}`);
     await loadGroups();
     await loadOverview();
-  } catch (e) { toast('删除失败: ' + e.message); }
+  } catch (e) { toast('删除失败: ' + e.message, true); }
 }
 function renderGroups() {
   const wrap = document.getElementById('groupsList');
@@ -851,53 +973,53 @@ function renderGroups() {
     const isDefault = g.path === '/computer';
     const modChecks = allMods.map(m => {
       const chk = (g.enabledModules || []).some(x => x.toLowerCase() === m.toLowerCase());
-      return `<label class="check-pill"><input type="checkbox" ${chk ? 'checked' : ''} onchange="toggleGroupModule(${idx},'${esc(m)}',this.checked)" /><span>${esc(m)}</span></label>`;
+      return `<label class="check-pill chip-toggle ${chk ? 'checked' : ''}"><input type="checkbox" ${chk ? 'checked' : ''} onchange="toggleGroupModule(${idx},'${esc(m)}',this.checked,this)" /><span class="mono">${esc(m)}</span></label>`;
     }).join('');
     const poolChecks = pools.length ? pools.map(p => {
       const chk = (g.allowedModelPools || []).some(x => x.toLowerCase() === String(p.name).toLowerCase());
-      return `<label class="check-pill"><input type="checkbox" ${chk ? 'checked' : ''} onchange="toggleGroupPool(${idx},'${esc(p.name)}',this.checked)" /><code>${esc(p.name)}</code></label>`;
-    }).join('') : '<span class="muted">暂无模型池</span>';
+      return `<label class="check-pill chip-toggle ${chk ? 'checked' : ''}"><input type="checkbox" ${chk ? 'checked' : ''} onchange="toggleGroupPool(${idx},'${esc(p.name)}',this.checked,this)" /><span class="mono">${esc(p.name)}</span></label>`;
+    }).join('') : `<span class="muted">${esc(t('noPools'))}</span>`;
     const warnHtml = g.safetyGuardEnabled === false
-      ? `<div class="warn-box">⚠ 安全护栏已关闭：将跳过软性命令拦截与人工审批门禁，仅保留电源控制硬拦截与密钥脱敏。请仅用于自带安全钩子的外部 Agent 引擎！</div>`
+      ? `<div class="warn-box">${svgIcon('alert', 16)}<span>${esc(t('safetyGuardWarning'))}</span></div>`
       : '';
     return `<div class="group-card ${g.enabled ? '' : 'disabled'}">
-      <div class="card-head" style="margin-bottom:0">
-        <div class="actions">
-          <input type="checkbox" ${g.enabled ? 'checked' : ''} onchange="updateGroupField(${idx},'enabled',this.checked)" title="启用/禁用" />
+      <div class="domain-card-head">
+        <div class="domain-card-identity">
+          <input type="checkbox" ${g.enabled ? 'checked' : ''} onchange="updateGroupField(${idx},'enabled',this.checked)" aria-label="${esc(t('statusEnabled'))}" title="${esc(t('statusEnabled'))}" />
           <code>${esc(g.path)}</code>
-          <input type="text" value="${esc(g.name)}" style="width:160px" oninput="updateGroupField(${idx},'name',this.value)" />
-          ${isDefault ? '<span class="badge info">默认主端</span>' : ''}
+          <input type="text" class="group-name-input" value="${esc(g.name)}" oninput="updateGroupField(${idx},'name',this.value)" aria-label="${esc(t('lblGroupName'))}" />
+          ${isDefault ? `<span class="badge info">${esc(t('badgeDefaultEndpoint'))}</span>` : ''}
         </div>
         <div class="actions">
-          <button class="btn small" onclick="copyText('${esc(fullUrl)}')">${esc(t('btnCopyUrl'))}</button>
-          <button class="btn primary small" onclick="saveGroup(${idx})">${esc(t('btnSave'))}</button>
-          ${isDefault ? '' : `<button class="btn danger small" onclick="deleteGroup('${esc(g.path)}')">${esc(t('btnDelete'))}</button>`}
+          <button type="button" class="btn small" onclick="copyText('${esc(fullUrl)}', this)">${svgIcon('copy', 16)}<span class="btn-label">${esc(t('btnCopyUrl'))}</span></button>
+          <button type="button" class="btn primary small" onclick="saveGroup(${idx})">${esc(t('btnSave'))}</button>
+          ${isDefault ? '' : `<button type="button" class="btn danger small" onclick="deleteGroup('${esc(g.path)}')">${esc(t('btnDelete'))}</button>`}
         </div>
       </div>
       <div class="field">
-        <label>启用模块 (enabledModules)</label>
+        <label>${esc(t('lblEnabledModules'))}</label>
         <div class="chip-row">${modChecks}</div>
       </div>
       <div class="field-grid">
         <div class="field">
-          <label>禁用指定工具 (disabledTools，逗号分隔)</label>
+          <label for="grp-dis-${idx}">${esc(t('lblDisabledTools'))}</label>
           <input id="grp-dis-${idx}" type="text" value="${esc((g.disabledTools || []).join(', '))}" placeholder="e.g. fs_ops, run_cmd" />
         </div>
         <div class="field">
-          <label>安全护栏与规则注入</label>
+          <label>${esc(t('lblSafetyAndRules'))}</label>
           <div class="chip-row">
-            <label class="check-pill"><input type="checkbox" ${g.safetyGuardEnabled !== false ? 'checked' : ''} onchange="updateGroupField(${idx},'safetyGuardEnabled',this.checked)" /><span>安全护栏</span></label>
-            <label class="check-pill"><input type="checkbox" ${g.injectWorkspaceRules !== false ? 'checked' : ''} onchange="updateGroupField(${idx},'injectWorkspaceRules',this.checked)" /><span>注入工作区规则</span></label>
+            <label class="check-pill chip-toggle ${g.safetyGuardEnabled !== false ? 'checked' : ''}"><input type="checkbox" ${g.safetyGuardEnabled !== false ? 'checked' : ''} onchange="updateGroupField(${idx},'safetyGuardEnabled',this.checked)" /><span>${esc(t('lblSafetyGuard'))}</span></label>
+            <label class="check-pill chip-toggle ${g.injectWorkspaceRules !== false ? 'checked' : ''}"><input type="checkbox" ${g.injectWorkspaceRules !== false ? 'checked' : ''} onchange="updateGroupField(${idx},'injectWorkspaceRules',this.checked)" /><span>${esc(t('lblInjectRules'))}</span></label>
           </div>
         </div>
         <div class="field">
-          <label>允许的模型池 (allowedModelPools，不选=全部允许)</label>
+          <label>${esc(t('lblAllowedPools'))}</label>
           <div class="chip-row">${poolChecks}</div>
         </div>
       </div>
       ${warnHtml}
     </div>`;
-  }).join('') || '<div class="muted">暂无端点分组</div>';
+  }).join('') || `<div class="muted">${esc(t('noGroups'))}</div>`;
 }
 
 // -------- Models & Pools Tab --------
@@ -938,7 +1060,7 @@ function closeNewPoolForm() { document.getElementById('newPoolBox').classList.ad
 async function createPool() {
   const name = (document.getElementById('newPoolName').value || '').trim().toLowerCase();
   const description = (document.getElementById('newPoolDesc').value || '').trim();
-  if (!name) { toast('请输入池名称'); return; }
+  if (!name) { toast('请输入池名称', true); return; }
   try {
     await api('/api/workers/pools', { method: 'POST', body: JSON.stringify({ name, description, targets: [{ channel: 'dsh', model: null }] }) });
     closeNewPoolForm();
@@ -947,7 +1069,7 @@ async function createPool() {
     toast(`已创建模型池 ${name}`);
     await loadWorkerOverview();
     await loadGroups();
-  } catch (e) { toast('创建模型池失败: ' + e.message); }
+  } catch (e) { toast('创建模型池失败: ' + e.message, true); }
 }
 async function savePool(idx) {
   const p = draftWorkerPolicy.tiers[idx]; if (!p) return;
@@ -956,7 +1078,7 @@ async function savePool(idx) {
     toast(`模型池 ${p.name} 已保存`);
     await loadWorkerOverview();
     await loadGroups();
-  } catch (e) { toast('保存失败: ' + e.message); }
+  } catch (e) { toast('保存失败: ' + e.message, true); }
 }
 async function deletePool(idx) {
   const p = draftWorkerPolicy.tiers[idx]; if (!p) return;
@@ -966,7 +1088,7 @@ async function deletePool(idx) {
     toast(`已删除模型池 ${p.name}`);
     await loadWorkerOverview();
     await loadGroups();
-  } catch (e) { toast('删除失败: ' + e.message); }
+  } catch (e) { toast('删除失败: ' + e.message, true); }
 }
 function addPoolTarget(pIdx) {
   const p = draftWorkerPolicy.tiers[pIdx]; if (!p) return;
@@ -999,28 +1121,31 @@ function renderPools() {
     const isDef = ['coding','deep','free'].includes(pool.name);
     const rows = (pool.targets || []).map((tg, tIdx) => `
       <div class="target-row">
-        <select onchange="updatePoolTarget(${pIdx},${tIdx},'channel',this.value)">
+        <span class="target-idx">${tIdx + 1}</span>
+        <select onchange="updatePoolTarget(${pIdx},${tIdx},'channel',this.value)" aria-label="Channel">
           ${knownCh.map(c => `<option value="${c}" ${tg.channel === c ? 'selected' : ''}>${c}</option>`).join('')}
         </select>
-        <input type="text" value="${esc(tg.model || '')}" placeholder="默认模型（可留空）" oninput="updatePoolTarget(${pIdx},${tIdx},'model',this.value)" />
-        <button class="btn small" onclick="movePoolTarget(${pIdx},${tIdx},-1)" ${tIdx === 0 ? 'disabled' : ''}>↑</button>
-        <button class="btn small" onclick="movePoolTarget(${pIdx},${tIdx},1)" ${tIdx === pool.targets.length - 1 ? 'disabled' : ''}>↓</button>
-        <button class="btn danger small" onclick="removePoolTarget(${pIdx},${tIdx})">✕</button>
+        <input type="text" value="${esc(tg.model || '')}" placeholder="${esc(t('phDefaultModelOpt'))}" oninput="updatePoolTarget(${pIdx},${tIdx},'model',this.value)" aria-label="Model" />
+        <div class="icon-btn-group">
+          <button type="button" class="btn icon-btn small" onclick="movePoolTarget(${pIdx},${tIdx},-1)" ${tIdx === 0 ? 'disabled' : ''} aria-label="${esc(t('ariaMoveUp'))}" title="${esc(t('ariaMoveUp'))}">${svgIcon('arrowUp', 16)}</button>
+          <button type="button" class="btn icon-btn small" onclick="movePoolTarget(${pIdx},${tIdx},1)" ${tIdx === pool.targets.length - 1 ? 'disabled' : ''} aria-label="${esc(t('ariaMoveDown'))}" title="${esc(t('ariaMoveDown'))}">${svgIcon('arrowDown', 16)}</button>
+          <button type="button" class="btn icon-btn danger small" onclick="removePoolTarget(${pIdx},${tIdx})" aria-label="${esc(t('ariaRemoveTarget'))}" title="${esc(t('ariaRemoveTarget'))}">${svgIcon('x', 16)}</button>
+        </div>
       </div>`).join('');
     return `<div class="pool-card">
-      <div class="card-head" style="margin-bottom:0">
-        <div class="actions">
+      <div class="domain-card-head">
+        <div class="domain-card-identity">
           <code>${esc(pool.name)}</code>
-          <input type="text" value="${esc(pool.description || '')}" placeholder="池说明" style="width:180px" oninput="draftWorkerPolicy.tiers[${pIdx}].description = this.value" />
-          ${isDef ? '<span class="badge info">默认池</span>' : '<span class="badge">自定义</span>'}
+          <input type="text" class="pool-desc-input" value="${esc(pool.description || '')}" placeholder="${esc(t('phPoolDescInline'))}" oninput="draftWorkerPolicy.tiers[${pIdx}].description = this.value" aria-label="${esc(t('lblPoolDesc'))}" />
+          ${isDef ? `<span class="badge info">${esc(t('badgeDefaultPool'))}</span>` : `<span class="badge">${esc(t('badgeCustomPool'))}</span>`}
         </div>
         <div class="actions">
-          <button class="btn small" onclick="addPoolTarget(${pIdx})">+ 添加候选</button>
-          <button class="btn primary small" onclick="savePool(${pIdx})">${esc(t('btnSave'))}</button>
-          <button class="btn danger small" onclick="deletePool(${pIdx})">${esc(t('btnDelete'))}</button>
+          <button type="button" class="btn small" onclick="addPoolTarget(${pIdx})">${svgIcon('plus', 16)}<span>${esc(t('btnAddTarget'))}</span></button>
+          <button type="button" class="btn primary small" onclick="savePool(${pIdx})">${esc(t('btnSave'))}</button>
+          <button type="button" class="btn danger small" onclick="deletePool(${pIdx})">${esc(t('btnDelete'))}</button>
         </div>
       </div>
-      <div style="display:grid;gap:6px">${rows || '<div class="muted">暂无候选目标，点击「+ 添加候选」</div>'}</div>
+      <div class="target-list">${rows || `<div class="muted">${esc(t('noTargetsHint'))}</div>`}</div>
     </div>`;
   }).join('');
 }
@@ -1067,10 +1192,14 @@ function renderWorkers() {
   if (!curWorkerOverview) return;
 
   const routes = curWorkerOverview.upstreamRoutes || [];
-  if (routesEl) routesEl.innerHTML = routes.length ? routes.map(r => `<span class="badge ok"><code>/${esc(r)}</code></span>`).join('') : '<span class="muted">无上游路由</span>';
+  if (routesEl) {
+    routesEl.innerHTML = routes.length
+      ? routes.map(r => `<span class="status-pill"><span class="status-dot ok" aria-hidden="true"></span><span class="mono">/${esc(r)}</span></span>`).join('')
+      : `<span class="muted">${esc(t('noUpstreams'))}</span>`;
+  }
   if (lastEl) {
     const ts = draftWorkerPolicy.lastModelRefreshUtc || curWorkerOverview.lastModelRefreshUtc;
-    lastEl.textContent = ts ? ('上次刷新: ' + new Date(ts).toLocaleString()) : '';
+    lastEl.textContent = ts ? (t('lblLastRefresh') + new Date(ts).toLocaleString()) : '';
   }
 
   const channels = curWorkerOverview.channels || [];
@@ -1078,8 +1207,8 @@ function renderWorkers() {
     ovBadges.innerHTML = channels.map(c => {
       const en = !draftWorkerPolicy.disabledChannels.includes(String(c.channel).toLowerCase());
       const cls = !en ? 'bad' : (c.available ? 'ok' : 'warn');
-      const txt = !en ? '禁用' : (c.available ? '就绪' : '缺失');
-      return `<span class="badge ${cls}"><code>${esc(c.channel)}</code> ${txt}</span>`;
+      const txt = !en ? t('statusDisabled') : (c.available ? t('statusReady') : t('statusMissing'));
+      return `<span class="status-pill"><span class="status-dot ${cls}" aria-hidden="true"></span><span class="mono">${esc(c.channel)}</span><span class="status-pill-meta">${esc(txt)}</span></span>`;
     }).join('') || '<span class="muted">-</span>';
   }
 
@@ -1095,24 +1224,26 @@ function renderWorkers() {
           const gRule = (draftWorkerPolicy.globalDisabledModelPatterns || []).find(pat => matchesWildcard(mid, pat));
           return `<label class="model-item ${(chDis || gRule) ? 'blocked' : ''}">
             <input type="checkbox" ${!chDis ? 'checked' : ''} onchange="toggleWorkerModel('${esc(ch)}','${esc(mid)}',this.checked)" />
-            <span style="display:grid;gap:1px;min-width:0">
+            <span class="model-item-text">
               <span class="model-id">${esc(mid)}${gRule ? ` <span class="badge bad">${esc(gRule)}</span>` : ''}</span>
               ${mname !== mid ? `<span class="model-name">${esc(mname)}</span>` : ''}
             </span>
           </label>`;
         }).join('')}</div>`
-      : '<div class="sub muted">暂无缓存模型，点击「获取模型」实时拉取</div>';
+      : `<div class="sub muted">${esc(t('noCachedModelsHint'))}</div>`;
+    const dotCls = !en ? 'bad' : (c.available ? 'ok' : 'warn');
+    const stText = !en ? t('statusDisabled') : (c.available ? t('statusReady') : t('statusMissing'));
     return `<div class="worker-card ${en ? '' : 'disabled'}">
-      <div class="card-head" style="margin-bottom:0">
-        <div class="actions">
-          <input type="checkbox" ${en ? 'checked' : ''} onchange="toggleWorkerChannel('${esc(ch)}',this.checked)" />
-          <strong>${esc(c.displayName || ch)}</strong>
+      <div class="domain-card-head">
+        <div class="domain-card-identity">
+          <input type="checkbox" ${en ? 'checked' : ''} onchange="toggleWorkerChannel('${esc(ch)}',this.checked)" aria-label="${esc(c.displayName || ch)}" />
+          <span class="domain-title">${esc(c.displayName || ch)}</span>
           <code>${esc(ch)}</code>
-          <span class="badge ${c.available ? 'ok' : 'warn'}">${c.available ? '就绪' : '缺失'}</span>
+          <span class="cell-status"><span class="status-dot ${dotCls}" aria-hidden="true"></span><span class="muted">${esc(stText)}</span></span>
         </div>
-        <button class="btn small" onclick="refreshWorkerModels('${esc(ch)}')">${esc(t('btnFetchModels'))}</button>
+        <button type="button" id="btnFetchModel-${esc(ch)}" class="btn small" onclick="refreshWorkerModels('${esc(ch)}')">${svgIcon('refresh', 16)}<span class="btn-label">${esc(t('btnFetchModels'))}</span></button>
       </div>
-      <div class="sub">${c.defaultModel ? `默认: <code>${esc(c.defaultModel)}</code>` : ''}${c.skipReason ? ` · <span style="color:var(--warn)">${esc(c.skipReason)}</span>` : ''}</div>
+      <div class="worker-meta">${c.defaultModel ? `<span>${esc(t('lblDefaultModel'))}<code>${esc(c.defaultModel)}</code></span>` : ''}${c.skipReason ? `<span class="worker-skip-reason">${esc(c.skipReason)}</span>` : ''}</div>
       ${modelsHtml}
     </div>`;
   }).join('');
@@ -1122,9 +1253,17 @@ async function loadWorkerOverview() {
     curWorkerOverview = await api('/api/workers/overview');
     syncDraftWorkerPolicy(curWorkerOverview.policy);
     renderWorkers();
-  } catch (e) { toast('加载 Worker 失败: ' + e.message); }
+  } catch (e) { toast('加载 Worker 失败: ' + e.message, true); }
 }
 async function refreshWorkerModels(channel) {
+  const targetBtn = channel
+    ? document.getElementById('btnFetchModel-' + String(channel).toLowerCase())
+    : document.getElementById('btnRefreshAllModels');
+  const origLabel = targetBtn?.querySelector('.btn-label')?.textContent;
+  if (targetBtn) {
+    targetBtn.disabled = true;
+    setBtnLabel(targetBtn, t('lblRefreshing'));
+  }
   try {
     const url = channel ? `/api/workers/models/refresh?channel=${encodeURIComponent(channel)}` : '/api/workers/models/refresh';
     const data = await api(url, { method: 'POST', body: JSON.stringify(channel ? { channel } : {}) });
@@ -1132,8 +1271,18 @@ async function refreshWorkerModels(channel) {
     if (data.policy) syncDraftWorkerPolicy(data.policy);
     renderWorkers();
     const errs = Object.entries(data.refreshErrors || {});
-    toast(errs.length ? t('modelsRefreshPartial') + errs.map(([k, v]) => `${k}: ${v}`).join('; ') : t('modelsRefreshed'));
-  } catch (e) { toast('刷新失败: ' + e.message); }
+    toast(errs.length ? t('modelsRefreshPartial') + errs.map(([k, v]) => `${k}: ${v}`).join('; ') : t('modelsRefreshed'), errs.length > 0);
+  } catch (e) {
+    toast('刷新失败: ' + e.message, true);
+  } finally {
+    const refreshedBtn = channel
+      ? document.getElementById('btnFetchModel-' + String(channel).toLowerCase())
+      : document.getElementById('btnRefreshAllModels');
+    if (refreshedBtn) {
+      refreshedBtn.disabled = false;
+      setBtnLabel(refreshedBtn, origLabel || (channel ? t('btnFetchModels') : t('btnRefreshAllModels')));
+    }
+  }
 }
 async function saveWorkerPolicy() {
   const inp = document.getElementById('optGlobalDisabledPatterns');
@@ -1145,7 +1294,7 @@ async function saveWorkerPolicy() {
     renderWorkers();
     await loadGroups();
     toast(t('workerPolicySaved'));
-  } catch (e) { toast('保存失败: ' + e.message); }
+  } catch (e) { toast('保存失败: ' + e.message, true); }
 }
 
 // -------- StrategyCache v2 Tab --------
@@ -1153,7 +1302,7 @@ async function loadStrategy() {
   try {
     curStrategy = await api('/api/strategy');
     renderStrategyTable();
-  } catch (e) { toast('加载决策表失败: ' + e.message); }
+  } catch (e) { toast('加载决策表失败: ' + e.message, true); }
 }
 function renderStrategyTable() {
   const q = (document.getElementById('stratSearch')?.value || '').trim().toLowerCase();
@@ -1162,32 +1311,38 @@ function renderStrategyTable() {
   const methods = curStrategy.knownMethods || ['uia_invoke','uia_value','bg_message','physical_click','ocr_fallback'];
   document.getElementById('stratCount').textContent = `${items.length}/${all.length}`;
   const tbody = document.querySelector('#stratTable tbody');
+  if (!tbody) return;
   if (!items.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无匹配的策略记录</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">${esc(t('noMatchingStrategy'))}</td></tr>`;
     return;
   }
+  const sep = `<span class="method-sep" aria-hidden="true">${svgIcon('chevronRight', 16)}</span>`;
   tbody.innerHTML = items.map(it => {
     const demotedSet = new Set((it.demotedMethods || []).map(x => x.toLowerCase()));
     const rankedHtml = (it.rankedMethods || []).map(m => {
       const locked = it.lockedMethod && it.lockedMethod.toLowerCase() === m.toLowerCase();
       const dem = demotedSet.has(m.toLowerCase());
-      return `<span class="method-chip ${locked ? 'locked' : (dem ? 'demoted' : '')}">${esc(m)}${locked ? ' ★' : (dem ? ' ⚠' : '')}</span>`;
-    }).join(' → ');
+      const badgeIcon = locked ? svgIcon('lock', 16) : (dem ? svgIcon('alert', 16) : '');
+      return `<span class="method-chip ${locked ? 'locked' : (dem ? 'demoted' : '')}">${badgeIcon}<span>${esc(m)}</span></span>`;
+    }).join(sep);
     const mStats = Object.entries(it.methods || {}).map(([m, s]) =>
-      `<div><code>${esc(m)}</code> ${s.successes}/${s.failures} (${((s.emaSuccessRate ?? 0) * 100).toFixed(0)}%${s.consecutiveFailures >= 2 ? ' 降级' : ''})</div>`
+      `<div><code>${esc(m)}</code> ${s.successes}/${s.failures} (${((s.emaSuccessRate ?? 0) * 100).toFixed(0)}%${s.consecutiveFailures >= 2 ? ' ' + esc(t('lblDemoted')) : ''})</div>`
     ).join('');
     const tStats = Object.entries(it.tiers || {}).map(([k, s]) =>
       `<div><code>${esc(k)}</code> ${s.successes}/${s.failures}</div>`
     ).join('');
-    const options = [`<option value="" ${!it.lockedMethod ? 'selected' : ''}>自动 (auto)</option>`]
+    const options = [`<option value="" ${!it.lockedMethod ? 'selected' : ''}>${esc(t('lblAutoMethod'))}</option>`]
       .concat(methods.map(m => `<option value="${esc(m)}" ${it.lockedMethod && it.lockedMethod.toLowerCase() === m.toLowerCase() ? 'selected' : ''}>${esc(m)}</option>`))
       .join('');
     return `<tr>
-      <td><div><code>${esc(it.processName || '*')}</code> · <code>${esc(it.windowClass || '*')}</code></div><div class="sub">${it.controlType ? `控件: <code>${esc(it.controlType)}</code>` : '窗口级'} · hold ${it.recommendedHoldMs ?? 35}ms</div></td>
-      <td><div class="chip-row">${rankedHtml || '-'}</div></td>
-      <td style="font-size:11px">${mStats || tStats || '-'}</td>
-      <td><select onchange="pinStrategy('${esc(it.key)}', this.value)">${options}</select></td>
-      <td><button class="btn danger small" onclick="resetStrategyEntry('${esc(it.key)}')">重置</button></td>
+      <td>
+        <div><code>${esc(it.processName || '*')}</code> · <code>${esc(it.windowClass || '*')}</code></div>
+        <div class="sub">${it.controlType ? `${esc(t('lblControlPrefix'))}<code>${esc(it.controlType)}</code>` : esc(t('lblWindowLevel'))} · hold ${it.recommendedHoldMs ?? 35}ms</div>
+      </td>
+      <td><div class="method-chain">${rankedHtml || '-'}</div></td>
+      <td><div class="strat-stats-list">${mStats || tStats || '-'}</div></td>
+      <td><select class="strat-pin-select" onchange="pinStrategy('${esc(it.key)}', this.value)" aria-label="${esc(t('thPin'))}">${options}</select></td>
+      <td class="col-act"><button type="button" class="btn danger small" onclick="resetStrategyEntry('${esc(it.key)}')">${esc(t('btnReset'))}</button></td>
     </tr>`;
   }).join('');
 }
@@ -1196,14 +1351,14 @@ async function pinStrategy(key, method) {
     await api('/api/strategy/pin', { method: 'POST', body: JSON.stringify({ key, lockedMethod: method || null }) });
     toast(method ? `已锁定 ${key} -> ${method}` : `已解除锁定 ${key}`);
     await loadStrategy();
-  } catch (e) { toast('锁定失败: ' + e.message); }
+  } catch (e) { toast('锁定失败: ' + e.message, true); }
 }
 async function resetStrategyEntry(key) {
   try {
     await api('/api/strategy/reset', { method: 'POST', body: JSON.stringify({ key }) });
     toast('已重置 ' + key);
     await loadStrategy();
-  } catch (e) { toast('重置失败: ' + e.message); }
+  } catch (e) { toast('重置失败: ' + e.message, true); }
 }
 async function resetAllStrategy() {
   if (!confirm('确认清空全部 StrategyCache 规则？')) return;
@@ -1211,7 +1366,7 @@ async function resetAllStrategy() {
     await api('/api/strategy/reset', { method: 'POST', body: JSON.stringify({ all: true }) });
     toast('已清空全部决策规则');
     await loadStrategy();
-  } catch (e) { toast('清空失败: ' + e.message); }
+  } catch (e) { toast('清空失败: ' + e.message, true); }
 }
 async function exportStrategy() {
   try {
@@ -1224,19 +1379,19 @@ async function exportStrategy() {
     a.click();
     URL.revokeObjectURL(a.href);
     toast('已导出 strategy-cache.json');
-  } catch (e) { toast('导出失败: ' + e.message); }
+  } catch (e) { toast('导出失败: ' + e.message, true); }
 }
 function toggleImportBox() { document.getElementById('stratImportBox').classList.toggle('hide'); }
 async function importStrategy() {
   const raw = (document.getElementById('stratImportText').value || '').trim();
   const replace = document.getElementById('stratImportReplace').checked;
-  if (!raw) { toast('请粘贴 JSON 内容'); return; }
+  if (!raw) { toast('请粘贴 JSON 内容', true); return; }
   try {
     const res = await api('/api/strategy/import', { method: 'POST', body: JSON.stringify({ json: raw, replace }) });
     toast(`已导入 ${res.imported} 条规则（总计 ${res.total} 条）`);
     document.getElementById('stratImportBox').classList.add('hide');
     await loadStrategy();
-  } catch (e) { toast('导入失败: ' + e.message); }
+  } catch (e) { toast('导入失败: ' + e.message, true); }
 }
 
 // -------- Settings / Env / Notify --------
@@ -1245,23 +1400,31 @@ function renderEnv() {
   document.getElementById('envSummary').textContent = curEnv.compactSummary || '';
   const activeSh = curSettings?.defaultShell || 'bash';
   document.getElementById('shellRadios').innerHTML = (curEnv.shells || []).map(s =>
-    `<label class="radio-pill ${!s.available ? 'disabled' : ''}"><input type="radio" name="defShell" value="${esc(s.name)}" ${s.name === activeSh ? 'checked' : ''} ${!s.available ? 'disabled' : ''} onchange="quickPatch({defaultShell:'${esc(s.name)}'})" /><span>${esc(s.name)}</span></label>`
+    `<label class="radio-pill ${!s.available ? 'disabled' : ''}"><input type="radio" name="defShell" value="${esc(s.name)}" ${s.name === activeSh ? 'checked' : ''} ${!s.available ? 'disabled' : ''} onchange="quickPatch({defaultShell:'${esc(s.name)}'})" /><span class="mono">${esc(s.name)}</span></label>`
   ).join('');
   const activeRt = curSettings?.preferredScriptRuntime || 'python';
   document.getElementById('runtimeRadios').innerHTML = (curEnv.scriptRuntimes || []).map(r =>
-    `<label class="radio-pill ${!r.available ? 'disabled' : ''}"><input type="radio" name="defRt" value="${esc(r.name)}" ${r.name === activeRt ? 'checked' : ''} ${!r.available ? 'disabled' : ''} onchange="quickPatch({preferredScriptRuntime:'${esc(r.name)}'})" /><span>${esc(r.name)}</span></label>`
+    `<label class="radio-pill ${!r.available ? 'disabled' : ''}"><input type="radio" name="defRt" value="${esc(r.name)}" ${r.name === activeRt ? 'checked' : ''} ${!r.available ? 'disabled' : ''} onchange="quickPatch({preferredScriptRuntime:'${esc(r.name)}'})" /><span class="mono">${esc(r.name)}</span></label>`
   ).join('');
   const pools = curEnv.availableWorkerPools || [];
-  document.getElementById('workerPools').innerHTML = `可用 Worker CLI: ${pools.length ? pools.map(p => `<code>${esc(p)}</code>`).join(' ') : '<span class="muted">无</span>'}`;
+  document.getElementById('workerPools').innerHTML = `${esc(t('lblAvailableWorkers'))}${pools.length ? pools.map(p => `<code>${esc(p)}</code>`).join(' ') : `<span class="muted">${esc(t('noneText'))}</span>`}`;
   document.querySelector('#cliTable tbody').innerHTML = (curEnv.clis || []).map(c =>
-    `<tr><td><code>${esc(c.name)}</code></td><td><span class="badge ${c.available ? 'ok' : 'bad'}">${c.available ? '就绪' : '缺失'}</span></td><td class="muted">${esc(c.version || '-')}</td></tr>`
+    `<tr>
+      <td><code>${esc(c.name)}</code></td>
+      <td><span class="cell-status"><span class="status-dot ${c.available ? 'ok' : 'bad'}" aria-hidden="true"></span><span>${esc(c.available ? t('statusReady') : t('statusMissing'))}</span></span></td>
+      <td class="mono muted">${esc(c.version || '-')}</td>
+    </tr>`
   ).join('');
   document.querySelector('#toolsTable tbody').innerHTML = (curEnv.tools || []).map(tl =>
-    `<tr><td><code>${esc(tl.name)}</code></td><td><span class="badge ${tl.available ? 'ok' : 'warn'}">${tl.available ? '就绪' : '缺失'}</span></td><td class="muted">${esc(tl.available ? (tl.version || '可用') : tl.impactWhenMissing)}</td></tr>`
+    `<tr>
+      <td><code>${esc(tl.name)}</code></td>
+      <td><span class="cell-status"><span class="status-dot ${tl.available ? 'ok' : 'warn'}" aria-hidden="true"></span><span>${esc(tl.available ? t('statusReady') : t('statusMissing'))}</span></span></td>
+      <td class="muted">${esc(tl.available ? (tl.version || t('statusAvailable')) : tl.impactWhenMissing)}</td>
+    </tr>`
   ).join('');
 }
 async function refreshEnv() {
-  try { curEnv = await api('/api/env/refresh', { method: 'POST' }); renderEnv(); toast('环境已重新探测'); } catch (e) { toast('探测失败: ' + e.message); }
+  try { curEnv = await api('/api/env/refresh', { method: 'POST' }); renderEnv(); toast('环境已重新探测'); } catch (e) { toast('探测失败: ' + e.message, true); }
 }
 
 function cloneChannel(ch) {
@@ -1277,40 +1440,41 @@ function cloneChannel(ch) {
 }
 function renderNotifyChannels() {
   const wrap = document.getElementById('notifyChannels');
-  if (!draftChannels.length) { wrap.innerHTML = '<div class="subbox muted">暂无通知通道</div>'; return; }
+  if (!wrap) return;
+  if (!draftChannels.length) { wrap.innerHTML = `<div class="subbox muted">${esc(t('noChannels'))}</div>`; return; }
   wrap.innerHTML = draftChannels.map((ch, idx) => {
     let extra = '';
     if (ch.type === 'toast') {
-      extra = '<div class="sub">本机托盘气泡提醒（无托盘时自动降级日志）。</div>';
+      extra = `<div class="sub">${esc(t('toastHint'))}</div>`;
     } else if (ch.type === 'mcp') {
       extra = `<div class="channel-fields">
-        <div class="field"><label>上游路由</label><input type="text" value="${esc(ch.route)}" oninput="draftChannels[${idx}].route=this.value" /></div>
-        <div class="field span-2"><label>工具名</label><input type="text" value="${esc(ch.toolName)}" oninput="draftChannels[${idx}].toolName=this.value" /></div>
-        <div class="field span-3"><label>参数 JSON 模板</label><textarea oninput="draftChannels[${idx}].argsTemplate=this.value">${esc(ch.argsTemplate)}</textarea></div>
+        <div class="field"><label>${esc(t('lblUpstreamRoute'))}</label><input type="text" value="${esc(ch.route)}" oninput="draftChannels[${idx}].route=this.value" /></div>
+        <div class="field span-2"><label>${esc(t('lblToolName'))}</label><input type="text" value="${esc(ch.toolName)}" oninput="draftChannels[${idx}].toolName=this.value" /></div>
+        <div class="field span-3"><label>${esc(t('lblArgsTemplate'))}</label><textarea oninput="draftChannels[${idx}].argsTemplate=this.value">${esc(ch.argsTemplate)}</textarea></div>
       </div>`;
     } else {
       extra = `<div class="channel-fields">
         <div class="field span-2"><label>URL</label><input type="text" value="${esc(ch.url)}" oninput="draftChannels[${idx}].url=this.value" /></div>
-        <div class="field"><label>方法</label><select onchange="draftChannels[${idx}].method=this.value"><option value="POST" ${ch.method === 'POST' ? 'selected' : ''}>POST</option><option value="PUT" ${ch.method === 'PUT' ? 'selected' : ''}>PUT</option></select></div>
-        <div class="field"><label>鉴权头名</label><input type="text" value="${esc(ch.authHeaderName)}" oninput="draftChannels[${idx}].authHeaderName=this.value" /></div>
-        <div class="field"><label>凭据环境变量 (authEnv)</label><input type="text" value="${esc(ch.authEnv)}" oninput="draftChannels[${idx}].authEnv=this.value" /></div>
-        <div class="field"><label>前缀</label><input type="text" value="${esc(ch.authPrefix)}" oninput="draftChannels[${idx}].authPrefix=this.value" /></div>
-        <div class="field span-3"><label>请求体模板 (支持 {{callerClient}} / {{endpointGroup}})</label><textarea oninput="draftChannels[${idx}].bodyTemplate=this.value">${esc(ch.bodyTemplate)}</textarea></div>
+        <div class="field"><label>${esc(t('lblMethod'))}</label><select onchange="draftChannels[${idx}].method=this.value"><option value="POST" ${ch.method === 'POST' ? 'selected' : ''}>POST</option><option value="PUT" ${ch.method === 'PUT' ? 'selected' : ''}>PUT</option></select></div>
+        <div class="field"><label>${esc(t('lblAuthHeader'))}</label><input type="text" value="${esc(ch.authHeaderName)}" oninput="draftChannels[${idx}].authHeaderName=this.value" /></div>
+        <div class="field"><label>${esc(t('lblAuthEnv'))}</label><input type="text" value="${esc(ch.authEnv)}" oninput="draftChannels[${idx}].authEnv=this.value" /></div>
+        <div class="field"><label>${esc(t('lblAuthPrefix'))}</label><input type="text" value="${esc(ch.authPrefix)}" oninput="draftChannels[${idx}].authPrefix=this.value" /></div>
+        <div class="field span-3"><label>${esc(t('lblBodyTemplate'))}</label><textarea oninput="draftChannels[${idx}].bodyTemplate=this.value">${esc(ch.bodyTemplate)}</textarea></div>
       </div>`;
     }
     return `<div class="channel-card">
       <div class="channel-head">
-        <input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="draftChannels[${idx}].enabled=this.checked" />
-        <input type="text" value="${esc(ch.id)}" style="width:140px" oninput="draftChannels[${idx}].id=this.value" />
-        <input type="text" value="${esc(ch.name)}" style="width:160px" oninput="draftChannels[${idx}].name=this.value" />
-        <select onchange="draftChannels[${idx}].type=this.value;renderNotifyChannels()">
+        <input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="draftChannels[${idx}].enabled=this.checked" aria-label="${esc(t('statusEnabled'))}" />
+        <input type="text" class="channel-id-input" value="${esc(ch.id)}" oninput="draftChannels[${idx}].id=this.value" aria-label="Channel ID" />
+        <input type="text" class="channel-name-input" value="${esc(ch.name)}" oninput="draftChannels[${idx}].name=this.value" aria-label="${esc(t('thName'))}" />
+        <select onchange="draftChannels[${idx}].type=this.value;renderNotifyChannels()" aria-label="Channel Type">
           <option value="toast" ${ch.type === 'toast' ? 'selected' : ''}>toast</option>
           <option value="mcp" ${ch.type === 'mcp' ? 'selected' : ''}>mcp</option>
           <option value="webhook" ${ch.type === 'webhook' ? 'selected' : ''}>webhook</option>
           <option value="http" ${ch.type === 'http' ? 'selected' : ''}>http</option>
         </select>
-        <button class="btn small" onclick="testChannel(${idx})">测试</button>
-        <button class="btn danger small" onclick="draftChannels.splice(${idx},1);renderNotifyChannels()">删除</button>
+        <button type="button" class="btn small" onclick="testChannel(${idx})">${esc(t('btnTest'))}</button>
+        <button type="button" class="btn danger small" onclick="draftChannels.splice(${idx},1);renderNotifyChannels()">${esc(t('btnDelete'))}</button>
       </div>
       ${extra}
     </div>`;
@@ -1387,12 +1551,12 @@ async function subscribeWebPush() {
   const zh = curLang === 'zh';
   try {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      toast(zh ? '当前浏览器不支持 Web Push' : 'Web Push is not supported in this browser');
+      toast(zh ? '当前浏览器不支持 Web Push' : 'Web Push is not supported in this browser', true);
       return;
     }
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') {
-      toast(zh ? '未授予通知权限' : 'Notification permission denied');
+      toast(zh ? '未授予通知权限' : 'Notification permission denied', true);
       return;
     }
     if (!wpVapidKey) {
@@ -1414,7 +1578,7 @@ async function subscribeWebPush() {
     toast(zh ? '浏览器推送已开启' : 'Browser push enabled');
     await refreshWebPushStatus();
   } catch (e) {
-    toast((zh ? '开启失败: ' : 'Subscribe failed: ') + e.message);
+    toast((zh ? '开启失败: ' : 'Subscribe failed: ') + e.message, true);
   }
 }
 async function unsubscribeWebPush() {
@@ -1430,7 +1594,7 @@ async function unsubscribeWebPush() {
     toast(zh ? '已取消本机浏览器推送' : 'Browser push unsubscribed');
     await refreshWebPushStatus();
   } catch (e) {
-    toast((zh ? '取消失败: ' : 'Unsubscribe failed: ') + e.message);
+    toast((zh ? '取消失败: ' : 'Unsubscribe failed: ') + e.message, true);
   }
 }
 async function testWebPush() {
@@ -1442,7 +1606,7 @@ async function testWebPush() {
       : `Browser push test: sent=${data.sent}, failed=${data.failed}`);
     await refreshWebPushStatus();
   } catch (e) {
-    toast((zh ? '测试失败: ' : 'Test failed: ') + e.message);
+    toast((zh ? '测试失败: ' : 'Test failed: ') + e.message, true);
   }
 }
 
@@ -1450,16 +1614,16 @@ async function sendTestNotifyAll() {
   try {
     const res = await fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'ComputerMcp 测试通知', text: '来自 /ui 控制台的连通性测试', event: 'manual' }) });
     const data = await res.json();
-    toast((data.ok ? '测试完成' : '测试失败') + `: dispatched=${data.dispatched ?? 0}`);
-  } catch (e) { toast('发送失败: ' + e.message); }
+    toast((data.ok ? '测试完成' : '测试失败') + `: dispatched=${data.dispatched ?? 0}`, !data.ok);
+  } catch (e) { toast('发送失败: ' + e.message, true); }
 }
 async function testChannel(idx) {
   const ch = draftChannels[idx]; if (!ch?.id) return;
   try {
     const res = await fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'ComputerMcp 测试通知', text: `通道 ${ch.id} 测试`, channelId: ch.id, event: 'manual' }) });
     const data = await res.json();
-    toast(data.ok ? `通道 ${ch.id} 测试成功` : `通道 ${ch.id} 测试失败`);
-  } catch (e) { toast('发送失败: ' + e.message); }
+    toast(data.ok ? `通道 ${ch.id} 测试成功` : `通道 ${ch.id} 测试失败`, !data.ok);
+  } catch (e) { toast('发送失败: ' + e.message, true); }
 }
 
 function renderSettings() {
@@ -1508,7 +1672,7 @@ async function quickPatch(patch) {
     renderSettings();
     renderEnv();
     toast('已保存并热生效');
-  } catch (e) { toast('更新失败: ' + e.message); }
+  } catch (e) { toast('更新失败: ' + e.message, true); }
 }
 async function togglePause() { await quickPatch({ paused: !(curSettings?.paused) }); }
 async function saveSettings() {
@@ -1535,10 +1699,10 @@ async function saveSettings() {
       protectedDirectories: dirs,
       notifications: collectNotifications()
     });
-  } catch (e) { toast('校验失败: ' + e.message); }
+  } catch (e) { toast('校验失败: ' + e.message, true); }
 }
 async function saveNotifySettings() {
-  try { await quickPatch({ notifications: collectNotifications() }); } catch (e) { toast('校验失败: ' + e.message); }
+  try { await quickPatch({ notifications: collectNotifications() }); } catch (e) { toast('校验失败: ' + e.message, true); }
 }
 
 async function refreshAll() {
@@ -1550,16 +1714,11 @@ async function refreshAll() {
     curEnv = env;
     renderSettings();
     renderEnv();
-    await Promise.all([loadOverview(), loadApprovals(), loadAuditRecent(), loadWorkerOverview(), loadGroups(), loadStrategy()]);
-  } catch (e) { toast('加载失败: ' + e.message); }
+    await Promise.all([loadOverview(), loadApprovals(), loadAuditRecent(), loadWorkerOverview(), loadGroups(), loadStrategy(), loadIcons()]);
+  } catch (e) { toast('加载失败: ' + e.message, true); }
 }
 
-initShell();
-applyI18n();
-refreshAll();
-setInterval(() => { if (!document.getElementById('authOverlay').classList.contains('hide')) return; loadOverview(); loadApprovals(); loadAuditRecent(); }, 5000);
-
-// -------- Icon Library (Strategy tab) --------
+// -------- Icon Library (Settings tab) --------
 let curIcons = [];
 async function loadIcons() {
   const errEl = document.getElementById('iconsError');
@@ -1662,6 +1821,13 @@ async function loadLogs() {
     if (errEl) { errEl.textContent = t('logsLoadFailed') + (e?.message || e); errEl.classList.remove('hide'); }
   }
 }
+function classifyLogLine(line) {
+  const s = String(line || '');
+  if (/\b(error|fail|failed|exception|fatal|crit|err)\b|\[err\]/i.test(s)) return { row: 'err', dot: 'bad' };
+  if (/\b(warn|warning|timeout|retry|429)\b|\[wrn\]/i.test(s)) return { row: 'warn', dot: 'warn' };
+  if (/\b(ok|started|listening|connected|ready)\b|\[inf\]/i.test(s)) return { row: '', dot: 'ok' };
+  return { row: '', dot: '' };
+}
 function renderLogs(data) {
   const source = data?.source || 'audit';
   const cnt = document.getElementById('logsCount');
@@ -1671,10 +1837,15 @@ function renderLogs(data) {
   if (source === 'gateway') {
     auditWrap?.classList.add('hide');
     gwWrap?.classList.remove('hide');
-    const pre = document.getElementById('logsGatewayView');
-    if (pre) {
+    const view = document.getElementById('logsGatewayView');
+    if (view) {
       const lines = Array.isArray(data?.lines) ? data.lines : [];
-      pre.textContent = lines.length ? lines.join('\n') : t('noLogs');
+      view.innerHTML = lines.length
+        ? lines.map(line => {
+            const cls = classifyLogLine(line);
+            return `<div class="log-row ${cls.row}"><span class="status-dot ${cls.dot} log-row-dot" aria-hidden="true"></span><span class="log-row-text">${esc(line)}</span></div>`;
+          }).join('')
+        : `<div class="log-empty">${esc(t('noLogs'))}</div>`;
     }
     return;
   }
@@ -1689,17 +1860,19 @@ function renderLogs(data) {
   }
   tbody.innerHTML = items.map(it => {
     const ts = String(it.ts || '').replace('T', ' ').slice(0, 19);
-    const okVal = it.ok === true ? `<span class="badge ok">${esc(t('statusOk'))}</span>`
-      : (it.ok === false ? `<span class="badge err">${esc(t('statusErr'))}</span>`
-      : `<span class="badge">${esc(it.phase || '')}</span>`);
+    const okVal = it.ok === true
+      ? `<span class="cell-status"><span class="status-dot ok" aria-hidden="true"></span><span>${esc(t('statusOk'))}</span></span>`
+      : (it.ok === false
+        ? `<span class="cell-status"><span class="status-dot bad" aria-hidden="true"></span><span class="cell-err">${esc(t('statusErr'))}</span></span>`
+        : `<span class="cell-status"><span class="status-dot" aria-hidden="true"></span><span class="muted">${esc(it.phase || '-')}</span></span>`);
     const elapsed = it.elapsedMs != null ? `${it.elapsedMs}ms` : '-';
     return `<tr>
-      <td class="mono">${esc(ts)}</td>
+      <td class="mono muted">${esc(ts)}</td>
       <td class="mono">${esc(it.tool || it.event || '-')}</td>
-      <td>${esc(it.tier || '-')}</td>
-      <td class="mono">${esc(elapsed)}</td>
+      <td><span class="tag-quiet">${esc(it.tier || '-')}</span></td>
+      <td class="num muted">${esc(elapsed)}</td>
       <td>${okVal}</td>
-      <td>${esc(it.origin || '-')}</td>
+      <td class="muted">${esc(it.origin || '-')}</td>
     </tr>`;
   }).join('');
 }
@@ -1722,8 +1895,16 @@ let procsSearchTimer = null;
 
 function switchJobsSub(sub) {
   curJobsSub = sub;
-  document.getElementById('jobsSubBtnJobs')?.classList.toggle('primary', sub === 'jobs');
-  document.getElementById('jobsSubBtnProcs')?.classList.toggle('primary', sub === 'procs');
+  const jobsBtn = document.getElementById('jobsSubBtnJobs');
+  const procsBtn = document.getElementById('jobsSubBtnProcs');
+  if (jobsBtn) {
+    jobsBtn.classList.toggle('active', sub === 'jobs');
+    jobsBtn.setAttribute('aria-selected', sub === 'jobs' ? 'true' : 'false');
+  }
+  if (procsBtn) {
+    procsBtn.classList.toggle('active', sub === 'procs');
+    procsBtn.setAttribute('aria-selected', sub === 'procs' ? 'true' : 'false');
+  }
   document.getElementById('jobsSubRunningPane')?.classList.toggle('hide', sub !== 'jobs');
   document.getElementById('jobsSubProcsPane')?.classList.toggle('hide', sub !== 'procs');
   if (sub === 'jobs') loadJobs();
@@ -1785,23 +1966,25 @@ function renderJobs() {
     const st = String(j.status || '').toLowerCase();
     const started = j.startedAt ? String(j.startedAt).replace('T', ' ').slice(0, 19) : '-';
     const killBtn = st === 'running'
-      ? `<button class="btn small danger" onclick="killJob('${esc(j.jobId)}')">${esc(t('btnKill'))}</button>`
+      ? `<button type="button" class="btn small danger" onclick="killJob('${esc(j.jobId)}')">${esc(t('btnKill'))}</button>`
       : '';
-    return `<tr>
+    const selCls = selectedJobId === j.jobId ? 'row-selected' : '';
+    return `<tr class="${selCls}">
       <td class="mono">${esc(j.jobId)}</td>
-      <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.label || '')}">${esc(j.label || '-')}</td>
+      <td class="mono cell-trunc" title="${esc(j.label || '')}">${esc(j.label || '-')}</td>
       <td><span class="badge ${jobStatusClass(st)}">${esc(jobStatusText(st))}</span></td>
-      <td class="mono" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.cwd || '')}">${esc(j.cwd || '-')}</td>
-      <td class="mono">${esc(started)}</td>
-      <td style="white-space:nowrap;display:flex;gap:6px;">
-        <button class="btn small" onclick="loadJobDetail('${esc(j.jobId)}')">${esc(t('btnView'))}</button>
+      <td class="mono cell-trunc-sm muted" title="${esc(j.cwd || '')}">${esc(j.cwd || '-')}</td>
+      <td class="mono muted">${esc(started)}</td>
+      <td class="col-act"><div class="row-actions">
+        <button type="button" class="btn small" onclick="loadJobDetail('${esc(j.jobId)}')">${esc(t('btnView'))}</button>
         ${killBtn}
-      </td>
+      </div></td>
     </tr>`;
   }).join('');
 }
 async function loadJobDetail(jobId) {
   selectedJobId = jobId;
+  renderJobs();
   const card = document.getElementById('jobDetailCard');
   try {
     const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '?tailLines=200', { credentials: 'same-origin' });
@@ -1822,6 +2005,7 @@ async function loadJobDetail(jobId) {
 function closeJobDetail() {
   selectedJobId = null;
   document.getElementById('jobDetailCard')?.classList.add('hide');
+  renderJobs();
 }
 async function killJob(jobId) {
   if (!confirm(t('jobKillConfirm'))) return;
@@ -1862,12 +2046,12 @@ function renderSpawnedProcs() {
   tbody.innerHTML = curProcsList.map(p => {
     const started = p.startedAt ? String(p.startedAt).replace('T', ' ').slice(0, 19) : '-';
     return `<tr>
-      <td class="mono">${esc(p.pid)}</td>
+      <td class="num">${esc(p.pid)}</td>
       <td class="mono">${esc(p.name || '-')}</td>
-      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(p.windowTitle || '')}">${esc(p.windowTitle || '-')}</td>
-      <td class="mono">${esc(p.memoryMb)} MB</td>
-      <td class="mono">${esc(started)}</td>
-      <td><button class="btn small danger" onclick="killSpawnedProc(${Number(p.pid)})">${esc(t('btnEndProc'))}</button></td>
+      <td class="cell-trunc" title="${esc(p.windowTitle || '')}">${esc(p.windowTitle || '-')}</td>
+      <td class="num">${esc(p.memoryMb)} MB</td>
+      <td class="mono muted">${esc(started)}</td>
+      <td class="col-act"><button type="button" class="btn small danger" onclick="killSpawnedProc(${Number(p.pid)})">${esc(t('btnEndProc'))}</button></td>
     </tr>`;
   }).join('');
 }
@@ -1888,3 +2072,8 @@ setInterval(() => {
     else loadSpawnedProcs();
   }
 }, 3000);
+
+initShell();
+applyI18n();
+refreshAll();
+setInterval(() => { if (!document.getElementById('authOverlay').classList.contains('hide')) return; loadOverview(); loadApprovals(); loadAuditRecent(); }, 5000);
