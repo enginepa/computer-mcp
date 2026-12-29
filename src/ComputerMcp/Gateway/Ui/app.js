@@ -761,6 +761,23 @@ function fmtNum(n) {
   const v = Number(n ?? 0);
   return Number.isFinite(v) ? v.toLocaleString() : '0';
 }
+function fmtCompact(n) {
+  const v = Number(n ?? 0);
+  if (!Number.isFinite(v)) return '0';
+  const abs = Math.abs(v);
+  const trim = (s) => s.replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1');
+  if (abs >= 1e9) return trim((v / 1e9).toFixed(2)) + 'B';
+  if (abs >= 1e6) return trim((v / 1e6).toFixed(2)) + 'M';
+  if (abs >= 1e4) return trim((v / 1e3).toFixed(1)) + 'K';
+  return v.toLocaleString();
+}
+function setKpiNum(id, n) {
+  const el = document.getElementById(id);
+  if (!el) return null;
+  el.textContent = fmtCompact(n);
+  el.title = fmtNum(n);
+  return el;
+}
 function fmtUptime(sec) {
   const s = Math.max(0, Number(sec || 0));
   const h = Math.floor(s / 3600);
@@ -1189,21 +1206,20 @@ function renderOverviewData(data) {
   const savedPct = grossTok > 0 ? Math.min(100, Math.round((savedTok / grossTok) * 100)) : 0;
   const errPct = calls > 0 ? ((errors / calls) * 100).toFixed(2) : '0';
 
-  document.getElementById('kpiCalls').textContent = fmtNum(calls);
+  setKpiNum('kpiCalls', calls);
   document.getElementById('kpiCallsMeta').textContent = `up ${fmtUptime(health.uptimeSec)}`;
-  const errEl = document.getElementById('kpiErrors');
-  errEl.textContent = fmtNum(errors);
-  errEl.className = 'metric-value mono' + (errors > 0 ? ' is-bad' : '');
+  const errEl = setKpiNum('kpiErrors', errors);
+  if (errEl) errEl.className = 'metric-value mono' + (errors > 0 ? ' is-bad' : '');
   document.getElementById('kpiErrorsMeta').textContent = `${errPct}% rate`;
-  document.getElementById('kpiTotalTok').textContent = fmtNum(totalTok);
+  setKpiNum('kpiTotalTok', totalTok);
   document.getElementById('kpiTotalTokMeta').textContent = `${Object.keys(tok.byRoute || {}).length} routes`;
-  document.getElementById('kpiSavedTok').textContent = fmtNum(savedTok);
+  setKpiNum('kpiSavedTok', savedTok);
   document.getElementById('kpiSavedPct').textContent = `${savedPct}%`;
   const bar = document.getElementById('kpiSavedBar');
   const track = document.getElementById('kpiSavedTrack');
   if (bar) bar.style.width = `${savedPct}%`;
   if (track) track.setAttribute('aria-valuenow', String(savedPct));
-  document.getElementById('kpiSchemaTok').textContent = fmtNum(schema.totalEstimatedTokens ?? 0);
+  setKpiNum('kpiSchemaTok', schema.totalEstimatedTokens ?? 0);
   document.getElementById('kpiSchemaPct').textContent = `${schema.context200kPercent ?? 0}% of 200k`;
 
   const syncStamp = new Date().toLocaleTimeString();

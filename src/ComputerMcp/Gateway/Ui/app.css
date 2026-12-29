@@ -1713,6 +1713,10 @@ main.main-canvas {
   line-height: 1.12;
   color: var(--gray-50);
   letter-spacing: -0.025em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .metric-value.is-accent {
@@ -1776,6 +1780,12 @@ main.main-canvas {
 
 .overview-col-side .panel-fill {
   flex: 1 1 auto;
+}
+
+#quickConnectCard {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
 }
 
 /* Endpoint Interactive Rows */
@@ -1847,6 +1857,9 @@ main.main-canvas {
 
 /* Terminal-Style Quick Connect */
 .terminal-box {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
   background: var(--bg-terminal);
@@ -1854,6 +1867,7 @@ main.main-canvas {
 }
 
 .terminal-box-bar {
+  flex: 0 0 auto;
   height: 36px;
   padding: 0 14px;
   display: flex;
@@ -1870,9 +1884,11 @@ main.main-canvas {
 }
 
 .terminal-pre {
+  flex: 1 1 auto;
   margin: 0;
   padding: 15px 18px;
-  height: 224px;
+  height: 0;
+  min-height: 224px;
   font-size: var(--text-sm);
   line-height: 1.62;
   color: var(--text-primary);
