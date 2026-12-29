@@ -41,6 +41,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Gateway/Ui/index.html" LogicalName="ComputerMcp.Gateway.Ui.index.html" />
+    <EmbeddedResource Include="Gateway/Ui/tokens.css" LogicalName="ComputerMcp.Gateway.Ui.tokens.css" />
+    <EmbeddedResource Include="Gateway/Ui/app.css" LogicalName="ComputerMcp.Gateway.Ui.app.css" />
+    <EmbeddedResource Include="Gateway/Ui/app.js" LogicalName="ComputerMcp.Gateway.Ui.app.js" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="System.IO" />
     <InternalsVisibleTo Include="ComputerMcp.Tests" />
   </ItemGroup>

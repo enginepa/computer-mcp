@@ -1,0 +1,180 @@
+/* ComputerMcp WebUI — Graphite Instrument Console Design Tokens
+ * Strict 3-layer architecture: Primitive -> Semantic -> Component
+ */
+
+:root {
+  /* Layer 1: Primitive */
+  /* Neutral graphite ramp */
+  --gray-950: #090b0f;
+  --gray-900: #0f1318;
+  --gray-850: #131820;
+  --gray-800: #161b22;
+  --gray-750: #1d242e;
+  --gray-700: #252e3a;
+  --gray-600: #364152;
+  --gray-500: #4c5869;
+  --gray-400: #6b7685;
+  --gray-300: #9aa5b4;
+  --gray-100: #e8edf3;
+  --gray-50: #f4f7fa;
+
+  /* Accent & semantic hues (restrained instrument palette) */
+  --cyan-300: #7dd3fc;
+  --cyan-400: #38bdf8;
+  --cyan-500: #0ea5e9;
+  --cyan-900: #0c2636;
+
+  --emerald-400: #34d399;
+  --emerald-500: #10b981;
+  --emerald-700: #15803d;
+  --emerald-900: #0d2a22;
+
+  --amber-400: #f5b942;
+  --amber-500: #d99b26;
+  --amber-900: #2c220e;
+
+  --red-400: #f87171;
+  --red-500: #dc4c46;
+  --red-700: #b91c1c;
+  --red-900: #2e1416;
+
+  /* 4px spacing scale */
+  --space-0: 0px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Radius scale */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-full: 9999px;
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-base: 180ms;
+  --dur-slow: 220ms;
+
+  /* Layer 2: Semantic */
+  /* Surfaces */
+  --bg-canvas: var(--gray-950);
+  --bg-surface: var(--gray-900);
+  --bg-elevated: var(--gray-800);
+  --bg-subtle: var(--gray-750);
+  --bg-hover: rgba(255, 255, 255, 0.04);
+  --bg-active: rgba(255, 255, 255, 0.07);
+  --bg-backdrop: rgba(9, 11, 15, 0.84);
+
+  /* Borders */
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-focus: var(--cyan-400);
+
+  /* Text roles */
+  --text-primary: var(--gray-100);
+  --text-secondary: var(--gray-300);
+  --text-muted: var(--gray-400);
+  --text-on-accent: var(--gray-950);
+
+  /* Accent */
+  --accent: var(--cyan-400);
+  --accent-hover: var(--cyan-300);
+  --accent-surface: rgba(56, 189, 248, 0.10);
+  --accent-border: rgba(56, 189, 248, 0.32);
+
+  /* Status semantics */
+  --status-ok: var(--emerald-400);
+  --status-ok-bg: rgba(52, 211, 153, 0.10);
+  --status-ok-border: rgba(52, 211, 153, 0.28);
+
+  --status-warn: var(--amber-400);
+  --status-warn-bg: rgba(245, 185, 66, 0.10);
+  --status-warn-border: rgba(245, 185, 66, 0.30);
+
+  --status-bad: var(--red-400);
+  --status-bad-bg: rgba(248, 113, 113, 0.10);
+  --status-bad-border: rgba(248, 113, 113, 0.30);
+
+  /* Compatibility aliases for inner tab panes */
+  --bg: var(--bg-canvas);
+  --panel: var(--bg-surface);
+  --panel-2: var(--bg-elevated);
+  --panel-3: var(--bg-subtle);
+  --border: var(--border-hairline);
+  --border-hi: var(--border-strong);
+  --text: var(--text-primary);
+  --muted: var(--text-secondary);
+  --accent-dim: var(--accent-surface);
+  --ok: var(--status-ok);
+  --warn: var(--status-warn);
+  --bad: var(--status-bad);
+  --radius: var(--radius-lg);
+  --mono: var(--font-mono);
+
+  /* Layer 3: Component */
+  --sidebar-w: 220px;
+  --sidebar-w-collapsed: 60px;
+  --topbar-h: 52px;
+  --content-max-w: 1280px;
+
+  --card-bg: var(--bg-surface);
+  --card-border: var(--border-hairline);
+  --card-pad: var(--space-5);
+  --card-radius: var(--radius-lg);
+
+  --btn-h: 32px;
+  --btn-h-sm: 28px;
+  --btn-h-touch: 44px;
+  --btn-radius: var(--radius-md);
+
+  --input-h: 32px;
+  --input-radius: var(--radius-sm);
+
+  --nav-item-h: 36px;
+  --nav-item-radius: var(--radius-md);
+
+  --table-row-h: 36px;
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--border-focus);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0.01ms;
+    --dur-base: 0.01ms;
+    --dur-slow: 0.01ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -2592,23 +2592,75 @@ public sealed class McpGatewayHost
     private static string RenderApprovalHtml(string heading, string detail, string? id, string? sig, ApprovalStatus? status)
     {
         static string Esc(string s) => System.Net.WebUtility.HtmlEncode(s);
+        (string badgeClass, string badgeLabel) = status switch
+        {
+            ApprovalStatus.Pending => ("warn", "待确认"),
+            ApprovalStatus.Approved => ("ok", "已允许"),
+            ApprovalStatus.Denied => ("bad", "已拒绝"),
+            _ => ("bad", "不可用"),
+        };
         string buttons = (id is not null && sig is not null && status == ApprovalStatus.Pending)
             ? $"""
-              <form method="post" action="/ui/approve/{Esc(id)}" style="display:flex;flex-wrap:nowrap;gap:12px;margin-top:20px;">
+              <form method="post" action="/ui/approve/{Esc(id)}" class="approval-form">
                 <input type="hidden" name="sig" value="{Esc(sig)}" />
-                <button type="submit" name="decision" value="approve" style="flex:1;padding:14px;border:0;border-radius:10px;background:#16a34a;color:#fff;font-size:16px;font-weight:600;white-space:nowrap;cursor:pointer;">允许执行</button>
-                <button type="submit" name="decision" value="deny" style="flex:1;padding:14px;border:0;border-radius:10px;background:#dc2626;color:#fff;font-size:16px;font-weight:600;white-space:nowrap;cursor:pointer;">拒绝</button>
+                <button type="submit" name="decision" value="approve" class="btn btn-approve">允许执行</button>
+                <button type="submit" name="decision" value="deny" class="btn btn-deny">拒绝</button>
               </form>
               """
             : string.Empty;
         return $$"""
             <!doctype html>
-            <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-            <title>ComputerMcp 审批</title>
-            <style>body{margin:0;padding:20px;background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;}
-            .card{max-width:520px;margin:24px auto;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;}
-            h1{font-size:19px;margin:0 0 12px;}pre{white-space:pre-wrap;word-break:break-all;background:#0f172a;padding:12px;border-radius:8px;font-size:13px;line-height:1.5;}</style>
-            </head><body><div class="card"><h1>{{Esc(heading)}}</h1><pre>{{Esc(detail)}}</pre>{{buttons}}<div style="margin-top:14px;text-align:center;"><a href="/ui" style="color:#94a3b8;font-size:13px;text-decoration:none;">打开控制台 /ui</a></div></div></body></html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <title>ComputerMcp 审批</title>
+              <style>
+                *,*::before,*::after{box-sizing:border-box;}
+                html{color-scheme:dark;background:#090b0f;}
+                body{margin:0;min-height:100vh;padding:20px 16px;background:#090b0f;color:#e8edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-size:14px;line-height:1.5;display:flex;align-items:center;justify-content:center;-webkit-font-smoothing:antialiased;}
+                .card{width:100%;max-width:520px;background:#0f1318;border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:24px;}
+                .brand{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:16px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.08);}
+                .brand-left{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#e8edf3;}
+                .brand-mark{width:28px;height:28px;border-radius:6px;background:#161b22;border:1px solid rgba(255,255,255,0.08);display:inline-flex;align-items:center;justify-content:center;color:#38bdf8;flex-shrink:0;}
+                .badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:500;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border:1px solid rgba(255,255,255,0.1);background:#161b22;color:#9aa5b4;white-space:nowrap;}
+                .badge.ok{color:#34d399;border-color:rgba(52,211,153,0.28);background:rgba(52,211,153,0.1);}
+                .badge.warn{color:#f5b942;border-color:rgba(245,185,66,0.3);background:rgba(245,185,66,0.1);}
+                .badge.bad{color:#f87171;border-color:rgba(248,113,113,0.3);background:rgba(248,113,113,0.1);}
+                h1{font-size:16px;font-weight:600;margin:0 0 12px;color:#e8edf3;}
+                pre{margin:0;white-space:pre-wrap;word-break:break-word;background:#090b0f;border:1px solid rgba(255,255,255,0.08);padding:12px 16px;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.55;color:#e8edf3;max-height:50vh;overflow:auto;}
+                .approval-form{display:flex;flex-wrap:nowrap;gap:12px;margin-top:20px;}
+                .btn{flex:1 1 0;min-height:48px;padding:0 16px;border:1px solid transparent;border-radius:8px;font-family:inherit;font-size:15px;font-weight:600;white-space:nowrap;cursor:pointer;transition:background 140ms ease,border-color 140ms ease,transform 140ms ease;}
+                .btn:active{transform:scale(0.98);}
+                .btn:focus-visible,a:focus-visible{outline:none;box-shadow:0 0 0 2px #090b0f,0 0 0 4px #38bdf8;}
+                .btn-approve{background:#15803d;border-color:rgba(52,211,153,0.35);color:#f4f7fa;}
+                .btn-approve:hover{background:#166534;}
+                .btn-deny{background:#b91c1c;border-color:rgba(248,113,113,0.35);color:#f4f7fa;}
+                .btn-deny:hover{background:#991b1b;}
+                .footer{margin-top:16px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;}
+                .footer a{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 12px;border-radius:6px;color:#9aa5b4;font-size:13px;text-decoration:none;transition:color 140ms ease,background 140ms ease;}
+                .footer a:hover{color:#e8edf3;background:#161b22;}
+                @media (prefers-reduced-motion: reduce) { *,*::before,*::after { transition-duration:0.01ms !important; animation-duration:0.01ms !important; } }
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <div class="brand">
+                  <div class="brand-left">
+                    <span class="brand-mark" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/></svg>
+                    </span>
+                    <span>ComputerMcp</span>
+                  </div>
+                  <span class="badge {{badgeClass}}">{{badgeLabel}}</span>
+                </div>
+                <h1>{{Esc(heading)}}</h1>
+                <pre>{{Esc(detail)}}</pre>
+                {{buttons}}
+                <div class="footer"><a href="/ui">打开控制台 /ui</a></div>
+              </div>
+            </body>
+            </html>
             """;
     }
 
