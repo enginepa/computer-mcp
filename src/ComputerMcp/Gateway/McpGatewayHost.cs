@@ -971,7 +971,15 @@ public sealed class McpGatewayHost
     {
         app.MapGet("/ui", (HttpContext ctx) =>
         {
-            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            ctx.Response.Headers["ETag"] = SettingsUiPage.ETag;
+
+            string? ifNoneMatch = ctx.Request.Headers.IfNoneMatch.ToString();
+            if (SettingsUiPage.MatchesIfNoneMatch(ifNoneMatch))
+            {
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+            }
+
             return Results.Content(SettingsUiPage.Html, "text/html; charset=utf-8");
         });
 

@@ -685,4 +685,110 @@ public sealed class V160UiAndNotifyTests : IDisposable
         Assert.True(report.TotalEstimatedTokens < 5200,
             $"Expected TotalEstimatedTokens < 5200, got {report.TotalEstimatedTokens}");
     }
+
+    [Fact]
+    public void SettingsUi_AssembledFromEmbeddedResources_HasModernFeaturesAndCompatibility()
+    {
+        string html = SettingsUiPage.Html;
+        Assert.False(string.IsNullOrWhiteSpace(html));
+        Assert.DoesNotContain("/*__CMCP_CSS__*/", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("/*__CMCP_JS__*/", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("__CMCP_VERSION__", html, StringComparison.Ordinal);
+        Assert.Contains($"v{ComputerMcp.Core.AppVersion.Current}", html, StringComparison.Ordinal);
+
+        // Theme toggle & modern CSS polish
+        Assert.Contains("data-theme=\"dark\"", html);
+        Assert.Contains("[data-theme=\"light\"]", html);
+        Assert.Contains("id=\"btnTheme\"", html);
+        Assert.Contains("toggleTheme()", html);
+        Assert.Contains("font-variant-numeric: tabular-nums", html);
+        Assert.Contains("backdrop-filter: blur(12px)", html);
+        Assert.Contains("scrollbar-width: none", html);
+
+        // Hash routing
+        Assert.Contains("history.replaceState", html);
+        Assert.Contains("hashchange", html);
+
+        // Global approval banner & horizontal approval buttons
+        Assert.Contains("id=\"globalApprovalBanner\"", html);
+        Assert.Contains(".approval-actions", html);
+        Assert.Contains("flex-wrap: nowrap", html);
+        Assert.Contains("<div class=\"approval-actions\">", html);
+
+        // Logs filters
+        Assert.Contains("id=\"logsErrorsOnly\"", html);
+        Assert.Contains("id=\"logsToolFilter\"", html);
+
+        // Jobs copy & fromJobId wording cleanup
+        Assert.Contains("copyJobId", html);
+        Assert.Contains("fromJobId", html);
+        Assert.DoesNotContain("Worker 会话绑定", html);
+        Assert.DoesNotContain("Worker binding idle TTL", html);
+
+        // Visibility-aware polling & render signature anti-flicker
+        Assert.Contains("visibilitychange", html);
+        Assert.Contains("document.hidden", html);
+        Assert.Contains("lastRenderSig", html);
+
+        // Settings dirty hint & Escape shortcut
+        Assert.Contains("id=\"settingsDirtyHint\"", html);
+        Assert.Contains("'Escape'", html);
+    }
+
+    [Fact]
+    public async Task SettingsUi_GetUi_ReturnsETagAndHonorsIfNoneMatch304()
+    {
+        Assert.False(string.IsNullOrWhiteSpace(SettingsUiPage.ETag));
+        Assert.StartsWith("\"", SettingsUiPage.ETag, StringComparison.Ordinal);
+        Assert.EndsWith("\"", SettingsUiPage.ETag, StringComparison.Ordinal);
+
+        var (host, _, baseUrl, _) = CreateTestGateway();
+        var app = host.BuildWebApplication();
+        await app.StartAsync();
+
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(baseUrl) };
+
+            // 1. Fresh GET /ui returns 200 with ETag and Cache-Control: no-cache
+            using var resp1 = await client.GetAsync("/ui");
+            Assert.Equal(HttpStatusCode.OK, resp1.StatusCode);
+            Assert.NotNull(resp1.Headers.ETag);
+            Assert.Equal(SettingsUiPage.ETag, resp1.Headers.ETag!.Tag);
+            Assert.True(resp1.Headers.CacheControl?.NoCache == true, "Expected Cache-Control: no-cache");
+            string body1 = await resp1.Content.ReadAsStringAsync();
+            Assert.Contains("ComputerMcp 控制台", body1);
+
+            // 2. Exact If-None-Match -> 304 Not Modified with Cache-Control: no-cache and empty body
+            using (var req304 = new HttpRequestMessage(HttpMethod.Get, "/ui"))
+            {
+                req304.Headers.TryAddWithoutValidation("If-None-Match", SettingsUiPage.ETag);
+                using var resp304 = await client.SendAsync(req304);
+                Assert.Equal(HttpStatusCode.NotModified, resp304.StatusCode);
+                Assert.True(resp304.Headers.CacheControl?.NoCache == true);
+                Assert.Equal(SettingsUiPage.ETag, resp304.Headers.ETag?.Tag);
+                Assert.Empty(await resp304.Content.ReadAsStringAsync());
+            }
+
+            // 3. Weak If-None-Match -> 304 Not Modified
+            using (var reqWeak = new HttpRequestMessage(HttpMethod.Get, "/ui"))
+            {
+                reqWeak.Headers.TryAddWithoutValidation("If-None-Match", "W/" + SettingsUiPage.ETag);
+                using var respWeak = await client.SendAsync(reqWeak);
+                Assert.Equal(HttpStatusCode.NotModified, respWeak.StatusCode);
+            }
+
+            // 4. Non-matching If-None-Match -> 200 OK
+            using (var reqMiss = new HttpRequestMessage(HttpMethod.Get, "/ui"))
+            {
+                reqMiss.Headers.TryAddWithoutValidation("If-None-Match", "\"deadbeef0000\"");
+                using var respMiss = await client.SendAsync(reqMiss);
+                Assert.Equal(HttpStatusCode.OK, respMiss.StatusCode);
+            }
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
 }

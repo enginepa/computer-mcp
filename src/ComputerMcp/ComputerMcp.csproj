@@ -41,6 +41,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Gateway\Ui\*" LogicalName="ComputerMcp.Gateway.Ui.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="System.IO" />
     <InternalsVisibleTo Include="ComputerMcp.Tests" />
   </ItemGroup>
