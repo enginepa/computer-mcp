@@ -1841,31 +1841,84 @@ function movePoolTarget(pIdx, tIdx, dir) {
   renderPools();
 }
 
+const customPoolModelRows = new Set();
+
+function getKnownModelsForChannel(ch) {
+  const key = String(ch || '').toLowerCase();
+  const cached = draftWorkerPolicy.discoveredModelsCache?.[key];
+  if (Array.isArray(cached) && cached.length) return cached;
+  const chObj = (curWorkerOverview?.channels || []).find(c => String(c.channel || '').toLowerCase() === key);
+  return Array.isArray(chObj?.models) ? chObj.models : [];
+}
+
 function updatePoolTarget(pIdx, tIdx, field, val) {
   const tgt = draftWorkerPolicy.tiers[pIdx]?.targets?.[tIdx];
   if (!tgt) return;
+  if (field === 'channel') {
+    tgt.channel = val.trim().toLowerCase();
+    customPoolModelRows.delete(`${pIdx}:${tIdx}`);
+    renderPools();
+    return;
+  }
   tgt[field] = field === 'model' ? (val.trim() || null) : val.trim().toLowerCase();
+}
+
+function onPoolModelSelect(pIdx, tIdx, val) {
+  const rowKey = `${pIdx}:${tIdx}`;
+  if (val === '__custom__') {
+    customPoolModelRows.add(rowKey);
+    renderPools();
+    const inp = document.getElementById(`poolModelInput-${pIdx}-${tIdx}`);
+    if (inp) inp.focus();
+    return;
+  }
+  customPoolModelRows.delete(rowKey);
+  updatePoolTarget(pIdx, tIdx, 'model', val);
 }
 
 function renderPools() {
   const wrap = document.getElementById('poolsList');
   if (!wrap) return;
   const knownCh = ['agy', 'claude', 'dsh', 'opencode'];
+  const customOptLabel = curLang === 'en' ? 'Custom model ID…' : '自定义输入模型…';
   wrap.innerHTML = (draftWorkerPolicy.tiers || []).map((pool, pIdx) => {
     const isDef = ['coding', 'deep', 'free'].includes(pool.name);
-    const steps = (pool.targets || []).map((tg, tIdx) => `
+    const steps = (pool.targets || []).map((tg, tIdx) => {
+      const chModels = getKnownModelsForChannel(tg.channel);
+      const rowKey = `${pIdx}:${tIdx}`;
+      const curModel = String(tg.model || '');
+      const useSelect = chModels.length > 0 && !customPoolModelRows.has(rowKey);
+      let modelControl = '';
+      if (useSelect) {
+        const hasCur = !curModel || chModels.some(m => String(m.id || '') === curModel);
+        const opts = [
+          `<option value="" ${!curModel ? 'selected' : ''}>${esc(t('phDefaultModelOpt'))}</option>`,
+          ...chModels.map(m => {
+            const id = String(m.id || '');
+            const label = m.displayName && m.displayName !== id ? `${id} (${m.displayName})` : id;
+            return `<option value="${esc(id)}" ${curModel === id ? 'selected' : ''}>${esc(label)}</option>`;
+          }),
+          ...(!hasCur ? [`<option value="${esc(curModel)}" selected>${esc(curModel)}</option>`] : []),
+          `<option value="__custom__">${esc(customOptLabel)}</option>`
+        ].join('');
+        modelControl = `<select class="mono-select" onchange="onPoolModelSelect(${pIdx},${tIdx},this.value)" aria-label="Model">${opts}</select>`;
+      } else {
+        modelControl = `<input id="poolModelInput-${pIdx}-${tIdx}" type="text" class="mono-input" value="${esc(curModel)}" placeholder="${esc(t('phDefaultModelOpt'))}" oninput="updatePoolTarget(${pIdx},${tIdx},'model',this.value)" aria-label="Model" />`;
+      }
+      return `
       <div class="pipeline-step">
         <span class="step-idx">${tIdx + 1}</span>
         <select onchange="updatePoolTarget(${pIdx},${tIdx},'channel',this.value)" aria-label="Channel">
           ${knownCh.map(c => `<option value="${c}" ${tg.channel === c ? 'selected' : ''}>${c}</option>`).join('')}
         </select>
-        <input type="text" class="mono-input" value="${esc(tg.model || '')}" placeholder="${esc(t('phDefaultModelOpt'))}" oninput="updatePoolTarget(${pIdx},${tIdx},'model',this.value)" aria-label="Model" />
+        ${modelControl}
         <div class="step-actions">
           <button type="button" class="btn ghost icon-btn small" onclick="movePoolTarget(${pIdx},${tIdx},-1)" ${tIdx === 0 ? 'disabled' : ''} aria-label="${esc(t('ariaMoveUp'))}">${svgIcon('arrowUp', 16)}</button>
           <button type="button" class="btn ghost icon-btn small" onclick="movePoolTarget(${pIdx},${tIdx},1)" ${tIdx === pool.targets.length - 1 ? 'disabled' : ''} aria-label="${esc(t('ariaMoveDown'))}">${svgIcon('arrowDown', 16)}</button>
           <button type="button" class="btn danger icon-btn small" onclick="removePoolTarget(${pIdx},${tIdx})" aria-label="${esc(t('ariaRemoveTarget'))}">${svgIcon('x', 16)}</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
     return `<div class="pipeline-card">
       <div class="pipeline-head">
         <div class="pipeline-id">
@@ -3004,13 +3057,13 @@ function renderIcons() {
     const isCustom = item.source === 'custom';
     const srcLabel = isCustom ? t('sourceCustom') : t('sourceBuiltin');
     return `<div class="icon-tile">
+      ${isCustom ? `<button type="button" class="icon-tile-del" onclick="deleteIcon('${esc(item.name)}')" aria-label="${esc(t('btnDelete'))}" title="${esc(t('btnDelete'))}">${svgIcon('trash', 15)}</button>` : ''}
       <div class="icon-thumb-box"><img src="${esc(item.thumbnailDataUri || '')}" alt="${esc(item.name)}" /></div>
       <div class="icon-tile-name" title="${esc(item.name)}">${esc(item.name)}</div>
       <div class="icon-tile-meta">
         <span class="mono-pill ${isCustom ? 'ok' : ''}">${esc(srcLabel)}</span>
         <span>${esc(item.width)}x${esc(item.height)}</span>
       </div>
-      ${isCustom ? `<button type="button" class="btn danger small" onclick="deleteIcon('${esc(item.name)}')">${esc(t('btnDelete'))}</button>` : ''}
     </div>`;
   }).join('');
 }

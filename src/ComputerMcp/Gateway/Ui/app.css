@@ -3290,10 +3290,11 @@ main.main-canvas {
 }
 
 .icon-tile {
+  position: relative;
   padding: 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
-  background: rgba(9, 12, 18, 0.72);
+  background: var(--bg-surface);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3303,6 +3304,49 @@ main.main-canvas {
 
 .icon-tile:hover {
   border-color: var(--border-strong);
+}
+
+.icon-tile-del {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out);
+}
+
+.icon-tile:hover .icon-tile-del,
+.icon-tile:focus-within .icon-tile-del {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.icon-tile-del:hover,
+.icon-tile-del:focus-visible {
+  color: var(--status-bad);
+  border-color: var(--status-bad-border);
+  background: var(--status-bad-soft);
+  outline: none;
+}
+
+.mono-select {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
 }
 
 .icon-thumb-box {
@@ -3534,6 +3578,15 @@ main.main-canvas {
   .switch-ctl,
   .chip-check {
     min-width: var(--touch-min);
+  }
+
+  .icon-tile-del {
+    opacity: 0.92;
+    pointer-events: auto;
+    width: var(--touch-min);
+    height: var(--touch-min);
+    top: 10px;
+    right: 10px;
   }
 
   .switch-ctl,
