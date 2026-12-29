@@ -2850,6 +2850,29 @@ main.main-canvas {
   flex-direction: column;
 }
 
+.jobs-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.job-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--status-ok-border);
+  background: var(--status-ok-soft);
+  color: var(--status-ok);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.02em;
+}
+
 .job-row-list {
   display: flex;
   flex-direction: column;

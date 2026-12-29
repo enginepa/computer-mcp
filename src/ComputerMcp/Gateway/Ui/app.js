@@ -165,6 +165,11 @@ const I18N = {
     jobStatusCompleted: '已完成',
     jobStatusFailed: '失败',
     jobStatusKilled: '已终止',
+    jobFilterAll: '全部',
+    jobFilterAgent: 'Agent',
+    jobFilterRunning: '运行中',
+    lblFollowOutput: '跟随最新',
+    jobLivePolling: '实时 1s',
     jobKillConfirm: '确认终止该任务？',
     procKillConfirm: '确认结束该进程及其子进程？',
     jobsLoadFailed: '加载任务失败: ',
@@ -488,6 +493,11 @@ const I18N = {
     jobStatusCompleted: 'Completed',
     jobStatusFailed: 'Failed',
     jobStatusKilled: 'Killed',
+    jobFilterAll: 'All',
+    jobFilterAgent: 'Agent',
+    jobFilterRunning: 'Running',
+    lblFollowOutput: 'Follow',
+    jobLivePolling: 'LIVE 1s',
     jobKillConfirm: 'Terminate this job?',
     procKillConfirm: 'End this process tree?',
     jobsLoadFailed: 'Failed to load jobs: ',
@@ -2370,7 +2380,72 @@ let curJobsSub = 'jobs';
 let curJobsList = [];
 let curProcsList = [];
 let selectedJobId = null;
+let selectedJobStatus = '';
+let curJobsFilter = 'all';
 let procsSearchTimer = null;
+let jobFastPollInFlight = false;
+
+function isAgentJob(j) {
+  return String(j?.label || '').toLowerCase().startsWith('worker:');
+}
+
+function setJobsFilter(mode) {
+  curJobsFilter = mode;
+  ['all', 'agent', 'running'].forEach(m => {
+    const id = 'jobFilterBtn' + m[0].toUpperCase() + m.slice(1);
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.classList.toggle('active', m === mode);
+    btn.setAttribute('aria-selected', m === mode ? 'true' : 'false');
+  });
+  renderJobs();
+}
+
+function onJobFollowToggle() {
+  if (document.getElementById('jobAutoFollow')?.checked) {
+    scrollJobOutputsToBottom();
+  }
+}
+
+function scrollJobOutputsToBottom() {
+  ['jobStdout', 'jobStderr'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+function formatJobStreamText(raw) {
+  if (!raw) return '';
+  const lines = String(raw).split(/\r?\n/);
+  const out = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const obj = JSON.parse(trimmed);
+        const type = obj.type || obj.event || '';
+        const body = obj.text || obj.delta || obj.content || obj.message || obj.part?.text || obj.part?.delta || '';
+        if (type && body) {
+          out.push(`[${type}] ${typeof body === 'string' ? body : JSON.stringify(body)}`);
+          continue;
+        }
+      } catch {}
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function updateJobLiveBadge() {
+  const liveEl = document.getElementById('jobLiveBadge');
+  if (!liveEl) return;
+  const isLive = curTab === 'jobs'
+    && curJobsSub === 'jobs'
+    && !!document.getElementById('jobsAutoRefresh')?.checked
+    && !!selectedJobId
+    && selectedJobStatus === 'running';
+  liveEl.classList.toggle('hide', !isLive);
+}
 
 function switchJobsSub(sub) {
   curJobsSub = sub;
@@ -2381,6 +2456,7 @@ function switchJobsSub(sub) {
   document.getElementById('jobsSubRunningPane')?.classList.toggle('hide', sub !== 'jobs');
   document.getElementById('jobsSubProcsPane')?.classList.toggle('hide', sub !== 'procs');
   document.getElementById('procsFilterBar')?.classList.toggle('hide', sub !== 'procs');
+  updateJobLiveBadge();
   if (sub === 'jobs') loadJobs();
   else loadSpawnedProcs();
 }
@@ -2391,6 +2467,7 @@ function setJobOutputTab(tab) {
   document.getElementById('jobOutBtnStderr')?.classList.toggle('active', tab === 'stderr');
   document.getElementById('jobStdout')?.classList.toggle('hide', tab !== 'stdout');
   document.getElementById('jobStderr')?.classList.toggle('hide', tab !== 'stderr');
+  if (document.getElementById('jobAutoFollow')?.checked) scrollJobOutputsToBottom();
 }
 
 function refreshJobsPane() {
@@ -2428,7 +2505,10 @@ async function loadJobs() {
     const data = await res.json();
     curJobsList = Array.isArray(data?.jobs) ? data.jobs : [];
     errEl?.classList.add('hide');
-    if (!selectedJobId && curJobsList.length) selectedJobId = curJobsList[0].jobId;
+    if (!selectedJobId && curJobsList.length) {
+      const runningFirst = curJobsList.find(j => String(j.status || '').toLowerCase() === 'running');
+      selectedJobId = (runningFirst || curJobsList[0]).jobId;
+    }
     renderJobs();
     if (selectedJobId && curTab === 'jobs' && curJobsSub === 'jobs') {
       await loadJobDetail(selectedJobId, false);
@@ -2455,20 +2535,27 @@ function renderJobs() {
   }
   const listEl = document.getElementById('jobsList');
   if (!listEl) return;
-  if (!curJobsList.length) {
+  const filtered = curJobsList.filter(j => {
+    if (curJobsFilter === 'agent') return isAgentJob(j);
+    if (curJobsFilter === 'running') return String(j.status || '').toLowerCase() === 'running';
+    return true;
+  });
+  if (!filtered.length) {
     listEl.innerHTML = `<div class="empty-state">${esc(t('noJobs'))}</div>`;
     return;
   }
-  listEl.innerHTML = curJobsList.map(j => {
+  listEl.innerHTML = filtered.map(j => {
     const st = String(j.status || '').toLowerCase();
     const cls = jobStatusClass(st);
     const started = j.startedAt ? String(j.startedAt).replace('T', ' ').slice(11, 19) : '-';
     const active = selectedJobId === j.jobId;
+    const agent = isAgentJob(j);
     return `<div class="job-row ${active ? 'active' : ''}" onclick="loadJobDetail('${esc(j.jobId)}', true)">
       <div class="job-row-main">
         <div class="job-row-top">
           <span class="status-dot ${cls}" aria-hidden="true"></span>
           <span class="job-id">${esc(j.jobId)}</span>
+          ${agent ? `<span class="mono-pill ok">AGENT</span>` : ''}
           <span class="status-pill ${cls}">${esc(jobStatusText(st))}</span>
         </div>
         <div class="job-cmd" title="${esc(j.label || '')}">${esc(j.label || '-')}</div>
@@ -2486,10 +2573,12 @@ async function loadJobDetail(jobId, reRenderList = true) {
   selectedJobId = jobId;
   if (reRenderList) renderJobs();
   try {
-    const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '?tailLines=200', { credentials: 'same-origin' });
+    const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '?tailLines=500', { credentials: 'same-origin' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const d = await res.json();
+    const prevStatus = selectedJobStatus;
     const st = String(d.status || '').toLowerCase();
+    selectedJobStatus = st;
     document.getElementById('jobDetailTitle').textContent = d.jobId || jobId;
     const sb = document.getElementById('jobDetailStatus');
     if (sb) {
@@ -2497,10 +2586,26 @@ async function loadJobDetail(jobId, reRenderList = true) {
       sb.className = 'status-pill ' + jobStatusClass(st);
     }
     const meta = document.getElementById('jobDetailMeta');
-    if (meta) meta.textContent = `${d.label || ''}  ·  ${d.cwd || ''}`;
-    document.getElementById('jobStdout').textContent = d.stdoutTail || t('noOutput');
-    document.getElementById('jobStderr').textContent = d.stderrTail || t('noOutput');
+    const elapsed = typeof d.elapsedMs === 'number' ? `  ·  ${(d.elapsedMs / 1000).toFixed(1)}s` : '';
+    if (meta) meta.textContent = `${d.label || ''}  ·  ${d.cwd || ''}${elapsed}`;
+    const outText = formatJobStreamText(d.stdoutTail) || t('noOutput');
+    const errText = formatJobStreamText(d.stderrTail) || t('noOutput');
+    const outEl = document.getElementById('jobStdout');
+    const errEl = document.getElementById('jobStderr');
+    const follow = !!document.getElementById('jobAutoFollow')?.checked;
+    if (outEl && outEl.textContent !== outText) {
+      outEl.textContent = outText;
+      if (follow) outEl.scrollTop = outEl.scrollHeight;
+    }
+    if (errEl && errEl.textContent !== errText) {
+      errEl.textContent = errText;
+      if (follow) errEl.scrollTop = errEl.scrollHeight;
+    }
     document.getElementById('jobKillHeaderBtn')?.classList.toggle('hide', st !== 'running');
+    updateJobLiveBadge();
+    if (prevStatus === 'running' && st !== 'running') {
+      loadJobs();
+    }
   } catch (e) {
     const errEl = document.getElementById('jobsError');
     if (errEl) {
@@ -3154,8 +3259,23 @@ setInterval(() => {
 }, 5000);
 
 setInterval(() => {
+  updateJobLiveBadge();
   if (curTab === 'jobs' && document.getElementById('jobsAutoRefresh')?.checked) {
     if (curJobsSub === 'jobs') loadJobs();
     else loadSpawnedProcs();
   }
 }, 3000);
+
+setInterval(async () => {
+  updateJobLiveBadge();
+  if (jobFastPollInFlight) return;
+  if (curTab !== 'jobs' || curJobsSub !== 'jobs') return;
+  if (!document.getElementById('jobsAutoRefresh')?.checked) return;
+  if (!selectedJobId || selectedJobStatus !== 'running') return;
+  jobFastPollInFlight = true;
+  try {
+    await loadJobDetail(selectedJobId, false);
+  } finally {
+    jobFastPollInFlight = false;
+  }
+}, 1000);
