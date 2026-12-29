@@ -823,7 +823,7 @@
                 <div class="surface-panel">
                   <div class="panel-head">
                     <div>
-                      <h2 class="panel-title" data-i18n="secNotifyTitle">通知与推送</h2>
+                      <h2 class="panel-title" data-i18n="secNotifyTitle">多通道出站通知</h2>
                       <p class="panel-sub" data-i18n="secNotifySub">凭据仅填写环境变量名</p>
                     </div>
                     <div class="panel-head-actions">
@@ -874,10 +874,7 @@
                   <div class="kv-group">
                     <div class="kv-group-head">
                       <span class="kv-group-title" data-i18n="subNotifyChannels">通知通道</span>
-                      <button type="button" class="btn small" onclick="addNotifyChannel()">
-                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                        <span data-i18n="btnAddChannel">添加通道</span>
-                      </button>
+                      <button type="button" class="btn small" onclick="addNotifyChannel()" data-i18n="btnAddChannel">+ 添加通道</button>
                     </div>
                     <div id="notifyChannels" class="channel-list"></div>
                   </div>
