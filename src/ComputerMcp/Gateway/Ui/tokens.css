@@ -58,18 +58,18 @@
   --radius-lg: 10px;
   --radius-full: 9999px;
 
-  /* Zero-CDN Modern System + Dev Typography */
-  --font-sans: "Segoe UI Variable Display", "Segoe UI Variable Text", "Inter", "MiSans", "HarmonyOS Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  /* Zero-CDN Modern System + Dev Typography (integer px & Text optical size for crisp Windows DirectWrite) */
+  --font-sans: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, Consolas, monospace;
 
-  /* Comfortable high-DPI type scale (min 12px) */
+  /* Comfortable high-DPI type scale (strict integer px to avoid ClearType/DirectWrite jagged hinting) */
   --text-xs: 12px;
   --text-sm: 13px;
-  --text-base: 14.5px;
-  --text-md: 16px;
+  --text-base: 14px;
+  --text-md: 15px;
   --text-lg: 18px;
   --text-xl: 22px;
-  --text-2xl: 30px;
+  --text-2xl: 28px;
 
   --weight-regular: 400;
   --weight-medium: 500;

@@ -616,7 +616,6 @@
                   <span id="jobLiveBadge" class="job-live-badge hide"><span class="status-dot ok" aria-hidden="true"></span><span data-i18n="jobLivePolling">实时 1s</span></span>
                 </div>
                 <div class="terminal-pane-actions">
-                  <label class="switch-inline compact"><input id="jobAutoFollow" type="checkbox" checked onchange="onJobFollowToggle()" /><span class="switch-track"></span><span data-i18n="lblFollowOutput">跟随最新</span></label>
                   <div class="segmented compact" role="tablist" aria-label="Output stream">
                     <button type="button" class="seg-btn active" id="jobOutBtnStdout" role="tab" aria-selected="true" onclick="setJobOutputTab('stdout')" data-i18n="lblStdout">标准输出</button>
                     <button type="button" class="seg-btn" id="jobOutBtnStderr" role="tab" aria-selected="false" onclick="setJobOutputTab('stderr')" data-i18n="lblStderr">标准错误</button>
@@ -627,6 +626,7 @@
               <div id="jobDetailMeta" class="terminal-pane-meta mono"></div>
               <pre id="jobStdout" class="terminal-pane-body mono"></pre>
               <pre id="jobStderr" class="terminal-pane-body mono hide"></pre>
+              <button type="button" id="jobJumpBottomBtn" class="terminal-jump-btn hide" onclick="jumpJobOutputBottom()">↓ <span data-i18n="btnJumpLatest">回到最新</span></button>
             </div>
           </div>
 
@@ -995,6 +995,19 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <div id="cmcpConfirmModal" class="cmcp-modal-backdrop hide" role="dialog" aria-modal="true" aria-labelledby="cmcpModalTitle">
+    <div class="cmcp-modal">
+      <div class="cmcp-modal-head">
+        <h3 id="cmcpModalTitle" class="cmcp-modal-title" data-i18n="modalConfirmTitle">确认操作</h3>
+      </div>
+      <p id="cmcpModalMsg" class="cmcp-modal-body"></p>
+      <div class="cmcp-modal-actions">
+        <button type="button" id="cmcpModalCancel" class="btn small" data-i18n="modalCancel">取消</button>
+        <button type="button" id="cmcpModalOk" class="btn danger small" data-i18n="modalConfirm">确认</button>
+      </div>
     </div>
   </div>
 

@@ -168,8 +168,14 @@ const I18N = {
     jobFilterAll: '全部',
     jobFilterAgent: 'Agent',
     jobFilterRunning: '运行中',
-    lblFollowOutput: '跟随最新',
+    btnJumpLatest: '回到最新',
     jobLivePolling: '实时 1s',
+    modalConfirmTitle: '确认操作',
+    modalCancel: '取消',
+    modalConfirm: '确认',
+    confirmDeleteGroup: '确认删除分组 ',
+    confirmDeletePool: '确认删除模型池 ',
+    confirmResetStrategy: '确认清空所有策略缓存规则？',
     jobKillConfirm: '确认终止该任务？',
     procKillConfirm: '确认结束该进程及其子进程？',
     jobsLoadFailed: '加载任务失败: ',
@@ -496,8 +502,14 @@ const I18N = {
     jobFilterAll: 'All',
     jobFilterAgent: 'Agent',
     jobFilterRunning: 'Running',
-    lblFollowOutput: 'Follow',
+    btnJumpLatest: 'Latest',
     jobLivePolling: 'LIVE 1s',
+    modalConfirmTitle: 'Confirm Action',
+    modalCancel: 'Cancel',
+    modalConfirm: 'Confirm',
+    confirmDeleteGroup: 'Delete endpoint group ',
+    confirmDeletePool: 'Delete model pool ',
+    confirmResetStrategy: 'Reset all StrategyCache rules?',
     jobKillConfirm: 'Terminate this job?',
     procKillConfirm: 'End this process tree?',
     jobsLoadFailed: 'Failed to load jobs: ',
@@ -1538,7 +1550,7 @@ async function saveGroup(idx) {
 }
 
 async function deleteGroup(path) {
-  if (!confirm(`Delete endpoint group ${path}?`)) return;
+  if (!await uiConfirm(`${t('confirmDeleteGroup')}${path}?`)) return;
   try {
     await api(`/api/groups/${encodeURIComponent(path.replace(/^\/+/, ''))}`, { method: 'DELETE' });
     selectedGroupIdx = 0;
@@ -1821,7 +1833,7 @@ async function savePool(idx) {
 
 async function deletePool(idx) {
   const p = draftWorkerPolicy.tiers[idx];
-  if (!p || !confirm(`Delete pool ${p.name}?`)) return;
+  if (!p || !await uiConfirm(`${t('confirmDeletePool')}${p.name}?`)) return;
   try {
     await api(`/api/workers/pools/${encodeURIComponent(p.name)}`, { method: 'DELETE' });
     toast(`Deleted ${p.name}`);
@@ -2204,7 +2216,7 @@ async function resetStrategyEntry(key) {
 }
 
 async function resetAllStrategy() {
-  if (!confirm('Reset all StrategyCache rules?')) return;
+  if (!await uiConfirm(t('confirmResetStrategy'))) return;
   try {
     await api('/api/strategy/reset', { method: 'POST', body: JSON.stringify({ all: true }) });
     toast('StrategyCache cleared');
@@ -2401,10 +2413,27 @@ function setJobsFilter(mode) {
   renderJobs();
 }
 
-function onJobFollowToggle() {
-  if (document.getElementById('jobAutoFollow')?.checked) {
-    scrollJobOutputsToBottom();
-  }
+function getActiveJobOutputEl() {
+  return document.getElementById(curJobOutputTab === 'stderr' ? 'jobStderr' : 'jobStdout');
+}
+
+function isNearBottom(el) {
+  if (!el) return true;
+  return (el.scrollHeight - el.scrollTop - el.clientHeight) <= 44;
+}
+
+function updateJobJumpBtn() {
+  const btn = document.getElementById('jobJumpBottomBtn');
+  if (!btn) return;
+  const el = getActiveJobOutputEl();
+  const show = !!el && (el.scrollHeight > el.clientHeight + 48) && !isNearBottom(el);
+  btn.classList.toggle('hide', !show);
+}
+
+function jumpJobOutputBottom() {
+  const el = getActiveJobOutputEl();
+  if (el) el.scrollTop = el.scrollHeight;
+  updateJobJumpBtn();
 }
 
 function scrollJobOutputsToBottom() {
@@ -2412,6 +2441,7 @@ function scrollJobOutputsToBottom() {
     const el = document.getElementById(id);
     if (el) el.scrollTop = el.scrollHeight;
   });
+  updateJobJumpBtn();
 }
 
 function formatJobStreamText(raw) {
@@ -2467,7 +2497,7 @@ function setJobOutputTab(tab) {
   document.getElementById('jobOutBtnStderr')?.classList.toggle('active', tab === 'stderr');
   document.getElementById('jobStdout')?.classList.toggle('hide', tab !== 'stdout');
   document.getElementById('jobStderr')?.classList.toggle('hide', tab !== 'stderr');
-  if (document.getElementById('jobAutoFollow')?.checked) scrollJobOutputsToBottom();
+  updateJobJumpBtn();
 }
 
 function refreshJobsPane() {
@@ -2570,6 +2600,7 @@ function renderJobs() {
 }
 
 async function loadJobDetail(jobId, reRenderList = true) {
+  const switchedJob = selectedJobId !== jobId;
   selectedJobId = jobId;
   if (reRenderList) renderJobs();
   try {
@@ -2592,15 +2623,17 @@ async function loadJobDetail(jobId, reRenderList = true) {
     const errText = formatJobStreamText(d.stderrTail) || t('noOutput');
     const outEl = document.getElementById('jobStdout');
     const errEl = document.getElementById('jobStderr');
-    const follow = !!document.getElementById('jobAutoFollow')?.checked;
+    const outSticky = switchedJob || isNearBottom(outEl);
+    const errSticky = switchedJob || isNearBottom(errEl);
     if (outEl && outEl.textContent !== outText) {
       outEl.textContent = outText;
-      if (follow) outEl.scrollTop = outEl.scrollHeight;
+      if (outSticky) outEl.scrollTop = outEl.scrollHeight;
     }
     if (errEl && errEl.textContent !== errText) {
       errEl.textContent = errText;
-      if (follow) errEl.scrollTop = errEl.scrollHeight;
+      if (errSticky) errEl.scrollTop = errEl.scrollHeight;
     }
+    updateJobJumpBtn();
     document.getElementById('jobKillHeaderBtn')?.classList.toggle('hide', st !== 'running');
     updateJobLiveBadge();
     if (prevStatus === 'running' && st !== 'running') {
@@ -2620,7 +2653,7 @@ async function killSelectedJob() {
 }
 
 async function killJob(jobId) {
-  if (!confirm(t('jobKillConfirm'))) return;
+  if (!await uiConfirm(t('jobKillConfirm'))) return;
   try {
     const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '/kill', { method: 'POST', credentials: 'same-origin' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -2677,7 +2710,7 @@ function renderSpawnedProcs() {
 }
 
 async function killSpawnedProc(pid) {
-  if (!confirm(t('procKillConfirm'))) return;
+  if (!await uiConfirm(t('procKillConfirm'))) return;
   try {
     const res = await fetch('/api/processes/' + pid + '/kill', { method: 'POST', credentials: 'same-origin' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -3212,7 +3245,7 @@ async function uploadIcon(ev) {
 }
 
 async function deleteIcon(name) {
-  if (!confirm(t('iconDeleteConfirm') + name + '?')) return;
+  if (!await uiConfirm(t('iconDeleteConfirm') + name + '?')) return;
   try {
     await api('/api/icons/' + encodeURIComponent(name), { method: 'DELETE' });
     toast(t('iconDeleted'));
@@ -3247,8 +3280,200 @@ async function refreshAll() {
   }
 }
 
+// ==================== Custom Confirm Modal & Custom Select ====================
+let _confirmResolve = null;
+function uiConfirm(message, opts = {}) {
+  const modal = document.getElementById('cmcpConfirmModal');
+  const titleEl = document.getElementById('cmcpModalTitle');
+  const msgEl = document.getElementById('cmcpModalMsg');
+  const okBtn = document.getElementById('cmcpModalOk');
+  const cancelBtn = document.getElementById('cmcpModalCancel');
+  if (!modal || !msgEl || !okBtn || !cancelBtn) return Promise.resolve(false);
+  if (titleEl) titleEl.textContent = opts.title || t('modalConfirmTitle');
+  msgEl.textContent = String(message || '');
+  okBtn.textContent = opts.confirmText || t('modalConfirm');
+  cancelBtn.textContent = opts.cancelText || t('modalCancel');
+  okBtn.className = 'btn small ' + (opts.danger === false ? 'primary' : 'danger');
+  modal.classList.remove('hide');
+  return new Promise(resolve => {
+    _confirmResolve = resolve;
+    const finish = (val) => {
+      if (!_confirmResolve) return;
+      const fn = _confirmResolve;
+      _confirmResolve = null;
+      modal.classList.add('hide');
+      document.removeEventListener('keydown', onKey);
+      fn(val);
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+      else if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+    };
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    modal.onclick = (ev) => { if (ev.target === modal) finish(false); };
+    document.addEventListener('keydown', onKey);
+    okBtn.focus();
+  });
+}
+
+let _activeCSelect = null;
+let _activeCMenu = null;
+
+function closeActiveCSelect() {
+  if (_activeCMenu) {
+    _activeCMenu.remove();
+    _activeCMenu = null;
+  }
+  if (_activeCSelect) {
+    _activeCSelect.wrap.classList.remove('open');
+    _activeCSelect.trigger.setAttribute('aria-expanded', 'false');
+    _activeCSelect = null;
+  }
+}
+
+function syncCustomSelectLabel(sel) {
+  const wrap = sel._cselectWrap;
+  if (!wrap) return;
+  const lbl = wrap.querySelector('.cselect-label');
+  const opt = sel.options[sel.selectedIndex];
+  const txt = opt ? opt.textContent : '';
+  if (lbl && lbl.textContent !== txt) lbl.textContent = txt;
+}
+
+function openCustomSelect(sel) {
+  const wrap = sel._cselectWrap;
+  const trigger = sel._cselectTrigger;
+  if (!wrap || !trigger || sel.disabled) return;
+  if (_activeCSelect && _activeCSelect.sel === sel) {
+    closeActiveCSelect();
+    return;
+  }
+  closeActiveCSelect();
+  wrap.classList.add('open');
+  trigger.setAttribute('aria-expanded', 'true');
+  const menu = document.createElement('div');
+  menu.className = 'cselect-menu' + (sel.classList.contains('mono-select') ? ' is-mono' : '');
+  menu.setAttribute('role', 'listbox');
+  const opts = Array.from(sel.options);
+  opts.forEach((o, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const isSel = idx === sel.selectedIndex;
+    btn.className = 'cselect-opt' + (isSel ? ' is-selected' : '');
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+    btn.innerHTML = `<span class="cselect-opt-text">${esc(o.textContent || '')}</span>${isSel ? '<svg class="cselect-opt-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>' : ''}`;
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const changed = sel.value !== o.value;
+      sel.value = o.value;
+      syncCustomSelectLabel(sel);
+      closeActiveCSelect();
+      if (changed || o.value === '__custom__') {
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      trigger.focus();
+    };
+    menu.appendChild(btn);
+  });
+  document.body.appendChild(menu);
+  const rect = trigger.getBoundingClientRect();
+  const menuW = Math.max(rect.width, 160);
+  menu.style.width = Math.min(menuW, window.innerWidth - 16) + 'px';
+  const menuH = Math.min(menu.scrollHeight + 10, 280);
+  const spaceBelow = window.innerHeight - rect.bottom - 8;
+  const top = (spaceBelow >= menuH || spaceBelow >= rect.top) ? (rect.bottom + 4) : Math.max(8, rect.top - menuH - 4);
+  const left = Math.min(rect.left, window.innerWidth - menuW - 8);
+  menu.style.top = top + 'px';
+  menu.style.left = Math.max(8, left) + 'px';
+  _activeCSelect = { sel, wrap, trigger };
+  _activeCMenu = menu;
+}
+
+function enhanceCustomSelects(root = document) {
+  const selects = root.querySelectorAll ? root.querySelectorAll('select:not(.sr-only):not(.cselect-native)') : [];
+  selects.forEach(sel => {
+    if (sel._cselectWrap) { syncCustomSelectLabel(sel); return; }
+    const wrap = document.createElement('div');
+    wrap.className = 'cselect';
+    if (sel.classList.contains('compact-select') || sel.classList.contains('input-compact')) wrap.classList.add('is-compact');
+    if (sel.classList.contains('mono-select')) wrap.classList.add('is-mono');
+    if (sel.style.width === '100%' || sel.closest('.pipeline-step') || sel.closest('.field')) wrap.classList.add('is-full');
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'cselect-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    const al = sel.getAttribute('aria-label');
+    if (al) trigger.setAttribute('aria-label', al);
+    trigger.innerHTML = `<span class="cselect-label"></span><svg class="cselect-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
+    trigger.onclick = (ev) => { ev.stopPropagation(); openCustomSelect(sel); };
+    trigger.onkeydown = (ev) => {
+      if (ev.key === 'ArrowDown' || ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault(); openCustomSelect(sel);
+      }
+    };
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    wrap.appendChild(trigger);
+    sel.classList.add('cselect-native');
+    sel.tabIndex = -1;
+    sel._cselectWrap = wrap;
+    sel._cselectTrigger = trigger;
+    sel.addEventListener('change', () => syncCustomSelectLabel(sel));
+    syncCustomSelectLabel(sel);
+  });
+}
+
+document.addEventListener('click', (ev) => {
+  if (_activeCMenu && !_activeCMenu.contains(ev.target) && !_activeCSelect?.wrap.contains(ev.target)) {
+    closeActiveCSelect();
+  }
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && _activeCMenu) closeActiveCSelect();
+});
+window.addEventListener('resize', closeActiveCSelect);
+window.addEventListener('scroll', (ev) => {
+  if (_activeCMenu && ev.target !== _activeCMenu) closeActiveCSelect();
+}, true);
+
+let _cselectQueued = false;
+const _cselectObserver = new MutationObserver((mutations) => {
+  if (_cselectQueued) return;
+  let hasElementAdd = false;
+  for (const m of mutations) {
+    for (const n of m.addedNodes) {
+      if (n.nodeType === 1 && !n.classList?.contains('cselect-menu')) {
+        hasElementAdd = true;
+        break;
+      }
+    }
+    if (hasElementAdd) break;
+  }
+  if (!hasElementAdd) return;
+  _cselectQueued = true;
+  requestAnimationFrame(() => {
+    _cselectQueued = false;
+    _cselectObserver.disconnect();
+    try {
+      enhanceCustomSelects(document);
+      document.querySelectorAll('select.cselect-native').forEach(syncCustomSelectLabel);
+    } finally {
+      _cselectObserver.observe(document.body, { childList: true, subtree: true });
+    }
+  });
+});
+_cselectObserver.observe(document.body, { childList: true, subtree: true });
+
+['jobStdout', 'jobStderr'].forEach(id => {
+  document.getElementById(id)?.addEventListener('scroll', updateJobJumpBtn, { passive: true });
+});
+
 initShell();
 applyI18n();
+enhanceCustomSelects(document);
 refreshAll();
 
 setInterval(() => {
