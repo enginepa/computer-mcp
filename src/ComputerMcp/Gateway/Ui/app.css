@@ -150,7 +150,6 @@ body {
   background: var(--bg-surface);
   border-right: 1px solid var(--border-hairline);
   z-index: 40;
-  transition: width var(--dur-base) var(--ease-out), flex-basis var(--dur-base) var(--ease-out);
 }
 
 @media (min-width: 960px) {
@@ -264,7 +263,6 @@ body {
 .sidebar-brand-name {
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
-  letter-spacing: -0.01em;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -694,7 +692,7 @@ main.app-main {
 }
 
 .btn.warn:hover:not(:disabled) {
-  background: rgba(245, 185, 66, 0.16);
+  background: var(--status-warn-bg-hover);
   border-color: var(--status-warn);
 }
 
@@ -705,7 +703,7 @@ main.app-main {
 }
 
 .btn.danger:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.16);
+  background: var(--status-bad-bg-hover);
   border-color: var(--status-bad);
 }
 
@@ -1143,6 +1141,10 @@ td.col-act {
   white-space: nowrap;
 }
 
+.cell-nowrap {
+  white-space: nowrap;
+}
+
 .cell-err {
   color: var(--status-bad);
 }
@@ -1226,6 +1228,10 @@ code {
   text-align: right;
 }
 
+select.input-num {
+  text-align: left;
+}
+
 .inline-input-row {
   display: flex;
   align-items: center;
@@ -1282,7 +1288,7 @@ input[type="file"]::file-selector-button {
   font-size: var(--text-xs);
 }
 
-input:focus,
+input:not([type="checkbox"]):not([type="radio"]):focus,
 select:focus,
 textarea:focus {
   outline: none;
@@ -1342,6 +1348,9 @@ textarea {
 
 .radio-pill input,
 .check-pill input {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
   accent-color: var(--accent);
   margin: 0;
 }
@@ -1440,12 +1449,14 @@ textarea {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-3);
+  align-items: start;
   min-width: 0;
 }
 
 .field {
   display: grid;
   gap: var(--space-1);
+  align-content: start;
   min-width: 0;
 }
 
@@ -1458,7 +1469,7 @@ textarea {
   font-weight: var(--weight-medium);
 }
 
-.field input,
+.field input:not([type="checkbox"]):not([type="radio"]),
 .field select,
 .field textarea {
   width: 100%;
@@ -1716,7 +1727,7 @@ textarea {
   align-items: flex-start;
   gap: var(--space-2);
   padding: 4px var(--space-3);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .log-row:last-child {
@@ -1931,7 +1942,7 @@ textarea {
   color: var(--status-bad);
   font-size: var(--text-sm);
   margin-top: var(--space-3);
-  min-height: 18px;
+  min-height: 20px;
 }
 
 /* ==================== Toast Notification ==================== */
@@ -1952,7 +1963,7 @@ textarea {
   opacity: 0;
   transform: translateY(8px);
   pointer-events: none;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-toast);
   transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
 }
 
@@ -2020,7 +2031,7 @@ textarea {
   }
 
   .topbar-actions {
-    gap: var(--space-1);
+    gap: var(--space-2);
   }
 
   .topbar-actions .btn {
@@ -2064,6 +2075,32 @@ textarea {
     min-height: var(--btn-h-touch);
     padding: 0 var(--space-3);
     font-size: var(--text-base);
+  }
+
+  .btn,
+  .btn.small {
+    min-height: var(--btn-h-touch);
+  }
+
+  .btn.icon-btn,
+  .btn.icon-btn.small {
+    width: var(--btn-h-touch);
+    min-width: var(--btn-h-touch);
+    min-height: var(--btn-h-touch);
+  }
+
+  .check-pill,
+  .radio-pill {
+    min-height: var(--btn-h-touch);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  input[type="number"],
+  input[type="text"],
+  input[type="password"],
+  input[type="file"],
+  select {
+    min-height: var(--btn-h-touch);
   }
 
   .seg-btn {

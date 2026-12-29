@@ -2617,8 +2617,8 @@ public sealed class McpGatewayHost
               <title>ComputerMcp 审批</title>
               <style>
                 *,*::before,*::after{box-sizing:border-box;}
-                html{color-scheme:dark;background:#090b0f;}
-                body{margin:0;min-height:100vh;padding:20px 16px;background:#090b0f;color:#e8edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-size:14px;line-height:1.5;display:flex;align-items:center;justify-content:center;-webkit-font-smoothing:antialiased;}
+                html{color-scheme:dark;background:#090b0f;overflow-x:clip;}
+                body{margin:0;min-height:100vh;padding:20px 16px;background:#090b0f;color:#e8edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-size:14px;line-height:1.5;display:flex;align-items:center;justify-content:center;-webkit-font-smoothing:antialiased;overflow-x:clip;}
                 .card{width:100%;max-width:520px;background:#0f1318;border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:24px;}
                 .brand{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:16px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.08);}
                 .brand-left{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#e8edf3;}
@@ -2638,7 +2638,7 @@ public sealed class McpGatewayHost
                 .btn-deny{background:#b91c1c;border-color:rgba(248,113,113,0.35);color:#f4f7fa;}
                 .btn-deny:hover{background:#991b1b;}
                 .footer{margin-top:16px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;}
-                .footer a{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 12px;border-radius:6px;color:#9aa5b4;font-size:13px;text-decoration:none;transition:color 140ms ease,background 140ms ease;}
+                .footer a{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border-radius:6px;color:#9aa5b4;font-size:13px;text-decoration:none;transition:color 140ms ease,background 140ms ease;}
                 .footer a:hover{color:#e8edf3;background:#161b22;}
                 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { transition-duration:0.01ms !important; animation-duration:0.01ms !important; } }
               </style>

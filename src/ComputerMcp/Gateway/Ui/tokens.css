@@ -13,7 +13,7 @@
   --gray-700: #252e3a;
   --gray-600: #364152;
   --gray-500: #4c5869;
-  --gray-400: #7b8798;
+  --gray-400: #8490a2;
   --gray-300: #9aa5b4;
   --gray-100: #e8edf3;
   --gray-50: #f4f7fa;
@@ -91,6 +91,7 @@
   --bg-backdrop: rgba(9, 11, 15, 0.84);
 
   /* Borders */
+  --border-subtle: rgba(255, 255, 255, 0.04);
   --border-hairline: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
   --border-focus: var(--cyan-400);
@@ -114,10 +115,12 @@
 
   --status-warn: var(--amber-400);
   --status-warn-bg: rgba(245, 185, 66, 0.10);
+  --status-warn-bg-hover: rgba(245, 185, 66, 0.16);
   --status-warn-border: rgba(245, 185, 66, 0.30);
 
   --status-bad: var(--red-400);
   --status-bad-bg: rgba(248, 113, 113, 0.10);
+  --status-bad-bg-hover: rgba(248, 113, 113, 0.16);
   --status-bad-border: rgba(248, 113, 113, 0.30);
 
   /* Compatibility aliases for inner tab panes */
@@ -160,6 +163,7 @@
 
   --table-row-h: 36px;
   --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--border-focus);
+  --shadow-toast: 0 12px 28px rgba(0, 0, 0, 0.45);
 }
 
 @media (prefers-reduced-motion: reduce) {

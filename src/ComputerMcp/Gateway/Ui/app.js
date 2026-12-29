@@ -239,7 +239,7 @@ const I18N = {
     badgeDefaultEndpoint: 'Default', badgeDefaultPool: 'Default', badgeCustomPool: 'Custom',
     noneText: 'None', noCalls: 'No calls yet', noAuditRecords: 'No audit entries', noGroups: 'No endpoint groups',
     noPools: 'No model pools', noUpstreams: 'No upstream routes', noChannels: 'No notification channels',
-    noTargetsHint: 'No targets yet. Select Add Target to configure fallback order.', noCachedModelsHint: 'No cached models. Select Fetch Models to probe live.',
+    noTargetsHint: 'No targets yet — select Add Target to configure fallback order', noCachedModelsHint: 'No cached models — select Fetch Models to probe live',
     noMatchingStrategy: 'No matching strategy records',
     lblEnabledModules: 'Enabled Modules (enabledModules)', lblDisabledTools: 'Disabled Tools (disabledTools, comma-separated)',
     lblSafetyAndRules: 'Safety Guard & Rule Injection', lblSafetyGuard: 'Safety Guard', lblInjectRules: 'Inject Workspace Rules',
@@ -386,16 +386,23 @@ async function checkAdminAuth(forceShow = false) {
       return true;
     }
     authMode = curAuthStatus.initialized ? 'login' : 'setup';
-    document.getElementById('authTitle').textContent = authMode === 'setup' ? '初始化管理员账号' : 'ComputerMcp 管理员登录';
+    const zh = curLang === 'zh';
+    document.getElementById('authTitle').textContent = authMode === 'setup'
+      ? (zh ? '初始化管理员账号' : 'Initialize Admin Account')
+      : (zh ? 'ComputerMcp 管理员登录' : t('authTitleLogin'));
     document.getElementById('authSub').textContent = authMode === 'setup'
-      ? '首次使用请创建单管理员密码（PBKDF2-SHA256 哈希存储）'
-      : '请输入管理员账号与密码以访问控制台（与 MCP Bearer Token 严格隔离）';
+      ? (zh ? '首次使用请创建单管理员密码（PBKDF2-SHA256 哈希存储）' : t('adminSetupHint'))
+      : (zh ? '请输入管理员账号与密码以访问控制台（与 MCP Bearer Token 严格隔离）' : t('authSubLogin'));
     document.getElementById('authConfirmWrap').classList.toggle('hide', authMode !== 'setup');
-    document.getElementById('authSubmitBtn').textContent = authMode === 'setup' ? '创建并进入' : '登录';
+    document.getElementById('authSubmitBtn').textContent = authMode === 'setup'
+      ? (zh ? '创建并进入' : t('btnInitAdmin'))
+      : t('btnLogin');
     const skipBtn = document.getElementById('authSkipBtn');
     if (skipBtn) {
       skipBtn.classList.toggle('hide', !!curAuthStatus.authRequired);
-      skipBtn.textContent = authMode === 'setup' ? '暂不设置，先进入控制台' : '取消';
+      skipBtn.textContent = authMode === 'setup'
+        ? (zh ? '暂不设置，先进入控制台' : t('btnSkipSetup'))
+        : t('btnCancel');
     }
     document.getElementById('authErr').textContent = '';
     overlay.classList.remove('hide');
@@ -747,7 +754,7 @@ function renderOverviewData(data) {
       const guard = g.safetyGuardEnabled === false ? ` <span class="badge bad">${esc(t('statusGuardOff'))}</span>` : '';
       return `<tr>
         <td><code>${esc(g.path)}</code></td>
-        <td>${esc(g.name)}</td>
+        <td class="cell-nowrap">${esc(g.name)}</td>
         <td><div class="chip-row">${mods || '<span class="muted">-</span>'}</div></td>
         <td><span class="cell-status"><span class="status-dot ${stDot}" aria-hidden="true"></span><span>${esc(stText)}</span></span>${guard}</td>
         <td class="col-act"><button type="button" class="btn small" onclick="copyText('${esc(url)}', this)">${svgIcon('copy', 16)}<span class="btn-label">${esc(t('btnCopyUrl'))}</span></button></td>
