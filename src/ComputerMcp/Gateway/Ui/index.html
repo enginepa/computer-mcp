@@ -92,7 +92,7 @@
           <button class="btn small" type="button" onclick="loadApprovals(true)" data-i18n="btnRefresh">刷新</button>
         </div>
         <div class="kv-table-scroll">
-          <table id="approvalsTable">
+          <table id="approvalsTable" class="mobile-cards">
             <thead>
               <tr>
                 <th data-i18n="thApprovalId">ID</th>
@@ -136,7 +136,7 @@
             <button class="btn small" type="button" onclick="switchTab('groups')" data-i18n="btnManageGroups">管理分组</button>
           </div>
           <div class="kv-table-scroll">
-            <table id="ovGroupsTable">
+            <table id="ovGroupsTable" class="mobile-cards">
               <thead><tr><th data-i18n="thPath">路径</th><th data-i18n="thName">名称</th><th data-i18n="thModules">模块</th><th data-i18n="thStatus">状态</th><th data-i18n="thActions">操作</th></tr></thead>
               <tbody></tbody>
             </table>
@@ -465,7 +465,7 @@
           </div>
           <div id="jobsError" class="warn-box hide"></div>
           <div class="kv-table-scroll">
-            <table id="jobsTable">
+            <table id="jobsTable" class="mobile-cards">
               <thead>
                 <tr>
                   <th data-i18n="thJobId">任务 ID</th>
@@ -518,7 +518,7 @@
           </div>
           <div id="procsError" class="warn-box hide"></div>
           <div class="kv-table-scroll">
-            <table id="procsTable">
+            <table id="procsTable" class="mobile-cards">
               <thead>
                 <tr>
                   <th>PID</th>
@@ -566,6 +566,8 @@
             <div class="switch-row"><label for="optRunCmdTimeout" data-i18n="lblRunCmdTimeout">命令同步超时（毫秒）</label><input id="optRunCmdTimeout" type="number" min="1000" max="300000" step="1000" style="width:110px" /></div>
             <div class="switch-row"><label for="optWorkerTimeout" data-i18n="lblWorkerTimeout">Worker 同步超时（毫秒）</label><input id="optWorkerTimeout" type="number" min="1000" max="300000" step="1000" style="width:110px" /></div>
             <div class="switch-row"><label for="optWorkerBindingIdleTtl" data-i18n="lblWorkerBindingIdleTtl">Worker 会话保留时长（分钟）</label><input id="optWorkerBindingIdleTtl" type="number" min="1" max="1440" step="1" style="width:110px" /></div>
+            <div class="switch-row"><label for="optUserGuardMs" data-i18n="lblUserGuardMs">人工键鼠避让时长（毫秒，0=关闭）</label><input id="optUserGuardMs" type="number" min="0" max="30000" step="100" style="width:110px" /></div>
+            <div class="switch-row"><label for="optApprovalSyncWaitMs" data-i18n="lblApprovalSyncWaitMs">高风险审批同步等待（毫秒）</label><input id="optApprovalSyncWaitMs" type="number" min="0" max="60000" step="500" style="width:110px" /></div>
             <div class="field" style="margin-top:8px">
               <label for="optGlobalRuleFiles" data-i18n="lblGlobalRuleFiles">全局规则文件</label>
               <input id="optGlobalRuleFiles" type="text" placeholder="GEMINI.md, AGENTS.md" data-i18n-placeholder="phGlobalRuleFiles" />
@@ -576,16 +578,30 @@
             </div>
           </div>
         </div>
+        <details class="sub-collapsible" id="clientTimeoutsDetails">
+          <summary class="sub-collapsible-summary">
+            <span data-i18n="lblClientTimeouts">按客户端覆盖超时</span>
+            <span id="clientTimeoutsCount" class="badge">0</span>
+          </summary>
+          <div class="sub-collapsible-body">
+            <div class="sub" style="margin-bottom:8px" data-i18n="clientTimeoutsHint">按客户端名称子串匹配，留空表示沿用默认值。</div>
+            <div id="clientTimeoutRows" class="timeout-override-list"></div>
+            <div class="actions" style="margin-top:8px">
+              <button class="btn small" type="button" onclick="addClientTimeoutRow()" data-i18n="btnAddClientTimeout">+ 添加规则</button>
+            </div>
+          </div>
+        </details>
       </section>
 
-      <section class="card">
-        <div class="card-head">
+      <details class="card collapsible-card" id="settingsEnvCard">
+        <summary class="card-head collapsible-summary">
           <div>
             <h2 data-i18n="secEnvTitle">环境探测</h2>
             <div id="envSummary" class="sub" data-i18n="loadingProbe">加载中...</div>
           </div>
-          <button class="btn primary small" type="button" onclick="refreshEnv()" data-i18n="btnReprobe">重新探测</button>
-        </div>
+          <button class="btn small" type="button" onclick="event.stopPropagation();event.preventDefault();refreshEnv()" data-i18n="btnReprobe">重新探测</button>
+        </summary>
+        <div class="collapsible-body">
         <div class="grid-3">
           <div class="subbox">
             <h3 data-i18n="subShell">默认 Shell</h3>
@@ -603,7 +619,8 @@
             <div class="kv-table-scroll"><table id="toolsTable"><thead><tr><th data-i18n="thTool">工具</th><th data-i18n="thStatus">状态</th><th data-i18n="thImpact">缺失影响</th></tr></thead><tbody></tbody></table></div>
           </div>
         </div>
-      </section>
+        </div>
+      </details>
 
       <section class="card" id="settingsNotifyCard">
         <div class="card-head">
@@ -648,15 +665,17 @@
         <div id="notifyChannels" class="channel-list"></div>
       </section>
 
-      <section class="card">
-        <div class="card-head">
+      <details class="card collapsible-card" id="settingsAuthNetCard">
+        <summary class="card-head collapsible-summary">
           <div>
             <h2 data-i18n="secAuthNetTitle">鉴权与网络</h2>
             <div class="sub" data-i18n="secAuthNetSub">监听地址、OAuth 与会话</div>
           </div>
+        </summary>
+        <div class="collapsible-body">
+          <div id="authNetInfo" class="kv-list"></div>
         </div>
-        <div id="authNetInfo" class="kv-list"></div>
-      </section>
+      </details>
 
       <section class="card" id="settingsSecurityCard">
         <div class="card-head">
@@ -684,9 +703,25 @@
               <label for="optEgressDlpEnabled" data-i18n="lblEgressDlp">启用敏感读取拦截与出站脱敏</label>
               <input id="optEgressDlpEnabled" type="checkbox" />
             </div>
+            <div class="switch-row">
+              <label for="optStripSensitiveChildEnvVars" data-i18n="lblStripEnv">子进程剥离敏感环境变量</label>
+              <input id="optStripSensitiveChildEnvVars" type="checkbox" />
+            </div>
+            <div class="switch-row">
+              <label for="optSessionProbeEnabled" data-i18n="lblSessionProbe">会话诊断探针日志</label>
+              <input id="optSessionProbeEnabled" type="checkbox" />
+            </div>
             <div class="field" style="margin-top:8px">
               <label for="optSensitiveReadDenyPaths" data-i18n="lblDenyReadPaths">不可读取目录 / 路径规则（每行一个）</label>
               <textarea id="optSensitiveReadDenyPaths" placeholder="~/.ssh&#10;*.vault" data-i18n-placeholder="phDenyReadPaths"></textarea>
+            </div>
+            <div class="field" style="margin-top:8px">
+              <label for="optCustomRedactionKeywords" data-i18n="lblCustomRedaction">自定义脱敏关键词（每行一条）</label>
+              <textarea id="optCustomRedactionKeywords" placeholder="INTERNAL_API_KEY&#10;my-secret-token" data-i18n-placeholder="phCustomRedaction"></textarea>
+            </div>
+            <div class="field" style="margin-top:8px">
+              <label for="optPrivacyWindowBlocklist" data-i18n="lblPrivacyBlocklist">隐私窗口屏蔽列表（每行一条，支持 * 通配符）</label>
+              <textarea id="optPrivacyWindowBlocklist" placeholder="1Password&#10;KeePass&#10;*Vault*" data-i18n-placeholder="phPrivacyBlocklist"></textarea>
             </div>
           </div>
           <div class="subbox">
@@ -709,6 +744,14 @@
       </section>
     </div>
   </main>
+
+  <div id="dirtySaveBar" class="dirty-save-bar hide" role="status" aria-live="polite">
+    <span class="dirty-hint" data-i18n="unsavedBarHint">有未保存的设置更改</span>
+    <div class="actions">
+      <button class="btn small" type="button" onclick="discardSettingsChanges()" data-i18n="btnDiscardChanges">放弃修改</button>
+      <button class="btn primary small" type="button" onclick="saveAllDirtySettings()" data-i18n="btnSaveAllSettings">保存设置</button>
+    </div>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 

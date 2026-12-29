@@ -916,7 +916,7 @@ public sealed class McpGatewayHost
 
     private void LogSessionProbeIfEnabled(HttpContext ctx, string routePath, string sessionId, JsonObject msg)
     {
-        if (!SessionProbeEnabled) return;
+        if (!SessionProbeEnabled && !_settings.SessionProbeEnabled) return;
 
         string method = msg["method"]?.GetValue<string>() ?? "unknown";
         string? toolName = string.Equals(method, "tools/call", StringComparison.Ordinal)

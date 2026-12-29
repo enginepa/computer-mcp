@@ -42,7 +42,16 @@ public static class UserInputWatchdog
     public static void EnsureUserIdle(bool force = false, uint? overrideGuardMs = null)
     {
         if (force) return;
-        uint guardMs = overrideGuardMs ?? ConfiguredGuardMs;
+        uint guardMs;
+        if (overrideGuardMs.HasValue)
+        {
+            guardMs = overrideGuardMs.Value;
+        }
+        else
+        {
+            int runtimeMs = ComputerMcp.Core.RuntimeSettings.Current.UserGuardMs;
+            guardMs = runtimeMs > 0 ? (uint)Math.Min(runtimeMs, 30_000) : ConfiguredGuardMs;
+        }
         if (guardMs == 0) return;
 
         uint? lastInput = LastInputTickProvider();

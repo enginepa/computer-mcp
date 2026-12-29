@@ -41,6 +41,18 @@ const I18N = {
     lblHoldMs: '点击驻留毫秒', lblScreenshotFormat: '默认截图格式', lblScreenshotMaxWidth: '截图最大宽 px（0=原尺寸）', lblScreenshotQuality: 'JPEG 质量 (30-95)',
     lblRunCmdTimeout: '命令同步超时（毫秒）', lblWorkerTimeout: 'Worker 同步超时（毫秒）',
     lblWorkerBindingIdleTtl: 'Worker 会话保留时长（分钟）',
+    lblUserGuardMs: '人工键鼠避让时长（毫秒，0=关闭）',
+    lblApprovalSyncWaitMs: '高风险审批同步等待（毫秒）',
+    lblClientTimeouts: '按客户端覆盖超时',
+    clientTimeoutsHint: '按客户端名称子串匹配，留空表示沿用默认值。',
+    btnAddClientTimeout: '+ 添加规则',
+    phTimeoutClient: '客户端名子串，如 claude',
+    phTimeoutRunCmd: 'run_cmd 超时 ms',
+    phTimeoutWorker: 'worker 超时 ms',
+    noClientTimeouts: '暂无覆盖规则',
+    unsavedBarHint: '有未保存的设置更改',
+    btnDiscardChanges: '放弃修改',
+    btnSaveAllSettings: '保存设置',
     lblGlobalRuleFiles: '全局规则文件', lblProtectedDirs: '受保护目录',
     secEnvTitle: '环境探测', loadingProbe: '加载中...', btnReprobe: '重新探测',
     subShell: '默认 Shell', subRuntime: '脚本运行时', subCli: 'CLI 工具', subTools: '加速工具',
@@ -83,6 +95,12 @@ const I18N = {
     lblNewPassword: '新密码', lblPassword: '密码', lblPasswordConfirm: '确认密码',
     lblRequireLoopbackLogin: '本机访问也需要登录', lblTrustedRoots: '信任目录',
     lblEgressDlp: '启用敏感读取拦截与出站脱敏', lblDenyReadPaths: '不可读取目录 / 路径规则（每行一个）',
+    lblStripEnv: '子进程剥离敏感环境变量',
+    lblSessionProbe: '会话诊断探针日志',
+    lblCustomRedaction: '自定义脱敏关键词（每行一条）',
+    phCustomRedaction: 'INTERNAL_API_KEY\nmy-secret-token',
+    lblPrivacyBlocklist: '隐私窗口屏蔽列表（每行一条，支持 * 通配符）',
+    phPrivacyBlocklist: '1Password\nKeePass\n*Vault*',
     lblUsername: '用户名',
     logSourceAudit: '审计日志', logSourceGateway: '网关日志',
     noIcons: '暂无图标', noLogs: '暂无日志', noStrategyRecords: '暂无记录',
@@ -153,6 +171,18 @@ const I18N = {
     lblHoldMs: 'Default Click Hold (ms)', lblScreenshotFormat: 'Screenshot Format', lblScreenshotMaxWidth: 'Screenshot Max Width px (0=orig)', lblScreenshotQuality: 'JPEG Quality (30-95)',
     lblRunCmdTimeout: 'run_cmd default timeout (ms)', lblWorkerTimeout: 'dispatch_worker default timeout (ms)',
     lblWorkerBindingIdleTtl: 'Worker fromJobId session idle TTL (min)',
+    lblUserGuardMs: 'User Input Guard (ms, 0=off)',
+    lblApprovalSyncWaitMs: 'Approval Sync Wait (ms)',
+    lblClientTimeouts: 'Client Timeout Overrides',
+    clientTimeoutsHint: 'Matches client name substring. Leave blank to keep default.',
+    btnAddClientTimeout: '+ Add Rule',
+    phTimeoutClient: 'Client substring, e.g. claude',
+    phTimeoutRunCmd: 'run_cmd timeout ms',
+    phTimeoutWorker: 'worker timeout ms',
+    noClientTimeouts: 'No override rules',
+    unsavedBarHint: 'Unsaved settings changes',
+    btnDiscardChanges: 'Discard',
+    btnSaveAllSettings: 'Save Settings',
     lblGlobalRuleFiles: 'Global rule filenames', lblProtectedDirs: 'Protected directories',
     secEnvTitle: 'Environment Probe', loadingProbe: 'Loading probe report...', btnReprobe: 'Re-probe',
     subShell: 'Shell', subRuntime: 'Script Runtime', subCli: 'CLI Tools', subTools: 'Acceleration Tools',
@@ -195,6 +225,12 @@ const I18N = {
     lblNewPassword: 'New Password', lblPassword: 'Password', lblPasswordConfirm: 'Confirm Password',
     lblRequireLoopbackLogin: 'Require Login on Loopback', lblTrustedRoots: 'Trusted Workspace Roots',
     lblEgressDlp: 'Enable Sensitive Read Blocking & Output Redaction', lblDenyReadPaths: 'Non-Readable Paths (one per line)',
+    lblStripEnv: 'Strip Sensitive Child Env Vars',
+    lblSessionProbe: 'Session Diagnostic Probe Log',
+    lblCustomRedaction: 'Custom Redaction Keywords (one per line)',
+    phCustomRedaction: 'INTERNAL_API_KEY\nmy-secret-token',
+    lblPrivacyBlocklist: 'Privacy Window Blocklist (one per line, supports *)',
+    phPrivacyBlocklist: '1Password\nKeePass\n*Vault*',
     lblUsername: 'Username',
     logSourceAudit: 'Audit Log', logSourceGateway: 'Gateway Log',
     noIcons: 'No icons', noLogs: 'No log entries', noStrategyRecords: 'No strategy records',
@@ -244,6 +280,7 @@ let curWorkerOverview = null;
 let curStrategy = { items: [], knownMethods: ['uia_invoke', 'uia_value', 'bg_message', 'physical_click', 'ocr_fallback'] };
 let draftGroups = [];
 let draftChannels = [];
+let draftClientTimeouts = [];
 let draftWorkerPolicy = {
   disabledChannels: [],
   disabledModels: {},
@@ -277,6 +314,10 @@ function resetRenderSigs() {
 
 function t(k) { return (I18N[curLang] && I18N[curLang][k]) || (I18N.zh && I18N.zh[k]) || k; }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+const EMPTY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M8 15h8"/></svg>';
+function emptyStateHtml(text) {
+  return `<div class="empty-state">${EMPTY_ICON_SVG}<span>${esc(text)}</span></div>`;
+}
 function toast(msg) {
   const el = document.getElementById('toast');
   if (!el) return;
@@ -345,15 +386,35 @@ window.addEventListener('hashchange', () => {
 });
 
 // -------- Settings Dirty Tracking --------
+const settingsDirty = { general: false, notify: false, security: false };
+
 function setDirtyHint(id, dirty) {
   const el = document.getElementById(id);
   if (el) el.classList.toggle('hide', !dirty);
+  if (id === 'settingsDirtyHint') settingsDirty.general = !!dirty;
+  else if (id === 'notifyDirtyHint') settingsDirty.notify = !!dirty;
+  else if (id === 'securityDirtyHint') settingsDirty.security = !!dirty;
+  updateDirtySaveBar();
+}
+
+function updateDirtySaveBar() {
+  const bar = document.getElementById('dirtySaveBar');
+  const anyDirty = settingsDirty.general || settingsDirty.notify || settingsDirty.security;
+  const showBar = anyDirty && curTab === 'settings';
+  if (bar) bar.classList.toggle('hide', !showBar);
+  document.body.classList.toggle('has-dirty-bar', showBar);
 }
 
 function clearAllSettingsDirty() {
   setDirtyHint('settingsDirtyHint', false);
   setDirtyHint('notifyDirtyHint', false);
   setDirtyHint('securityDirtyHint', false);
+}
+
+function discardSettingsChanges() {
+  if (!curSettings) return;
+  renderSettings();
+  toast(curLang === 'zh' ? '已放弃未保存更改' : 'Discarded unsaved changes');
 }
 
 function bindSettingsDirtyListeners() {
@@ -375,6 +436,29 @@ function bindSettingsDirtyListeners() {
     card.addEventListener('input', mark);
     card.addEventListener('change', mark);
   }
+}
+
+// -------- Scroll Right-Edge Fade Hints --------
+function updateElScrollHint(el) {
+  if (!el) return;
+  const hasRight = el.scrollWidth > el.clientWidth + 2 && (el.scrollLeft + el.clientWidth) < (el.scrollWidth - 2);
+  el.classList.toggle('has-scroll-right', hasRight);
+}
+
+function syncScrollHints() {
+  document.querySelectorAll('.tab-bar, .kv-table-scroll').forEach(updateElScrollHint);
+}
+
+function bindScrollHints() {
+  const onScroll = (ev) => {
+    const target = ev.target;
+    if (target && target.classList && (target.classList.contains('tab-bar') || target.classList.contains('kv-table-scroll'))) {
+      updateElScrollHint(target);
+    }
+  };
+  document.addEventListener('scroll', onScroll, true);
+  window.addEventListener('resize', () => requestAnimationFrame(syncScrollHints));
+  setTimeout(syncScrollHints, 120);
 }
 
 // -------- Global Escape Key Handler --------
@@ -493,15 +577,25 @@ async function doLogout() {
   await checkAdminAuth(true);
 }
 
-async function saveSecuritySettings() {
+function collectSecurityPatch() {
   const roots = document.getElementById('optTrustedWorkspaceRoots').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   const denyPaths = document.getElementById('optSensitiveReadDenyPaths').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
-  await quickPatch({
+  const redactionKeywords = document.getElementById('optCustomRedactionKeywords').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  const privacyBlocklist = document.getElementById('optPrivacyWindowBlocklist').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  return {
     requireLoginOnLoopback: document.getElementById('optRequireLoginOnLoopback').checked,
     trustedWorkspaceRoots: roots,
     egressDlpEnabled: document.getElementById('optEgressDlpEnabled').checked,
-    sensitiveReadDenyPaths: denyPaths
-  });
+    stripSensitiveChildEnvVars: document.getElementById('optStripSensitiveChildEnvVars').checked,
+    sessionProbeEnabled: document.getElementById('optSessionProbeEnabled').checked,
+    sensitiveReadDenyPaths: denyPaths,
+    customRedactionKeywords: redactionKeywords,
+    privacyWindowBlocklist: privacyBlocklist
+  };
+}
+
+async function saveSecuritySettings() {
+  await quickPatch(collectSecurityPatch());
 }
 
 async function changeAdminPassword() {
@@ -631,10 +725,12 @@ function switchTab(name, opts = {}) {
   const next = VALID_TABS.includes(name) ? name : 'overview';
   curTab = next;
   applyActiveTabUi(next);
+  updateDirtySaveBar();
   if (opts.syncHash !== false) {
     syncHashForTab(next);
   }
   refreshVisibleTab();
+  requestAnimationFrame(syncScrollHints);
 }
 
 function refreshVisibleTab(force = false) {
@@ -725,7 +821,8 @@ function renderApprovals(force = false) {
   const tbody = document.querySelector('#approvalsTable tbody');
   if (!tbody) return;
   if (!pending.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(t('noPendingApprovals'))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7">${emptyStateHtml(t('noPendingApprovals'))}</td></tr>`;
+    requestAnimationFrame(syncScrollHints);
     return;
   }
   tbody.innerHTML = pending.map(item => {
@@ -734,18 +831,19 @@ function renderApprovals(force = false) {
     const preview = rawTarget.length > 84 ? rawTarget.slice(0, 84) + '...' : rawTarget;
     const exp = item.expiresAtUtc ? new Date(item.expiresAtUtc).toLocaleTimeString() : '-';
     return `<tr>
-      <td><code>${esc(item.id)}</code></td>
-      <td><span class="badge info">${esc(src)}</span></td>
-      <td><span class="badge warn">${esc(item.riskLabel)}</span></td>
-      <td><code>${esc(item.tool)}</code></td>
-      <td title="${esc(rawTarget)}"><code>${esc(preview)}</code></td>
-      <td class="muted mono">${esc(exp)}</td>
-      <td><div class="approval-actions">
+      <td data-label="${esc(t('thApprovalId'))}"><code>${esc(item.id)}</code></td>
+      <td data-label="${esc(t('thSource'))}"><span class="badge info">${esc(src)}</span></td>
+      <td data-label="${esc(t('thRisk'))}"><span class="badge warn">${esc(item.riskLabel)}</span></td>
+      <td data-label="${esc(t('thTool'))}"><code>${esc(item.tool)}</code></td>
+      <td data-label="${esc(t('thTarget'))}" title="${esc(rawTarget)}"><code>${esc(preview)}</code></td>
+      <td data-label="${esc(t('thExpires'))}" class="muted mono">${esc(exp)}</td>
+      <td data-label="${esc(t('thActions'))}"><div class="approval-actions">
         <button class="btn primary small" type="button" onclick="decideApproval('${esc(item.id)}', true)">${esc(t('btnApprove'))}</button>
         <button class="btn danger small" type="button" onclick="decideApproval('${esc(item.id)}', false)">${esc(t('btnDeny'))}</button>
       </div></td>
     </tr>`;
   }).join('');
+  requestAnimationFrame(syncScrollHints);
 }
 
 async function loadApprovals(force = false) {
@@ -797,11 +895,11 @@ function renderOverview(data, force = false) {
       const st = g.enabled ? '<span class="badge ok with-dot">启用</span>' : '<span class="badge bad">禁用</span>';
       const guard = g.safetyGuardEnabled === false ? ' <span class="badge bad">护栏关</span>' : '';
       return `<tr>
-        <td><code>${esc(g.path)}</code></td>
-        <td>${esc(g.name)}</td>
-        <td>${mods || '-'}</td>
-        <td>${st}${guard}</td>
-        <td><button class="btn small" type="button" onclick="copyText('${esc(url)}')">${esc(t('btnCopyUrl'))}</button></td>
+        <td data-label="${esc(t('thPath'))}"><code>${esc(g.path)}</code></td>
+        <td data-label="${esc(t('thName'))}">${esc(g.name)}</td>
+        <td data-label="${esc(t('thModules'))}">${mods || '-'}</td>
+        <td data-label="${esc(t('thStatus'))}">${st}${guard}</td>
+        <td data-label="${esc(t('thActions'))}"><button class="btn small" type="button" onclick="copyText('${esc(url)}')">${esc(t('btnCopyUrl'))}</button></td>
       </tr>`;
     }).join('') || '<tr><td colspan="5" class="muted">-</td></tr>';
   }
@@ -1352,7 +1450,8 @@ function renderStrategyTable() {
   const tbody = document.querySelector('#stratTable tbody');
   if (!tbody) return;
   if (!items.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">${esc(t('noStrategyRecords'))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5">${emptyStateHtml(t('noStrategyRecords'))}</td></tr>`;
+    requestAnimationFrame(syncScrollHints);
     return;
   }
   tbody.innerHTML = items.map(it => {
@@ -1669,6 +1768,91 @@ async function testChannel(idx) {
   } catch (e) { toast('发送失败: ' + e.message); }
 }
 
+function renderClientTimeoutRows() {
+  const wrap = document.getElementById('clientTimeoutRows');
+  const cnt = document.getElementById('clientTimeoutsCount');
+  if (cnt) cnt.textContent = String(draftClientTimeouts.length);
+  if (!wrap) return;
+  if (!draftClientTimeouts.length) {
+    wrap.innerHTML = `<div class="sub muted">${esc(t('noClientTimeouts'))}</div>`;
+    return;
+  }
+  wrap.innerHTML = draftClientTimeouts.map((row, idx) => `
+    <div class="timeout-override-row">
+      <input type="text" value="${esc(row.client || '')}" placeholder="${esc(t('phTimeoutClient'))}" oninput="updateClientTimeoutRow(${idx},'client',this.value)" />
+      <input type="number" min="1000" max="300000" step="1000" value="${row.runCmdTimeoutMs ?? ''}" placeholder="${esc(t('phTimeoutRunCmd'))}" oninput="updateClientTimeoutRow(${idx},'runCmdTimeoutMs',this.value)" />
+      <input type="number" min="1000" max="300000" step="1000" value="${row.workerTimeoutMs ?? ''}" placeholder="${esc(t('phTimeoutWorker'))}" oninput="updateClientTimeoutRow(${idx},'workerTimeoutMs',this.value)" />
+      <button class="btn danger small" type="button" onclick="removeClientTimeoutRow(${idx})">${esc(t('btnDelete'))}</button>
+    </div>`).join('');
+}
+
+function addClientTimeoutRow() {
+  draftClientTimeouts.push({ client: '', runCmdTimeoutMs: '', workerTimeoutMs: '' });
+  const details = document.getElementById('clientTimeoutsDetails');
+  if (details) details.open = true;
+  renderClientTimeoutRows();
+  setDirtyHint('settingsDirtyHint', true);
+}
+
+function removeClientTimeoutRow(idx) {
+  draftClientTimeouts.splice(idx, 1);
+  renderClientTimeoutRows();
+  setDirtyHint('settingsDirtyHint', true);
+}
+
+function updateClientTimeoutRow(idx, field, val) {
+  if (!draftClientTimeouts[idx]) return;
+  draftClientTimeouts[idx][field] = val;
+  setDirtyHint('settingsDirtyHint', true);
+}
+
+function collectClientTimeoutOverrides() {
+  const out = {};
+  for (const row of draftClientTimeouts) {
+    const key = String(row.client || '').trim();
+    if (!key) continue;
+    const runRaw = String(row.runCmdTimeoutMs ?? '').trim();
+    const wrkRaw = String(row.workerTimeoutMs ?? '').trim();
+    const runVal = runRaw === '' ? null : Number(runRaw);
+    const wrkVal = wrkRaw === '' ? null : Number(wrkRaw);
+    if ((runVal === null || !Number.isFinite(runVal)) && (wrkVal === null || !Number.isFinite(wrkVal))) continue;
+    out[key] = {
+      runCmdTimeoutMs: runVal !== null && Number.isFinite(runVal) ? Math.round(runVal) : null,
+      workerTimeoutMs: wrkVal !== null && Number.isFinite(wrkVal) ? Math.round(wrkVal) : null,
+    };
+  }
+  return out;
+}
+
+function collectGeneralPatch() {
+  const dirs = document.getElementById('optProtectedDirs').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  const ruleFiles = document.getElementById('optGlobalRuleFiles').value.split(',').map(x => x.trim()).filter(Boolean);
+  const ugEl = document.getElementById('optUserGuardMs');
+  const awEl = document.getElementById('optApprovalSyncWaitMs');
+  return {
+    highRiskConfirmEnabled: document.getElementById('optHighRisk').checked,
+    doubleEscStopEnabled: document.getElementById('optDoubleEsc').checked,
+    edgeGlowEnabled: document.getElementById('optEdgeGlow').checked,
+    coachOverlayEnabled: document.getElementById('optCoachOverlay').checked,
+    defaultClickHoldMs: Number(document.getElementById('optHoldMs').value || 35),
+    screenshotFormat: document.getElementById('optScreenshotFormat')?.value || 'jpeg',
+    screenshotMaxWidth: Number(document.getElementById('optScreenshotMaxWidth')?.value ?? 960),
+    screenshotQuality: Number(document.getElementById('optScreenshotQuality')?.value || 75),
+    defaultRunCmdTimeoutMs: Number(document.getElementById('optRunCmdTimeout').value || 15000),
+    defaultWorkerTimeoutMs: Number(document.getElementById('optWorkerTimeout').value || 12000),
+    userGuardMs: Number(ugEl?.value ?? 0),
+    approvalSyncWaitMs: Number(awEl?.value ?? 15000),
+    clientTimeoutOverrides: collectClientTimeoutOverrides(),
+    workerBindings: {
+      idleTtlMinutes: Number(document.getElementById('optWorkerBindingIdleTtl')?.value || 45),
+      maxInputTokens: curSettings?.workerBindings?.maxInputTokens ?? 80000,
+      maxDispatches: curSettings?.workerBindings?.maxDispatches ?? 8
+    },
+    globalRuleFilenames: ruleFiles,
+    protectedDirectories: dirs,
+  };
+}
+
 function renderSettings() {
   if (!curSettings) return;
   document.getElementById('optHighRisk').checked = !!curSettings.highRiskConfirmEnabled;
@@ -1684,6 +1868,17 @@ function renderSettings() {
   if (sqEl) sqEl.value = curSettings.screenshotQuality ?? 75;
   document.getElementById('optRunCmdTimeout').value = curSettings.defaultRunCmdTimeoutMs ?? 15000;
   document.getElementById('optWorkerTimeout').value = curSettings.defaultWorkerTimeoutMs ?? 12000;
+  const ugEl = document.getElementById('optUserGuardMs');
+  if (ugEl) ugEl.value = curSettings.userGuardMs ?? 0;
+  const awEl = document.getElementById('optApprovalSyncWaitMs');
+  if (awEl) awEl.value = curSettings.approvalSyncWaitMs ?? 15000;
+  const cto = curSettings.clientTimeoutOverrides || {};
+  draftClientTimeouts = Object.entries(cto).map(([client, cfg]) => ({
+    client,
+    runCmdTimeoutMs: cfg?.runCmdTimeoutMs ?? '',
+    workerTimeoutMs: cfg?.workerTimeoutMs ?? '',
+  }));
+  renderClientTimeoutRows();
   const wbTtlEl = document.getElementById('optWorkerBindingIdleTtl');
   if (wbTtlEl) wbTtlEl.value = curSettings.workerBindings?.idleTtlMinutes ?? 45;
   document.getElementById('optGlobalRuleFiles').value = (curSettings.globalRuleFilenames || ['GEMINI.md', 'AGENTS.md']).join(', ');
@@ -1694,8 +1889,16 @@ function renderSettings() {
   if (twEl) twEl.value = (curSettings.trustedWorkspaceRoots || []).join('\n');
   const dlpEl = document.getElementById('optEgressDlpEnabled');
   if (dlpEl) dlpEl.checked = curSettings.egressDlpEnabled !== false;
+  const stripEl = document.getElementById('optStripSensitiveChildEnvVars');
+  if (stripEl) stripEl.checked = curSettings.stripSensitiveChildEnvVars !== false;
+  const probeEl = document.getElementById('optSessionProbeEnabled');
+  if (probeEl) probeEl.checked = !!curSettings.sessionProbeEnabled;
   const denyEl = document.getElementById('optSensitiveReadDenyPaths');
   if (denyEl) denyEl.value = (curSettings.sensitiveReadDenyPaths || []).join('\n');
+  const redEl = document.getElementById('optCustomRedactionKeywords');
+  if (redEl) redEl.value = (curSettings.customRedactionKeywords || []).join('\n');
+  const privEl = document.getElementById('optPrivacyWindowBlocklist');
+  if (privEl) privEl.value = (curSettings.privacyWindowBlocklist || []).join('\n');
 
   const notif = curSettings.notifications || {};
   document.getElementById('optNotifyEnabled').checked = notif.enabled !== false;
@@ -1723,28 +1926,21 @@ async function togglePause() { await quickPatch({ paused: !(curSettings?.paused)
 
 async function saveSettings() {
   try {
-    const dirs = document.getElementById('optProtectedDirs').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
-    const ruleFiles = document.getElementById('optGlobalRuleFiles').value.split(',').map(x => x.trim()).filter(Boolean);
     await quickPatch({
-      highRiskConfirmEnabled: document.getElementById('optHighRisk').checked,
-      doubleEscStopEnabled: document.getElementById('optDoubleEsc').checked,
-      edgeGlowEnabled: document.getElementById('optEdgeGlow').checked,
-      coachOverlayEnabled: document.getElementById('optCoachOverlay').checked,
-      defaultClickHoldMs: Number(document.getElementById('optHoldMs').value || 35),
-      screenshotFormat: document.getElementById('optScreenshotFormat')?.value || 'jpeg',
-      screenshotMaxWidth: Number(document.getElementById('optScreenshotMaxWidth')?.value ?? 960),
-      screenshotQuality: Number(document.getElementById('optScreenshotQuality')?.value || 75),
-      defaultRunCmdTimeoutMs: Number(document.getElementById('optRunCmdTimeout').value || 15000),
-      defaultWorkerTimeoutMs: Number(document.getElementById('optWorkerTimeout').value || 12000),
-      workerBindings: {
-        idleTtlMinutes: Number(document.getElementById('optWorkerBindingIdleTtl')?.value || 45),
-        maxInputTokens: curSettings?.workerBindings?.maxInputTokens ?? 80000,
-        maxDispatches: curSettings?.workerBindings?.maxDispatches ?? 8
-      },
-      globalRuleFilenames: ruleFiles,
-      protectedDirectories: dirs,
+      ...collectGeneralPatch(),
       notifications: collectNotifications()
     });
+  } catch (e) { toast('校验失败: ' + e.message); }
+}
+
+async function saveAllDirtySettings() {
+  try {
+    let patch = {};
+    if (settingsDirty.general) patch = { ...patch, ...collectGeneralPatch() };
+    if (settingsDirty.security) patch = { ...patch, ...collectSecurityPatch() };
+    if (settingsDirty.notify) patch = { ...patch, notifications: collectNotifications() };
+    if (!Object.keys(patch).length) return;
+    await quickPatch(patch);
   } catch (e) { toast('校验失败: ' + e.message); }
 }
 
@@ -1772,7 +1968,7 @@ function renderIcons() {
   if (cnt) cnt.textContent = String(curIcons.length);
   if (!grid) return;
   if (!curIcons.length) {
-    grid.innerHTML = `<div class="muted">${esc(t('noIcons'))}</div>`;
+    grid.innerHTML = emptyStateHtml(t('noIcons'));
     return;
   }
   grid.innerHTML = curIcons.map(item => {
@@ -1926,7 +2122,8 @@ function renderLogs(data, force = false) {
   const tbody = document.querySelector('#logsAuditTable tbody');
   if (!tbody) return;
   if (!items.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('noLogs'))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6">${emptyStateHtml(t('noLogs'))}</td></tr>`;
+    requestAnimationFrame(syncScrollHints);
     return;
   }
   tbody.innerHTML = items.map(it => {
@@ -2048,7 +2245,8 @@ function renderJobs(force = false) {
   const tbody = document.getElementById('jobsBody');
   if (!tbody) return;
   if (!curJobsList.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('noJobs'))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6">${emptyStateHtml(t('noJobs'))}</td></tr>`;
+    requestAnimationFrame(syncScrollHints);
     return;
   }
   tbody.innerHTML = curJobsList.map(j => {
@@ -2062,17 +2260,18 @@ function renderJobs(force = false) {
       ? `<button class="btn small" type="button" onclick="copyJobId('${esc(j.jobId)}')" title="${esc(t('btnCopyJobId'))}">${esc(t('btnCopy'))}</button>`
       : '';
     return `<tr>
-      <td class="mono"><div class="job-id-cell"><code>${esc(j.jobId)}</code>${copyBtn}</div>${bindInline}</td>
-      <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.label || '')}">${esc(j.label || '-')}</td>
-      <td><span class="badge ${jobStatusClass(st)}">${esc(jobStatusText(st))}</span></td>
-      <td class="mono" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.cwd || '')}">${esc(j.cwd || '-')}</td>
-      <td class="mono">${esc(started)}</td>
-      <td><div class="actions" style="flex-wrap:nowrap">
+      <td data-label="${esc(t('thJobId'))}" class="mono"><div class="job-id-cell"><code>${esc(j.jobId)}</code>${copyBtn}</div>${bindInline}</td>
+      <td data-label="${esc(t('thJobCmd'))}" class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.label || '')}">${esc(j.label || '-')}</td>
+      <td data-label="${esc(t('thStatus'))}"><span class="badge ${jobStatusClass(st)}">${esc(jobStatusText(st))}</span></td>
+      <td data-label="${esc(t('thJobCwd'))}" class="mono" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(j.cwd || '')}">${esc(j.cwd || '-')}</td>
+      <td data-label="${esc(t('thTime'))}" class="mono">${esc(started)}</td>
+      <td data-label="${esc(t('thActions'))}"><div class="actions" style="flex-wrap:nowrap">
         <button class="btn small" type="button" onclick="loadJobDetail('${esc(j.jobId)}', true)">${esc(t('btnView'))}</button>
         ${killBtn}
       </div></td>
     </tr>`;
   }).join('');
+  requestAnimationFrame(syncScrollHints);
 }
 
 async function loadJobDetail(jobId, force = false) {
@@ -2155,20 +2354,22 @@ function renderSpawnedProcs(force = false) {
   const tbody = document.getElementById('procsBody');
   if (!tbody) return;
   if (!curProcsList.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(t('noProcs'))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6">${emptyStateHtml(t('noProcs'))}</td></tr>`;
+    requestAnimationFrame(syncScrollHints);
     return;
   }
   tbody.innerHTML = curProcsList.map(p => {
     const started = p.startedAt ? String(p.startedAt).replace('T', ' ').slice(0, 19) : '-';
     return `<tr>
-      <td class="mono">${esc(p.pid)}</td>
-      <td class="mono">${esc(p.name || '-')}</td>
-      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(p.windowTitle || '')}">${esc(p.windowTitle || '-')}</td>
-      <td class="mono">${esc(p.memoryMb)} MB</td>
-      <td class="mono">${esc(started)}</td>
-      <td><button class="btn small danger" type="button" onclick="killSpawnedProc(${Number(p.pid)})">${esc(t('btnEndProc'))}</button></td>
+      <td data-label="PID" class="mono">${esc(p.pid)}</td>
+      <td data-label="${esc(t('thProcName'))}" class="mono">${esc(p.name || '-')}</td>
+      <td data-label="${esc(t('thProcTitle'))}" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(p.windowTitle || '')}">${esc(p.windowTitle || '-')}</td>
+      <td data-label="${esc(t('thProcMem'))}" class="mono">${esc(p.memoryMb)} MB</td>
+      <td data-label="${esc(t('thProcStarted'))}" class="mono">${esc(started)}</td>
+      <td data-label="${esc(t('thActions'))}"><button class="btn small danger" type="button" onclick="killSpawnedProc(${Number(p.pid)})">${esc(t('btnEndProc'))}</button></td>
     </tr>`;
   }).join('');
+  requestAnimationFrame(syncScrollHints);
 }
 
 async function killSpawnedProc(pid) {
@@ -2256,5 +2457,6 @@ applyTheme(curTheme, false);
 applyI18n();
 applyActiveTabUi(curTab);
 bindSettingsDirtyListeners();
+bindScrollHints();
 refreshAll();
 startPolling();

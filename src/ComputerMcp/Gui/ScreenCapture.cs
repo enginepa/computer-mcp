@@ -8,6 +8,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using ComputerMcp.Core;
 using static ComputerMcp.Gui.Win32Native;
 
 namespace ComputerMcp.Gui;
@@ -163,6 +164,28 @@ public static class ScreenCapture
             throw new ArgumentException($"无效的截屏区域: {bounds.Width}x{bounds.Height}");
         }
 
+        IReadOnlyList<string> privacyBlocklist = RuntimeSettings.Current.PrivacyWindowBlocklist;
+        if (privacyBlocklist.Count > 0 && windowHandle.HasValue && windowHandle.Value != 0)
+        {
+            string winTitle = string.Empty;
+            string winProc = string.Empty;
+            try
+            {
+                winTitle = WindowTools.GetWindowTitle(windowHandle.Value);
+                winProc = WindowTools.GetWindowElevationInfo(windowHandle.Value).ProcessName;
+            }
+            catch { }
+
+            if (PrivacyWindowGuard.Matches(winTitle, winProc, privacyBlocklist, out string? matchedRule))
+            {
+                throw new SnapshotException(
+                    SnapshotErrorCodes.PrivacyBlocked,
+                    $"{SnapshotErrorCodes.PrivacyBlocked}: 目标窗口命中隐私屏蔽规则 '{matchedRule}'，已拒绝截屏。",
+                    windowHandle,
+                    winProc);
+            }
+        }
+
         NativeInput.GetCursorPos(out var cursorPt);
 
         string captureSource = "desktop_copy";
@@ -186,6 +209,11 @@ public static class ScreenCapture
                         SnapshotErrorCodes.DesktopUnavailable,
                         $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集屏幕画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
                         windowHandle);
+                }
+
+                if (privacyBlocklist.Count > 0)
+                {
+                    MaskPrivacyWindows(g, bounds, privacyBlocklist);
                 }
             }
 
@@ -413,6 +441,54 @@ public static class ScreenCapture
             // Transient invalid handle during rapid window creation / foreground transition: retry once after 50ms.
             Thread.Sleep(50);
             g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+    }
+
+    private static void MaskPrivacyWindows(Graphics g, Rectangle bounds, IReadOnlyList<string> blocklist)
+    {
+        List<WindowTools.WindowItem> windows;
+        try
+        {
+            windows = WindowTools.ListWindows(includeEmptyTitle: true, includeMinimized: false);
+        }
+        catch
+        {
+            return;
+        }
+
+        using var maskBrush = new SolidBrush(Color.FromArgb(0xFF, 0x11, 0x18, 0x27));
+        using var borderPen = new Pen(Color.FromArgb(0x99, 0x94, 0xA3, 0xB8), 1f);
+        using var textBrush = new SolidBrush(Color.FromArgb(0xFF, 0xE2, 0xE8, 0xF0));
+        using var font = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var sf = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+        };
+
+        foreach (WindowTools.WindowItem win in windows)
+        {
+            if (!PrivacyWindowGuard.Matches(win.Title, win.ProcessName, blocklist, out _))
+                continue;
+
+            var winRect = new Rectangle(win.X, win.Y, win.Width, win.Height);
+            Rectangle hit = Rectangle.Intersect(bounds, winRect);
+            if (hit.Width <= 0 || hit.Height <= 0)
+                continue;
+
+            var localRect = new Rectangle(hit.X - bounds.Left, hit.Y - bounds.Top, hit.Width, hit.Height);
+            g.FillRectangle(maskBrush, localRect);
+            g.DrawRectangle(
+                borderPen,
+                localRect.X,
+                localRect.Y,
+                Math.Max(0, localRect.Width - 1),
+                Math.Max(0, localRect.Height - 1));
+            if (localRect.Width >= 80 && localRect.Height >= 20)
+            {
+                g.DrawString("PRIVACY MASKED", font, textBrush, localRect, sf);
+            }
         }
     }
 

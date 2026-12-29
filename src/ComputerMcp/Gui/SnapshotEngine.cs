@@ -8,6 +8,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Automation;
+using ComputerMcp.Core;
 using static ComputerMcp.Gui.Win32Native;
 
 namespace ComputerMcp.Gui;
@@ -22,6 +23,7 @@ public static class SnapshotErrorCodes
     public const string ElevatedWindow = "ERR_ELEVATED_WINDOW";
     public const string UserControl = "ERR_USER_CONTROL";
     public const string UserAborted = "ERR_USER_ABORTED";
+    public const string PrivacyBlocked = "ERR_PRIVACY_BLOCKED";
 }
 
 public sealed class SnapshotException : Exception
@@ -280,6 +282,25 @@ public sealed class SnapshotEngine
         SnapshotOptions opts = (options ?? new SnapshotOptions()).Normalize();
         SnapshotSession? previous = LastSession;
         TargetWindowInfo target = _windowResolver.Resolve(opts);
+        string? procName = null;
+        IReadOnlyList<string> privacyBlocklist = RuntimeSettings.Current.PrivacyWindowBlocklist;
+        if (privacyBlocklist.Count > 0)
+        {
+            if (target.Hwnd != 0 && OperatingSystem.IsWindows())
+            {
+                try { procName = WindowTools.GetWindowElevationInfo(target.Hwnd).ProcessName; } catch { }
+            }
+
+            if (PrivacyWindowGuard.Matches(target.Title, procName, privacyBlocklist, out string? matchedRule))
+            {
+                throw new SnapshotException(
+                    SnapshotErrorCodes.PrivacyBlocked,
+                    $"{SnapshotErrorCodes.PrivacyBlocked}: 目标窗口命中隐私屏蔽规则 '{matchedRule}'，已拒绝采集。",
+                    target.Hwnd,
+                    procName);
+            }
+        }
+
         DateTime now = _utcNow();
         long startMs = _monotonicMs();
 
@@ -338,14 +359,15 @@ public sealed class SnapshotEngine
             return BuildUnchangedResult(previous);
         }
 
-        string? procName = null;
         string? winClass = null;
         if (target.Hwnd != 0 && OperatingSystem.IsWindows())
         {
             try
             {
-                var elev = WindowTools.GetWindowElevationInfo(target.Hwnd);
-                procName = elev.ProcessName;
+                if (procName is null)
+                {
+                    procName = WindowTools.GetWindowElevationInfo(target.Hwnd).ProcessName;
+                }
                 winClass = WindowTools.GetWindowClassName(target.Hwnd);
             }
             catch { }

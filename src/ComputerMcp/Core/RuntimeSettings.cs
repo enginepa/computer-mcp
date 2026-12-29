@@ -458,6 +458,8 @@ public sealed class RuntimeSettingsData
     public int ScreenshotMaxWidth { get; set; } = 960;
     public int DefaultRunCmdTimeoutMs { get; set; } = 15_000;
     public int DefaultWorkerTimeoutMs { get; set; } = 12_000;
+    public int UserGuardMs { get; set; } = 0;
+    public bool SessionProbeEnabled { get; set; } = false;
     public int ApprovalSyncWaitMs { get; set; } = ApprovalQueue.DefaultWaitTimeoutMs;
     public Dictionary<string, ClientTimeoutOverride> ClientTimeoutOverrides { get; set; } = CreateDefaultClientTimeoutOverrides();
     public List<string> GlobalRuleFilenames { get; set; } = ["GEMINI.md", "AGENTS.md"];
@@ -493,6 +495,8 @@ public sealed class RuntimeSettingsData
         ScreenshotMaxWidth = ScreenshotMaxWidth,
         DefaultRunCmdTimeoutMs = DefaultRunCmdTimeoutMs,
         DefaultWorkerTimeoutMs = DefaultWorkerTimeoutMs,
+        UserGuardMs = UserGuardMs,
+        SessionProbeEnabled = SessionProbeEnabled,
         ApprovalSyncWaitMs = ApprovalSyncWaitMs,
         ClientTimeoutOverrides = ClientTimeoutOverrides is null
             ? CreateDefaultClientTimeoutOverrides()
@@ -533,6 +537,8 @@ public sealed class RuntimeSettingsPatch
     public int? ScreenshotMaxWidth { get; set; }
     public int? DefaultRunCmdTimeoutMs { get; set; }
     public int? DefaultWorkerTimeoutMs { get; set; }
+    public int? UserGuardMs { get; set; }
+    public bool? SessionProbeEnabled { get; set; }
     public int? ApprovalSyncWaitMs { get; set; }
     public Dictionary<string, ClientTimeoutOverride>? ClientTimeoutOverrides { get; set; }
     public List<string>? GlobalRuleFilenames { get; set; }
@@ -687,6 +693,16 @@ public sealed class RuntimeSettings
     public int DefaultWorkerTimeoutMs
     {
         get { lock (_gate) return _data.DefaultWorkerTimeoutMs; }
+    }
+
+    public int UserGuardMs
+    {
+        get { lock (_gate) return _data.UserGuardMs; }
+    }
+
+    public bool SessionProbeEnabled
+    {
+        get { lock (_gate) return _data.SessionProbeEnabled; }
     }
 
     public int ApprovalSyncWaitMs
@@ -876,6 +892,16 @@ public sealed class RuntimeSettings
                 next.DefaultWorkerTimeoutMs = Math.Clamp(patch.DefaultWorkerTimeoutMs.Value, 1_000, 300_000);
             }
 
+            if (patch.UserGuardMs.HasValue)
+            {
+                next.UserGuardMs = Math.Clamp(patch.UserGuardMs.Value, 0, 30_000);
+            }
+
+            if (patch.SessionProbeEnabled.HasValue)
+            {
+                next.SessionProbeEnabled = patch.SessionProbeEnabled.Value;
+            }
+
             if (patch.ApprovalSyncWaitMs.HasValue)
             {
                 next.ApprovalSyncWaitMs = Math.Clamp(patch.ApprovalSyncWaitMs.Value, 0, 60_000);
@@ -1003,6 +1029,8 @@ public sealed class RuntimeSettings
             ScreenshotMaxWidth = data.ScreenshotMaxWidth <= 0 ? 0 : Math.Clamp(data.ScreenshotMaxWidth, 320, 3840),
             DefaultRunCmdTimeoutMs = data.DefaultRunCmdTimeoutMs <= 0 ? 15_000 : Math.Clamp(data.DefaultRunCmdTimeoutMs, 1_000, 300_000),
             DefaultWorkerTimeoutMs = data.DefaultWorkerTimeoutMs <= 0 ? 12_000 : Math.Clamp(data.DefaultWorkerTimeoutMs, 1_000, 300_000),
+            UserGuardMs = Math.Clamp(data.UserGuardMs, 0, 30_000),
+            SessionProbeEnabled = data.SessionProbeEnabled,
             ApprovalSyncWaitMs = data.ApprovalSyncWaitMs < 0 ? ApprovalQueue.DefaultWaitTimeoutMs : Math.Clamp(data.ApprovalSyncWaitMs, 0, 60_000),
             ClientTimeoutOverrides = data.ClientTimeoutOverrides is null
                 ? RuntimeSettingsData.CreateDefaultClientTimeoutOverrides()
