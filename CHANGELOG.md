@@ -5,6 +5,15 @@ All notable changes to `ComputerMcp` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Privacy Window Blocklist Enforcement (`PrivacyWindowGuard`, `SnapshotEngine`, `ScreenCapture`)**:
+  - Enforced `RuntimeSettings.PrivacyWindowBlocklist` with case-insensitive substring and `*` wildcard matching on both window titles and process names.
+  - `SnapshotEngine` and targeted `windowHandle` screenshots now throw `ERR_PRIVACY_BLOCKED` before UIA/OCR or pixel capture; desktop/region captures draw an opaque `PRIVACY MASKED` overlay over matching visible windows.
+- **Hot-Reloadable Guard, Probe & Security Settings in `/ui` (`RuntimeSettings`, `UserInputWatchdog`, `McpGatewayHost`, `Gateway/Ui/`)**:
+  - Promoted `UserGuardMs` (0–30,000 ms, default `0`, falling back to `COMPUTER_MCP_USER_GUARD_MS` when `0`) and `SessionProbeEnabled` (default `false`, OR-ed with `COMPUTER_MCP_SESSION_PROBE=1`) to hot-reloadable runtime settings.
+  - Exposed `UserGuardMs`, `ApprovalSyncWaitMs`, `ClientTimeoutOverrides` (collapsible key/value editor), `StripSensitiveChildEnvVars`, `CustomRedactionKeywords`, `PrivacyWindowBlocklist`, and `SessionProbeEnabled` in `/ui`.
+- **`/ui` Embedded Assets, Theme Toggle & Anti-Jitter Console (`SettingsUiPage`, `Gateway/Ui/`)**:
+  - Split `SettingsUiPage.cs` into embedded `index.html`, `app.css`, and `app.js` resources with `ETag` / `304 Not Modified` caching on `GET /ui`.
+  - Added dark/light theme toggle, `visibilitychange` polling pause, render-signature diff guard, sticky global approval banner, URL hash tab routing, log error/tool filters, one-click `jobId` copy, collapsible low-frequency settings cards, and a floating dirty-state save bar.
 - **Conditional Rules Indexing & Compaction-Resilient Pointer Keepalive (`WorkspaceRulesInjector`)**:
   - Indexed `.agents/rules/*.md` as compact `[rules-index]` on-demand paths instead of inflating full rule bodies, with a dedicated 3 KB index reserve (when budget >= 8 KB) and graceful per-line truncation.
   - Added lightweight `[rules-reminder]` pointer keepalive emitted after 20 calls or 15 minutes idle (configurable) when a long-lived `Mcp-Session-Id` produces no new rule deltas, keeping rule/skill paths visible after context compaction without resending full bodies.
@@ -15,6 +24,8 @@ All notable changes to `ComputerMcp` are documented in this file.
   - Replaced hardcoded `"1.7.1"` version strings across `Program`, `McpServer`, `GuiServer`, `McpGatewayHost`, `StdioUpstreamHost`, and `SettingsUiPage` with `AppVersion.Current` derived from assembly metadata (`1.8.1`).
 
 ### Fixed
+- **`/ui` Mobile Layout & Table Overflow (`Gateway/Ui/index.html`, `app.css`, `app.js`)**:
+  - Removed `html, body { overflow-x: clip }`, constrained grid/card containers with `min-width: 0; max-width: 100%`, wrapped wide tables in `.kv-table-scroll` with right-edge scroll fades, converted action tables (approvals, groups, jobs, processes) to stacked cards below `640px`, balanced the 5-card KPI grid on narrow screens, and un-stuck `header` below `720px` so the tab bar docks cleanly at the top.
 - **Job-ID-Based `agy` Worker Continuation (`WorkerTools`, `WorkerBindingStore`, `McpServer`, `ProcessJobManager`, `RuntimeSettings`, `SettingsUiPage`)**:
   - Replaced manual `binding` aliases on `dispatch_worker` with `fromJobId` (and snake_case alias `from_job_id`): every `agy` dispatch automatically persists `jobId -> conversationId` in `data/worker-bindings.json` (with 200-entry LRU auto-pruning and default `IdleTtlMinutes` raised from `10` to `45` minutes), switches `channel: "auto"` candidate order to `agy -> dsh -> opencode -> claude` when `fromJobId` is passed, holds in-flight concurrency leases until background exit (`ERR_WORKER_JOB_BUSY` if still running), and transparently falls back to a fresh session (`sessionStatus: "fresh_fallback"` + `fallbackReason`, including `unsupported_channel` for non-`agy` channels) when expired, missing, or when `workdir`/model changes.
   - Registered one-shot job finalizers (`RegisterJobFinalizer` / `WaitForFinalizerIfNeeded`) and persisted session summaries onto `ManagedJobStatusSnapshot.Binding` (`SetJobBindingSummary`).
