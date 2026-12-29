@@ -1,89 +1,258 @@
 # ComputerMcp
 
-**English** | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md)
 
-A unified Model Context Protocol runtime built on `.NET 11` (current version: `1.8.1`, resolved dynamically via `AppVersion`). On Windows (`net11.0-windows10.0.19041.0`), it packs coding and shell primitives, text-first GUI automation, a non-CDP browser extension bridge, and a single-port multi-path OAuth 2.1 gateway into one executable. On Linux, macOS, and rooted Android (`net11.0` headless), the same codebase runs the full `L1` CLI/file/search/worker runtime and gateway without Windows GUI dependencies; rooted Android builds automatically enable the `AndroidRootGuiBackend` (12 tools) when running as root.
+A .NET 11 Model Context Protocol (MCP) server and single-port OAuth 2.1 gateway for local CLI/file operations, desktop GUI automation, CLI worker delegation, and non-CDP browser control.
 
-## Why ComputerMcp?
+Current version: `1.8.1` · Runtime: `.NET 11` · License: `GPL-3.0-only`
 
-Most desktop agent setups glue together separate stateless wrappers: one server for shell commands, another for files, another for screenshots, another for browser automation, and an external reverse proxy for authentication. Each layer is blind to the others' state, safety boundaries, and token cost.
+---
 
-ComputerMcp treats the local workstation as one managed runtime. Execution, desktop perception, workspace rule injection, safety enforcement, observability, and remote routing share a single process and control plane so they coordinate instead of colliding.
+## Platform Matrix
 
-### Core Design
+| Platform | Target / Backend | Built-in Tools (no upstreams / with upstreams) | Status & Capabilities |
+| :--- | :--- | :---: | :--- |
+| Windows 10/11 (x64) | `net11.0-windows10.0.19041.0` (`windows-uia-ocr`) | 25 / 27 | **Supported.** Full L1 CLI/files/search/workers + L2–L4 GUI (UI Automation, WinRT OCR, grayscale icon matching, `PrintWindow` offscreen capture, `SendInput`, DWM edge glow, click-through coach overlay, system tray, StrategyCache v2) + single-port OAuth 2.1 gateway & `/ui` console. |
+| Linux / macOS | `net11.0` (`headless-null`) | 10 / 12 | **Supported (headless).** Full L1 tools + single-port OAuth 2.1 gateway & `/ui` console. GUI tools are omitted from `tools/list` and return JSON-RPC `-32000` if called directly; Windows-only StrategyCache and icon library APIs return `501` / `available: false`. |
+| Android Root (arm64-v8a) | `net11.0` (`linux-bionic-arm64`, `android-root-gui`) | 22 / 24 | **Experimental (Root module).** Magisk / KernelSU / APatch module (`packaging/android-module/`). Adds 12 Android GUI tools over `uiautomator`, `screencap`, `input`, `wm`, `dumpsys`, `am`, and `cmd clipboard`. Uses managed FIPS 180-4 SHA-256 (`SafeSha256`) and falls back to `/system/lib64/libsqlite.so` (`BionicSqliteResolver`). `take_screenshot` currently returns PNG only. |
+| Browser Bridge (Chrome / Edge) | `extensions/browser-bridge/` (Node.js ESM + MV3) | 15 (mounted on `/browser` or standalone STDIO) | **Optional extension.** Zero-dependency local WebSocket bridge (`127.0.0.1:18923`) without `chrome.debugger` / CDP. |
 
-- **Escalating Interaction Tiers**: Agents start with deterministic CLI and file tools in `L1`, step up to fused `UIAutomation + WinRT OCR` text snapshots with short element IDs and delta diffs in `L2`, and fall back to cropped physical-pixel screenshots or template matching in `L3–L4` only when semantic trees are absent.
-- **Single Control Plane**: Hot-reloaded runtime settings via the bilingual `/ui` console govern default shell, safety rules, protected directories, worker session limits, and completion notifications without restarts. Toggling `Paused` blocks new `L1` and GUI mutations and immediately terminates active background process trees.
-- **Consistent Safety & Observability**: `SafetyGuard` enforces command blocklists, symlink/junction-aware path protection, and session-scoped high-risk confirmation across file writes, `run_cmd`, and `verifyCmd` hooks. Every call flows through one secret-redacting JSONL `AuditLogger` with `10MB x 5` rotation and live token telemetry.
-- **Server-Owned Context Discipline**: `EnvironmentProbe` advertises the real host OS, shell, and CLI baseline at `initialize`. `WorkspaceRulesInjector` injects nearest-first, session-deduplicated rule bodies with reserved budgets for global rules and on-demand indexes, emits `.agents/rules/*.md` as `[rules-index]` pointers, and sends lightweight `[rules-reminder]` keepalives (every 20 calls or 15 min idle) so compacted long sessions retain rule/skill paths. `WorkerBindingStore` automatically persists every `agy` dispatch by `jobId` so follow-up calls can pass `fromJobId` to resume the same conversation (with in-flight busy gating, transparent fresh fallback on TTL expiry or mismatch, and a 45 min default idle TTL configurable in `/ui`).
-- **Built for a Shared Human Desktop**: GUI actions default to focusless background execution via UIA ControlPatterns, background `PostMessage` submission, and occluded per-window `PrintWindow` capture, avoiding foreground focus or cursor grabs whenever possible. Click-through `EdgeGlowOverlay` marks active physical input, and `UserInputWatchdog` can be enabled via `COMPUTER_MCP_USER_GUARD_MS` to abort immediately on human mouse or keyboard activity.
+---
 
-### Security Scope & Roadmap
+## Measured Schema Footprint
 
-- **Current Scope**: ComputerMcp provides **application-layer guardrails** against accidental damage and common misuse; it is not an OS or container isolation sandbox. High-risk operations route through out-of-band `/ui/approve` (15s configurable sync short-hold, fallback to deferred `jobId` with server-side auto-execution on approval, a deterministic `job_ctl` polling hard gate, horizontal mobile-friendly buttons, and tray balloon click-through straight to the approval URL), paired with Egress DLP (read/shell private-key blocking while permitting `ssh`/`scp`/`rsync -i`, per-group `AllowedReadRoots` enforced even when DLP is off, output redaction, child env stripping), single-admin PBKDF2 control-plane auth, and SQLite WAL persistence (`computermcp.db`).
-- **Release Channels & Roadmap**: Stable releases ship verified platforms (`win-x64`, `linux-x64`, `linux-arm64`); experimental targets (`android-module`, `linux-bionic-arm64`, `osx-*`) ship on `-beta`/`-rc` prerelease tags pending full hardware verification. Roadmap items include personal multi-device lightweight gateway aggregation (`v2.0`) and MCP `2026-07-28` `server/discover`. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+Captured with `dotnet run --project src/ComputerMcp -f <tfm> -- --probe` on .NET `11.0.1` (without external upstreams mounted):
 
-## Measured Token & Latency Baseline
+| Build Target | Tools | `tools/list` Payload | Estimated Tokens | Share of 200k Context |
+| :--- | :---: | :---: | :---: | :---: |
+| `net11.0-windows10.0.19041.0` (Windows full) | 25 | 14,633 bytes | 5,192 | 2.60% |
+| `net11.0` (Cross-platform headless L1) | 10 | 4,592 bytes | 1,615 | 0.81% |
 
-| Surface / Path | Measured Baseline | Comparison / Note |
-| :--- | :---: | :--- |
-| **`tools/list` (Windows L1–L4, 25 tools)** | **4,959 tokens** | Down 65% from 14,307 tokens pre-slimming (2.48% of a 200k context); 27 tools with gateway upstreams. |
-| **`tools/list` (Headless `net11.0`, 10 L1 tools)** | **1,619 tokens** | Verified on Linux / macOS / non-root Android via `--probe`; rooted Android adds 12 GUI tools (22 total, or 24 with upstreams). |
-| **L2 `get_screen_snapshot` (UIA + OCR text)** | **0 image tokens** | Short element IDs + `diffFromLast` deltas instead of repeated full-screen PNGs. |
-| **L1 `run_cmd` / Approval short-hold** | **15s sync → auto-bg** | Short commands finish in 1 turn; long jobs or pending approvals degrade cleanly to `jobId` without hitting 20s gateway timeouts. |
+Heaviest individual schemas on Windows: `run_steps` (717 tok), `get_screen_snapshot` (352 tok), `take_screenshot` (317 tok), `wait_for_ui` (285 tok), `find_icon` (273 tok), `annotate_screen` (271 tok), `dispatch_worker` (253 tok), `edit_file` (246 tok).
 
-## Capabilities
+Mounting external upstreams in gateway mode adds 2 bridge tools (`upstream_tools`, `upstream_call`). Endpoint groups (such as the default `/gui` group or custom `/<code>` profiles) expose only their enabled modules and tools, keeping per-client tool lists small.
 
-| Layer | Tools | Highlights |
-| :--- | :---: | :--- |
-| **L1 · CLI, Files & Workers** | 10 + 2 | Synchronous-first `run_cmd` with UTF-8 Git Bash default, auto-backgrounding, and interactive `job_ctl`; multi-encoding streaming `read_file` supporting >4 MB and 64-bit >2 GB files with NTFS share-retry; atomic multi-hunk `edit_file` with mismatch context hints and pre-mutation `verifyCmd`; `write_file`, `list_dir`, `fs_ops`; native `rg`/`fd` wrappers `grep_code` with batch `patterns[]` and `find_files` with `includeIgnored`; `dispatch_worker` plus gateway bridge tools `upstream_tools` and `upstream_call`. |
-| **L2–L4 · Windows GUI** | 15 | `get_screen_snapshot` with `UIAutomation + WinRT OCR` fusion, overlap deduplication, `rootWebAreaOnly`, and `diffFromLast`; `run_steps` 1–25 step batching with `wait_for_ui`; focusless-first `click_element` and `type_into_element`; `find_icon` multi-scale grayscale template matching; occluded per-window `PrintWindow` and region-first 1:1 `take_screenshot` with hot-reloadable format/width/quality defaults (`ScreenshotFormat`/`ScreenshotMaxWidth`/`ScreenshotQuality`), `captureSource`, and byte metadata; `list_windows`, `focus_window`, `annotate_screen`, and Win32 `SendInput` fallback. |
-| **Android Root GUI** | 12 | `AndroidRootGuiBackend` (experimental, auto-enabled as root on Android; requires `uiautomator`/`input`/`screencap`) exposes `get_screen_snapshot`, `click_element`, `type_into_element`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `type_text`, `key_press`, `take_screenshot` (PNG fallback when no native JPEG/resize encoder is bundled), `list_windows`, `focus_window` (`cmd package resolve-activity` + `am start` with `monkey` fallback for Android 17), and `run_steps`. `BionicSqliteResolver` binds Android's `/system/lib64/libsqlite.so`. Packaged as a Magisk / KernelSU / APatch module under `packaging/android-module/` with watchdog (`service.sh`), Action health check, and module WebUI. |
-| **Browser Bridge** | 15 | Manifest V3 extension and local stdio MCP server at `extensions/browser-bridge/server/index.mjs` (15 tools including `run_steps` for 1–25 sequential page actions with `stopOnError` and `includeSnapshotAfter`) with zero CDP or `chrome.debugger` usage, localhost token auth, AI tab-group isolation, optional read-only mode, repeated list clustering, anti-honeypot filtering, sensitive input redaction, and DOM diffing. |
-| **Unified Gateway** | `--gateway` | Built-in OAuth 2.1 with PKCE `S256`, bilingual zh/en `/authorize`, RFC 7591 DCR, RFC 9728 Protected Resource Metadata, CSRF protection, `Host` DNS-rebinding guard, brute-force lockout, and SHA-256 hashed persistent tokens. Hosts dynamic endpoint groups (`/computer`, `/gui`, and user-defined `/<slug>` profiles with per-group tool sets, safety toggles, read roots, and model pools) alongside isolated external `stdio` and `http` upstreams, `GET /metrics/tokens`, zero-dependency RFC 8291/8292 Web Push (`/ui/sw.js`, `/ui/manifest.webmanifest`, `/api/webpush/*`), caller-attributed completion and approval notifications, out-of-band `/ui/approve`, native Windows tray icon (clicking approval balloons opens the approval page directly), and the 5-tab loopback-protected bilingual `GET /ui` console. |
+---
 
 ## Quick Start
 
-### Windows One-Line Install (Prebuilt Release)
+### 1. Windows One-Line Installer (Gateway Mode)
 
 ```powershell
-# Interactive installer: choose Self-Contained (no .NET required) or Framework-Dependent,
-# and choose Standard User, Administrator (elevated), or Portable-only mode:
 irm https://raw.githubusercontent.com/enginepa/computer-mcp/main/scripts/install.ps1 | iex
 ```
 
-### Build from Source
+`scripts/install.ps1` downloads a verified release zip (`SHA256SUMS.txt` checked), preserves existing `gateway.json` and `data/`, creates `.env.local`, `start-gateway.ps1`, and `start-gateway.vbs`, and optionally registers a logon Scheduled Task (`ComputerMcpGateway`).
+
+Common non-interactive flags:
+
+```powershell
+.\scripts\install.ps1 `
+  -PackageType self-contained `
+  -Privilege user `
+  -InstallDir "$env:LOCALAPPDATA\ComputerMcp" `
+  -Port 8090 `
+  -Unattended
+```
+
+- `-PackageType`: `self-contained` (bundles .NET 11, default) or `framework-dependent` (requires .NET 11 Desktop Runtime + ASP.NET Core 11 Runtime, or .NET 11 SDK).
+- `-Privilege`: `user` (standard logon task, default), `admin` (elevated `Highest` task via UAC, needed to control elevated/UAC windows), or `portable` (no task created).
+
+### 2. Build & Run from Source
+
+Requires the **.NET 11 SDK**.
 
 ```bash
-# Build & test (Windows full L1–L4 + net11.0 headless)
+# Build all targets (Windows builds both net11.0-windows10.0.19041.0 and net11.0)
 dotnet build ComputerMcp.slnx -c Release
+
+# Build cross-platform headless target only (Linux / macOS / CI)
+dotnet build src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release
+
+# Run test suite (Windows)
 dotnet test ComputerMcp.slnx -c Release
 
-# Headless build & test on Linux / macOS
-dotnet build src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release
-dotnet test tests/ComputerMcp.Tests/ComputerMcp.Tests.csproj -f net11.0 -c Release
-
-# Self-contained publish for rooted Android (arm64 bionic, non-single-file)
-dotnet publish src/ComputerMcp/ComputerMcp.csproj -f net11.0 -c Release \
-  -r linux-bionic-arm64 --self-contained true -p:PublishSingleFile=false -o ./publish/android-arm64
-
-# Build a flashable Magisk / KernelSU / APatch module (experimental)
-./packaging/android-module/build-android-module.sh ./publish/android-arm64 ./dist/ComputerMcp-android-module-arm64.zip v1.8.1
-
-# Environment self-probe
+# Probe local environment, tool count, and schema token cost
 dotnet run --project src/ComputerMcp -f net11.0 -- --probe
+```
 
-# Run as stdio MCP server
-ComputerMcp --stdio
+### 3. Run Modes
 
-# Run as single-port unified-auth gateway
+**STDIO MCP Mode (local MCP clients)**
+
+```bash
+ComputerMcp
+```
+
+`stdout` is strictly reserved for JSON-RPC 2.0 messages. All diagnostics go to `stderr` or `COMPUTER_MCP_AUDIT_LOG`. The Windows tray icon is never created in STDIO or `--probe` mode.
+
+**Single-Port OAuth 2.1 Gateway Mode (remote & local HTTP clients)**
+
+Copy `gateway.example.json` to `gateway.json`, set `COMPUTER_MCP_GATEWAY_PASSWORD` (or `COMPUTER_MCP_STATIC_TOKEN`), and start:
+
+```bash
+export COMPUTER_MCP_GATEWAY_PASSWORD="replace-with-strong-password"
 ComputerMcp --gateway --config gateway.json
 ```
 
-> **Android Client Access Note**: On Android, some host apps launch stdio child processes as non-root (for example, UID 2000 `shell`), which cannot directly execute binaries stored under `/data/adb`. Prefer connecting via the HTTP Gateway (`http://127.0.0.1:8090/computer` with OAuth 2.1 or a Bearer token).
+Pass `--no-tray` (or set `COMPUTER_MCP_NO_TRAY=1`) on Windows to run without the system tray icon.
 
-See [`gateway.example.json`](gateway.example.json) for a sanitized gateway configuration template supporting `stdio` upstreams such as `extensions/browser-bridge/server/index.mjs` and `http` upstreams. Once running, open `http://127.0.0.1:8090/ui` to configure screenshot defaults, Web Push subscriptions, worker bindings, and copy ready-to-use **Gemini / Claude / Cursor** client snippets.
+Open `http://127.0.0.1:8090/ui` for the embedded control console (overview, quick-connect snippets for Gemini/Claude/Cursor, endpoint groups, worker model pools, StrategyCache v2, icon library, logs, background jobs/processes, approvals, and settings).
+
+### 4. Android Root Module Packaging (Experimental)
+
+Publish `src/ComputerMcp/ComputerMcp.csproj` as self-contained `linux-bionic-arm64`, then package a flashable Magisk / KernelSU / APatch ZIP:
+
+```bash
+./packaging/android-module/build-android-module.sh <publish_dir> <output_zip> [version_tag]
+```
+
+The packaging script strips glibc-linked `libe_sqlite3.so` so `BionicSqliteResolver` binds `/system/lib64/libsqlite.so` at runtime. Runtime data, `gateway.json`, `.env.local`, and logs live under `/data/adb/computer-mcp`, with a KernelSU/APatch `webroot` UI and `busybox flock` service watchdog.
+
+---
+
+## Tool Reference
+
+Every tool enforces strict parameter validation: unknown keys are rejected with Levenshtein `did you mean` hints (`ParameterMatcher`). Text responses are capped at 24,000 characters (`read_file` single-file text at 20,000; `run_cmd` stdout at 16,000 and stderr at 8,000) using head+tail truncation.
+
+### L1 — Shell, Files, Search & Workers (10 tools, all platforms)
+
+| Tool | Module | Key Parameters | Behavior & Limits |
+| :--- | :--- | :--- | :--- |
+| `run_cmd` | `shell` | `command` (req), `shell`, `cwd`, `timeoutMs` (15000), `background` (false), `confirmToken` | Enforces UTF-8 (`PYTHONUTF8=1`, `LANG=C.UTF-8`, `NO_COLOR=1`). Windows shells: `bash`/`cmd`/`direct`/`pwsh`; Unix shells: `bash`/`sh`/`zsh`/`direct`/`pwsh` (default `bash`). Commands exceeding `timeoutMs` (1000–300000 ms, capped by `ClientTimeoutOverrides`) transition to background and return a `jobId` instead of failing. |
+| `job_ctl` | `shell` | `action` (`list`/`status`/`read_output`/`send_input`/`kill`), `jobId`, `input`, `appendNewline` (true), `waitMs` (500), `tailLines` (80), `confirmToken` | Manages background jobs (`job-*`) and deferred high-risk approval jobs (`job-apr_*`) with per-session ownership checks. `list` returns up to 30 recent jobs. |
+| `read_file` | `file` | `path` or `paths[]`, `offset` (0; negative reads last N lines), `length` (400, 1–2000), `lineNumbers` (true) | Auto-detects UTF-8/BOM, UTF-16LE/BE, heuristic BOM-less UTF-16LE, and GBK/system code page. Streams files >4 MB. Returns `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` as native MCP image blocks. Records per-session SHA-256 for optimistic write locking. |
+| `write_file` | `file` | `path`, `content` (req), `append` (false) | Atomic UTF-8 (no BOM) temp-file write + retry move. Non-append mode verifies the session read hash and throws `CONFLICT` if modified externally since `read_file`. |
+| `edit_file` | `file` | `path` + (`oldText`/`newText` or `edits[]`), or `files[]`, `expectedOccurrences` (1), `verifyCmd` (`verify_cmd`), `cwd`, `confirmToken` | Pre-validates all files and hunks in memory under sorted per-file locks; zero disk writes on any mismatch (returns line numbers or 15-line closest context). Preserves original encoding and CRLF/LF. Optional `verifyCmd` runs with a 10s sync wait and returns `verifyJobId` if it moves to background. |
+| `list_dir` | `file` | `path` (req), `depth` (2, 1–6), `includeIgnored` (false), `maxEntries` (200, 20–1000) | Skips `.git`, `node_modules`, `bin`, `obj`, `.vs`, `__pycache__`, `.venv`, `dist`, `.next` by default and filters DLP-blocked entries. |
+| `grep_code` | `search` | `path` + (`pattern` or `patterns[]`), `glob`, `ignoreCase` (true), `maxResults` (100, 1–500), `contextLines` (0, 0–10) | Uses `rg` (`--null`, 15s timeout, `--max-count=50`), falling back to built-in regex scan. `patterns[]` runs up to 6 patterns in parallel sharing `maxResults`. Truncates single lines around the match to 320 chars and filters every hit through Egress DLP. |
+| `find_files` | `search` | `path` (req), `pattern`, `extension`, `maxResults` (150, 1–500), `includeIgnored` (false) | Uses `fd` (15s timeout), falling back to built-in directory walk (skips symlinks). |
+| `fs_ops` | `file` | `action` (`stat`/`mkdir`/`move`/`delete`), `path` (req), `destination`, `recursive` (false), `confirmToken` | `delete` with `recursive=true` requires high-risk confirmation/approval. Mutations resolve symlinks and NTFS junctions before path checks. |
+| `dispatch_worker` | `worker` | `workdir`, `taskSpec` (`task_spec`) (req), `allowedPaths` (`allowed_paths`), `verifyCmd` (`verify_cmd`), `tier`, `channel` (`auto`/`agy`/`dsh`/`opencode`/`claude`), `model`, `resumeSessionId`, `fromJobId` (`from_job_id`), `timeoutMs` (12000), `background` (false), `confirmToken` | Writes a temporary spec file with hard constraints (no `git commit`/`push`, no `.local/` or `.env` edits, path allowlist), routes across tiers/channels with 429 fallback, audits `git status` out-of-scope edits, and cleans up the temp spec. See **Worker Delegation & Session Reuse** below. |
+
+### Upstream Bridge (2 tools, exposed when at least one gateway upstream route is enabled)
+
+| Tool | Module | Key Parameters | Behavior |
+| :--- | :--- | :--- | :--- |
+| `upstream_tools` | `upstream` | `route`, `filter`, `includeSchema` | Omit `route` to list mounted upstream routes and states; pass `route` to query its `tools/list` (auto-includes schemas when matched count `<= 10`). |
+| `upstream_call` | `upstream` | `route`, `tool` (req), `arguments` | Forwards `tools/call` to the target `stdio` or `http` upstream and clamps oversized text blocks to 24,000 chars. |
+
+### L2–L4 — Windows Desktop GUI (15 tools, `gui` module)
+
+| Tool | Tier | Key Parameters | Behavior & Limits |
+| :--- | :---: | :--- | :--- |
+| `get_screen_snapshot` | L2 | `windowHandle`, `windowTitle`, `maxElements` (300), `maxOcrElements` (120), `maxDepth` (15), `timeoutMs` (2500), `ocrMode` (`auto`/`force`/`off`), `minUiaNodes` (8), `cacheMode` (`auto`/`skip_if_unchanged`/`force_refresh`), `diffMode` (`full`/`diff`), `diffFromLast`, `rootWebAreaOnly`, `skipIfUnchanged`, `forceRefresh`, `region` | Text-first snapshot (0 image tokens). L0 dHash (Hamming distance `<= 3`) or UIA digest short-circuit; L1 UIA tree; L2 WinRT OCR fusion (auto-inverts dark panels, 2x/3x upscaling, en-US complement merge). |
+| `click_element` | L2 | `elementId` (req), `snapshotId`, `button`, `doubleClick`, `holdMs` (35), `autoRefocus`, `preferBackground` (true), `force`, `verifyVisualChange`, `verifyDelayMs` (180), `verifyRadius` (64) | Background-first via UIA `InvokePattern` / `TogglePattern` / `SelectionItemPattern` / `ExpandCollapsePattern`; falls back to physical `SendInput` with StrategyCache v2 ranking and optional local patch visual diff. |
+| `type_into_element` | L2 | `elementId`, `text` (req), `snapshotId`, `mode` (`unicode`/`scancode`/`clipboard`), `settleMs` (60), `clearFirst`, `submit`, `autoRefocus`, `preferBackground` (true), `force` | Background-first via UIA `ValuePattern.SetValue` + `PostMessageW` `VK_RETURN` when `submit=true` and native HWND exists; falls back to click + typing. |
+| `list_windows` | L2 | `includeEmptyTitle` (false), `includeMinimized` (false), `titleContains` | Enumerates visible top-level windows, skipping `WS_EX_TOOLWINDOW` and minimized ghost rectangles. |
+| `focus_window` | L2 | `hwnd`, `titleContains` | Restores and activates a window by handle or title/process substring. |
+| `wait_for_ui` | L2 | `windowTitleContains`, `foregroundTitleContains`, `elementNameContains`, `elementRole`, `windowHandle`, `windowTitle`, `state` (`appeared`/`disappeared`), `visualStableMs` (0–10000), `regionChanged`, `region`, `timeoutMs` (8000, max 30000), `pollIntervalMs` | Polls UIA/window/dHash visual conditions. Supports double-Esc emergency abort. |
+| `annotate_screen` | L2 | `annotations[]` (max 20) or `elementId` or `clear=true`, `durationMs` (2500, 150–15000), `shape` (`box`/`circle`/`reticle`), `label`, `color` | Click-through non-activating `CoachOverlay`; yields automatically to exclusive D3D fullscreen apps. |
+| `run_steps` | L2 | `steps[]` (1–25), `expectedWindow`, `stopOnError` (true), `includeSnapshotAfter` (false), `snapshotOptions` | Executes sequential actions (`focus_window`, `click_element`, `click_target`, `type_into_element`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `type_text`, `key_press`, `wait_ms`, `wait_for_ui`) under `InputGuard`. Pre-validates all steps, checks `expectedWindow` drift, flashes reticles, supports double-Esc abort, and attaches `failureSnapshot` on error. |
+| `find_icon` | L3 | `iconName` or `templatePath`, `displayIndex`, `windowHandle`, `region`, `threshold` (0.68), `maxResults` (5), `scales[]`, `allowInverted` | Multi-scale grayscale template matching. 8 built-in icons (`win_start`, `close`, `maximize`, `minimize`, `search`, `chevron_down`, `chevron_up`, `menu`) plus custom PNGs uploaded via `/ui` or `/api/icons`. |
+| `take_screenshot` | L4 | `aroundElementId`, `snapshotId`, `padding` (80), `displayIndex`, `allMonitors`, `x`/`y`/`width`/`height`, `region`, `windowHandle`, `maxWidth`, `format` (`jpeg`/`png`), `quality` (75), `includeCursor` (true), `savePath` | Prefers `PrintWindow(PW_RENDERFULLCONTENT)` for `windowHandle` with a 16x16 blank-frame check and automatic `CopyFromScreen` fallback. Fullscreen defaults to `maxWidth=960` JPEG; `region` and `aroundElementId` capture at 1:1. |
+| `mouse_click` | L4 | `x`, `y` (req), `button`, `clicks` (1), `holdMs` (35), `verifyVisualChange`, `verifyDelayMs`, `verifyRadius`, `requireForegroundHwnd` | Physical pixel click across multi-monitor virtual desktop. |
+| `mouse_drag` | L4 | `startX`, `startY`, `endX`, `endY` (req), `button`, `steps` (12), `requireForegroundHwnd` | Interpolated mouse drag. |
+| `mouse_scroll` | L4 | `x`, `y`, `deltaY`, `deltaX`, `requireForegroundHwnd` | Mouse wheel scroll (`deltaY > 0` scrolls up). |
+| `type_text` | L4 | `text` (req), `mode` (`unicode`/`scancode`/`clipboard`), `pasteMode` (`typing`/`clipboard`/`auto`), `delayMs` (4), `settleMs` (60), `requireForegroundHwnd` | `pasteMode="auto"` switches to atomic clipboard paste for text over 80 chars while preserving/restoring existing text clipboard contents and avoiding clobbering non-text clipboard data. |
+| `key_press` | L4 | `key` or `keys[]`, `useScancode` (false), `requireForegroundHwnd` | Sends single keys or hotkeys (e.g. `ctrl+shift+p`); `InputGuard` tracks held keys for deterministic release on interruption or exit. |
+
+### Android Root GUI (12 tools, `AndroidRootGuiBackend`)
+
+Activated automatically on Linux hosts with `/system/bin/uiautomator` or `/system/bin/input` when running as `uid=0` (or `COMPUTER_MCP_ANDROID_GUI=1`, disabled via `COMPUTER_MCP_ANDROID_GUI=0`):
+
+`get_screen_snapshot` (`e1..eN`, `maxElements` 10–400), `click_element` (`holdMs >= 300` performs long-press swipe), `type_into_element` (ASCII via `input text`, Unicode via Android 12+ `cmd clipboard set-text` + paste keyevent or `ADB_INPUT_TEXT`), `mouse_click`, `mouse_drag`, `mouse_scroll`, `type_text`, `key_press`, `take_screenshot` (`screencap -p` PNG), `list_windows`, `focus_window` (`cmd package resolve-activity` + `am start`, fallback to `monkey`), `run_steps` (1–25 steps).
+
+### Non-CDP Browser Bridge (15 tools, `extensions/browser-bridge/`)
+
+Mounted as a `stdio` upstream in `gateway.json` (e.g. `/browser`) or run directly as an STDIO MCP server. Load `extensions/browser-bridge/extension/` as an unpacked MV3 extension in Chrome/Edge and enter the port (`18923` by default) and the 32-byte random token from `%LOCALAPPDATA%\ComputerMcp\browser-bridge\token.json` (or `~/.config/ComputerMcp/browser-bridge/token.json`).
+
+Tools: `browser_status`, `list_tabs`, `open_tab`, `navigate`, `switch_tab`, `close_tab`, `get_dom_snapshot` (Open Shadow DOM + same-origin iframe, `b1..bN` IDs, repeated-item clustering, incremental diff), `click` (`>>>` Shadow DOM selector support), `type` (auto-redacts password fields or `sensitive=true`), `select_option`, `press_key`, `scroll`, `wait_for` (`MutationObserver`), `get_text`, `run_steps` (1–25 steps).
+
+- Tabs opened by `open_tab` join a dedicated `ComputerMcp` tab group by default (`useAiTabGroup=true`), and `list_tabs` hides non-AI user tabs unless `includeAllTabs=true`.
+- Content commands accept `dialogPolicy` (`auto_accept` / `auto_dismiss` / `passthrough`) to prevent native `alert`/`confirm`/`prompt` modals from deadlocking a tab (returning structured `DIALOG_BLOCKED` on timeout).
+- WebSocket server binds `127.0.0.1` only, validates `Host` and extension `Origin` (`chrome-extension://`, `extension://`, `moz-extension://`), and the extension includes a built-in financial/password-manager domain denylist plus a read-only toggle.
+
+---
+
+## Core Subsystems
+
+### Gateway Routing, OAuth 2.1 & Auth Separation
+
+- **Data Plane vs. Control Plane Isolation**: MCP endpoints (`/{slug}`, `/{slug}/mcp`, `/state`, `/metrics/tokens`, and mounted upstreams) authenticate via OAuth 2.1 Bearer tokens or `COMPUTER_MCP_STATIC_TOKEN`. Control-plane endpoints (`/api/*`) **never** accept MCP Bearer tokens; they require a single-admin session cookie (`cmcp_admin_session`, `HttpOnly; SameSite=Strict`, 24h TTL, PBKDF2-SHA256 210,000 iterations) or direct loopback access when `requireLoginOnLoopback=false`. Initial admin setup (`POST /api/admin/auth/setup`) is restricted to direct loopback only.
+- **OAuth 2.1 + PKCE S256 + DCR**: Serves `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource` (and subpath variants per RFC 9728), `POST /register` (max 50 clients, 10 req/min), bilingual `GET/POST /authorize` (CSRF cookie, 5-failure 5-minute lockout, 20 req/min), and `POST /token` (5m single-use auth code, 24h access token, 90d rotating refresh token with replay detection revoking the entire token family, 30 req/min).
+- **Dynamic Endpoint Groups**: Default groups are `/computer` (all modules) and `/gui` (`gui` only, workspace rules off). Create, edit, delete, or import/export custom `/{slug}` (and `/{slug}/mcp`) profiles in `/ui` or `/api/groups` without restart, each with its own `enabledModules`, `disabledTools`, `safetyGuardEnabled`, `injectWorkspaceRules`, `allowedModelPools`, and `allowedReadRoots`.
+- **Hardening**: Kestrel 2 MB body cap; `Host` header allowlist (loopback + `externalUrl` host) against DNS rebinding; unauthenticated `/health` returns `{"status":"ok"}` only; `StdioUpstreamHost` scrubs gateway secrets from child environments; `HttpUpstreamHost` blocks redirects, caps raw responses at 4 MB, and blocks cloud metadata SSRF targets (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`).
+
+### Storage, Audit, Notifications & Web Push
+
+- **SQLite WAL (`data/computermcp.db`)**: 13 tables (`schema_migrations`, `app_meta`, `token_usage`, `oauth_clients`, `oauth_tokens`, `oauth_used_refresh_tokens`, `oauth_auth_codes`, `strategy_profiles`, `audit_events`, `approval_queue`, `admin_account`, `admin_sessions`, `web_push_subscriptions`) with `WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, and automatic one-time migration of legacy JSON/JSONL state files.
+- **Structured Audit Logging (`AuditLogger`)**: Paired `start` and `done`/`error` JSONL records with secret redaction, base64 stripping, 320-char argument truncation, `edits` summarization, and `10 MB x 5` rotation, mirrored to SQLite in gateway mode.
+- **Outbound Notifications & Web Push**: `JobNotifier` supports `toast`, `mcp` (upstream tool call), `webhook`, and `http` adapters (secrets referenced only via `CMCP_*` or `COMPUTER_MCP_NOTIFY_*` env vars), firing on long-running background job completion (`MinElapsedSec`, default 20s) and approval requests. `WebPushService` implements RFC 8291 (`aes128gcm`) and RFC 8292 (VAPID ES256) with zero external dependencies, backing the `/ui` PWA service worker (`/ui/sw.js`).
+
+### Workspace Rules Injection (`WorkspaceRulesInjector`)
+
+- Automatically injects workspace rules once per MCP session (16 KB total budget with reserved slices: up to 3 KB for on-demand `.agents/rules/*.md` and `.agents/skills/*/SKILL.md` indexes, up to 4 KB for global rules under `~/.gemini/` or `COMPUTER_MCP_GLOBAL_RULES`, and nearest-directory-first priority for project `AGENTS.md` / `GEMINI.md` up to 12 parent levels).
+- Deduplicates by `(mtime, length, sha256)` per session and skips echoing a rule file currently being read by `read_file`.
+- If `TrustedWorkspaceRoots` is configured, untrusted directories skip project rules and project skills completely.
+- Emits a compact 3–5 line path pointer reminder after 20 calls or 15 minutes idle so sessions remain grounded after cloud context compaction.
+
+### Worker Delegation & Session Reuse (`WorkerTools` / `WorkerBindingStore`)
+
+- Routes `dispatch_worker` across `agy`, `dsh`, `opencode`, and `claude` using configurable named model pools (default tiers: `coding`, `deep`, `free`) with per-channel disable flags, wildcard model blocklists, and automatic 429/rate-limit fallback.
+- Passing `fromJobId` reuses an existing `agy` conversation (`--resume <conversation_id>`) persisted in `data/worker-bindings.json` (max 200 entries, LRU pruned).
+- Auto-rotates to a fresh session (`fresh_fallback`) on directory/channel/model drift, idle TTL (`45 min`), input token budget (`80,000` tokens), or max dispatches (`8`), and retries once cleanly if `--resume` fails without modifying the working tree. Concurrent reuse of the same `fromJobId` is blocked via an exclusive in-flight lease (`ERR_WORKER_JOB_BUSY`). Channels other than `agy` fall back cleanly to a fresh stateless run (`unsupported_channel`).
+
+### GUI Ergonomics & Watchdog Behavior
+
+- **UserInputWatchdog**: **Disabled by default** (`COMPUTER_MCP_USER_GUARD_MS=0`) so mouse or keyboard movement does not interrupt AI execution. To opt in to automatic yielding when a human uses mouse/keyboard, set `COMPUTER_MCP_USER_GUARD_MS` (e.g. `1500`, max `30000`). When enabled, physical input calls within the guard window (outside the 180 ms agent echo window) throw `ERR_USER_CONTROL` unless `force=true` is passed (`click_element`, `type_into_element`, `click_target`).
+- **Double-Esc Emergency Stop**: `run_steps` and `wait_for_ui` poll `GetAsyncKeyState(VK_ESCAPE)` (hookless, 25 ms interval) when `DoubleEscStopEnabled=true`; two Esc taps within 800 ms abort immediately and release all held keys/buttons.
+- **DWM Edge Glow & Coach Overlay**: Follow the live Windows DWM accent color, remain click-through and non-activating, and automatically hide when `SHQueryUserNotificationState` reports exclusive D3D fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN`).
+- **Windows System Tray (`TrayIconHost`)**: 3-state icon (green idle / blue active / amber paused), one-click Pause/Kill-All-Active, toggle switches for EdgeGlow / CoachOverlay / High-Risk Gate, quick `/ui` and log-folder links, and clickable approval balloon notifications.
+
+---
+
+## Security Model & Boundaries
+
+> **Honest security boundary**: ComputerMcp provides **application-layer guardrails** against destructive commands, accidental secret exfiltration, and unapproved high-risk operations. It is **not** an OS-level, VM, or container isolation sandbox. Any shell command or worker CLI that passes validation executes with the OS privileges of the `ComputerMcp` process.
+
+Key guardrails enforced in code:
+
+- **Hard Command Denylist (`SafetyGuard`)**: Blocks disk/system formatting (`format`, `diskpart`, `mkfs`, `fdisk`, `bcdedit`, `cipher`, `takeown`, `sfc`), power control (`shutdown`, `reboot`, `poweroff`, `halt` — enforced even if a group disables `safetyGuardEnabled`), registry writes (`reg add`/`delete`), `git push --force`/`-f`/`--force-with-lease`, `git reset --hard`, `git clean -*f`, and root `rm -rf`.
+- **Out-of-Band Human Approval (`ApprovalQueue`)**: High-risk actions (`HKLM` registry access, Windows firewall changes, system service edits, scheduled task edits, and recursive `fs_ops` deletion) require human approval. In gateway mode, the server waits briefly (`ApprovalSyncWaitMs`, default 15s); if not decided yet, it returns `awaiting_approval` with a deferred `jobId` (`job-apr_*`) and HMAC-signed `/ui/approve/{id}?sig=...` mobile link (5-minute TTL, single-use, bound to session + cwd + tool + target). Once approved, `run_cmd`, `job_ctl:send_input`, and recursive `fs_ops:delete` execute automatically in the background; models cannot self-approve. In STDIO mode, falls back to a 60-second single-use `confirmToken`.
+- **Egress DLP (`EgressDlp`)**: Enabled by default (`EgressDlpEnabled=true`, `StripSensitiveChildEnvVars=true`). Blocks reads of `~/.ssh/` private keys (allowing `.pub`, `config`, `known_hosts`, `authorized_keys`), `.env` / `.env.*` (allowing `.env.example`/`.sample`/`.template`), `.pem`/`.key`/`.p12`/`.pfx`, Firefox/Chromium credential stores, and custom `SensitiveReadDenyPaths`; blocks shell commands dumping private keys while permitting `ssh`/`scp`/`sftp`/`rsync`/`git -i`/`IdentityFile=`; strips sensitive env vars from child processes; redacts private keys, AWS `AKIA*`, provider keys, Bearer tokens, and custom keywords from outputs. Groups can also enforce strict `AllowedReadRoots`.
+- **Write Path Protection**: Blocks writes to the Windows system directory and configured `ProtectedDirectories` / `COMPUTER_MCP_PROTECTED_PATHS` after resolving symlinks and NTFS junctions.
+- **Claude Code High-IL Hook**: `scripts/claude-pretool-guard.mjs` provides a local `PreToolUse` hook prompting for confirmation on high-risk `run_cmd` / `fs_ops` calls.
+
+---
+
+## Configuration & Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `COMPUTER_MCP_GATEWAY_CONFIG` | — | Path to `gateway.json` (overridden by `--config`) |
+| `COMPUTER_MCP_GATEWAY_PASSWORD` | — | OAuth 2.1 `/authorize` password (also accepts `MCP_PROXY_PASSWORD`) |
+| `COMPUTER_MCP_STATIC_TOKEN` | — | Optional static Bearer token for MCP data-plane requests |
+| `COMPUTER_MCP_LISTEN` | `127.0.0.1:8090` | Override `listen` address/port |
+| `COMPUTER_MCP_EXTERNAL_URL` | `http://127.0.0.1:8090` | Override public/tunnel `externalUrl` (used for OAuth metadata & approval links) |
+| `COMPUTER_MCP_DATA_DIR` | `data` | Directory for `computermcp.db`, `runtime-settings.json`, `worker-bindings.json` |
+| `COMPUTER_MCP_AUDIT_LOG` | — | Path to JSONL audit log (`10 MB x 5` rotation) |
+| `COMPUTER_MCP_NO_TRAY` | `0` | Set `1` to disable Windows tray icon in `--gateway` mode |
+| `COMPUTER_MCP_PROTECTED_PATHS` | — | Semicolon-separated extra read-only/protected write paths |
+| `COMPUTER_MCP_GLOBAL_RULES` | `~/.gemini/GEMINI.md` (+ `AGENTS.md`) | Explicit global rules file path |
+| `COMPUTER_MCP_BASH_PATH` | Auto-detected | Explicit `bash` executable path |
+| `COMPUTER_MCP_EDGE_GLOW` | `1` | Set `0` / `false` to disable DWM edge glow |
+| `COMPUTER_MCP_USER_GUARD_MS` | `0` (disabled) | Human mouse/keyboard yield window in ms (max `30000`) |
+| `COMPUTER_MCP_ANDROID_GUI` | Auto on Android root | Set `1` to force-enable or `0` to disable `AndroidRootGuiBackend` |
+| `COMPUTER_MCP_AGY_MODEL` | `gemini-helium-high` | Default model for `agy` worker channel |
+| `COMPUTER_MCP_OPENCODE_MODEL` | `opencode/deepseek-v4.1-flash-free` | Default model for `opencode` worker channel |
+| `COMPUTER_MCP_PROXY_URL` | `http://127.0.0.1:10808` | HTTP/HTTPS proxy passed to `opencode` worker |
+| `COMPUTER_MCP_TEMP_DIR` | System temp | Directory for temporary worker spec files |
+| `CMCP_*` / `COMPUTER_MCP_NOTIFY_*` | — | Only allowed env var prefixes for outbound notification auth headers |
+| `BROWSER_BRIDGE_PORT` | `18923` | Localhost WebSocket port for Browser Bridge |
+
+---
 
 ## License
 
-GPL-3.0-only
+Licensed under the [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE).
