@@ -11,16 +11,17 @@
   </style>
 </head>
 <body>
+  <!-- Auth Overlay -->
   <div id="authOverlay" class="auth-overlay hide" role="dialog" aria-modal="true" aria-labelledby="authTitle">
     <div class="auth-card">
       <div class="auth-brand">
         <span class="brand-mark" aria-hidden="true">
           <svg class="icon icon-md" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/></svg>
         </span>
-        <span>ComputerMcp</span>
+        <span class="auth-brand-name">ComputerMcp</span>
       </div>
-      <h2 id="authTitle" data-i18n="authTitleLogin">ComputerMcp 管理员登录</h2>
-      <div id="authSub" class="sub" data-i18n="authSubLogin">请输入管理员账号与密码以访问控制台</div>
+      <h2 id="authTitle" class="auth-title" data-i18n="authTitleLogin">管理员登录</h2>
+      <p id="authSub" class="auth-sub" data-i18n="authSubLogin">输入管理员账号和密码以访问控制台</p>
       <form id="authForm" class="auth-form" onsubmit="submitAuthForm(event)">
         <div class="field">
           <label for="authUser" data-i18n="lblUsername">用户名</label>
@@ -34,457 +35,329 @@
           <label for="authPassConfirm" data-i18n="lblPasswordConfirm">确认密码</label>
           <input id="authPassConfirm" type="password" autocomplete="new-password" placeholder="再次输入密码" data-i18n-placeholder="phPasswordConfirm" />
         </div>
-        <button id="authSubmitBtn" type="submit" class="btn primary" data-i18n="btnLogin">登录</button>
-        <button id="authSkipBtn" type="button" class="btn small hide" onclick="skipAuthOverlay()" data-i18n="btnSkipSetup">暂不设置，先进入控制台</button>
+        <button id="authSubmitBtn" type="submit" class="btn primary auth-submit" data-i18n="btnLogin">登录</button>
+        <button id="authSkipBtn" type="button" class="btn ghost auth-submit hide" onclick="skipAuthOverlay()" data-i18n="btnSkipSetup">暂不设置</button>
       </form>
       <div id="authErr" class="auth-err" role="alert"></div>
     </div>
   </div>
 
+  <!-- Application Shell -->
   <div id="appShell" class="app-shell">
-    <div id="sidebarBackdrop" class="sidebar-backdrop" onclick="closeMobileSidebar()" aria-hidden="true"></div>
+    <div id="railBackdrop" class="rail-backdrop" onclick="closeMobileRail()" aria-hidden="true"></div>
 
-    <aside id="appSidebar" class="sidebar" aria-label="Primary navigation">
-      <div class="sidebar-header">
-        <div class="sidebar-brand" title="ComputerMcp 控制台">
+    <!-- Grouped Left Navigation Rail (232px / 64px collapsed) -->
+    <aside id="appRail" class="rail" aria-label="Primary navigation">
+      <div class="rail-header">
+        <a class="rail-brand" href="#overview" onclick="event.preventDefault();switchTab('overview')" title="ComputerMcp 控制台">
           <span class="brand-mark" aria-hidden="true">
-            <svg class="icon icon-md" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/></svg>
+            <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/></svg>
           </span>
-          <span class="sidebar-brand-name">ComputerMcp</span>
-          <span id="hdrDot" class="brand-dot" aria-hidden="true"></span>
-        </div>
-        <button id="btnSidebarCollapse" type="button" class="sidebar-collapse-btn" onclick="toggleSidebarCollapse()" aria-label="Collapse sidebar" aria-expanded="true">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span class="rail-brand-name">ComputerMcp</span>
+          <span id="hdrDot" class="status-dot ok rail-live-dot" aria-hidden="true"></span>
+        </a>
+        <button id="btnRailCollapse" type="button" class="rail-icon-btn" onclick="toggleRailCollapse()" aria-label="Collapse sidebar" aria-expanded="true">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
-        <button id="btnSidebarClose" type="button" class="sidebar-close-btn" onclick="closeMobileSidebar()" aria-label="Close navigation">
+        <button id="btnRailClose" type="button" class="rail-close-btn" onclick="closeMobileRail()" aria-label="Close navigation">
           <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
         </button>
       </div>
 
-      <nav class="sidebar-nav" role="tablist" aria-label="Console sections">
-        <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview" onclick="switchTab('overview')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
-          <span class="nav-label" data-i18n="tabOverview">概览</span>
-          <span id="tabApprovalBadge" class="badge hide">0</span>
-        </button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="groups" onclick="switchTab('groups')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-          <span class="nav-label" data-i18n="tabGroups">分组</span>
-        </button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="models" onclick="switchTab('models')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3"/><path d="M15 1v3"/><path d="M9 20v3"/><path d="M15 20v3"/><path d="M20 9h3"/><path d="M20 14h3"/><path d="M1 9h3"/><path d="M1 14h3"/></svg>
-          <span class="nav-label" data-i18n="tabModels">模型</span>
-        </button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="strategy" onclick="switchTab('strategy')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
-          <span class="nav-label" data-i18n="tabStrategy">决策</span>
-        </button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="logs" onclick="switchTab('logs')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h6"/></svg>
-          <span class="nav-label" data-i18n="tabLogs">日志</span>
-        </button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="jobs" onclick="switchTab('jobs')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><polygon points="10,8.5 16,12 10,15.5"/></svg>
-          <span class="nav-label" data-i18n="tabJobs">任务</span>
-        </button>
-        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="settings" onclick="switchTab('settings')">
-          <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span class="nav-label" data-i18n="tabSettings">设置</span>
-        </button>
+      <nav class="rail-nav" role="tablist" aria-label="Console sections">
+        <div class="nav-group">
+          <div class="nav-group-label" data-i18n="navGroupMonitor">监控</div>
+          <button type="button" class="nav-item active" role="tab" aria-selected="true" data-tab="overview" onclick="switchTab('overview')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+            <span class="nav-label" data-i18n="tabOverview">概览</span>
+            <span id="tabApprovalBadge" class="count-pill warn hide">0</span>
+          </button>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="jobs" onclick="switchTab('jobs')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></svg>
+            <span class="nav-label" data-i18n="tabJobs">任务</span>
+            <span id="tabJobsBadge" class="count-pill hide">0</span>
+          </button>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="logs" onclick="switchTab('logs')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="16" y2="12"/><line x1="4" y1="18" x2="12" y2="18"/></svg>
+            <span class="nav-label" data-i18n="tabLogs">日志</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label" data-i18n="navGroupRouting">路由</div>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="groups" onclick="switchTab('groups')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h7"/><path d="M7.2 8.2L10.8 15.8"/><path d="M16.8 8.2L13.2 15.8"/></svg>
+            <span class="nav-label" data-i18n="tabGroups">分组</span>
+          </button>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="models" onclick="switchTab('models')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.5"/><line x1="9" y1="2" x2="9" y2="5"/><line x1="15" y1="2" x2="15" y2="5"/><line x1="9" y1="19" x2="9" y2="22"/><line x1="15" y1="19" x2="15" y2="22"/><line x1="19" y1="9" x2="22" y2="9"/><line x1="19" y1="15" x2="22" y2="15"/><line x1="2" y1="9" x2="5" y2="9"/><line x1="2" y1="15" x2="5" y2="15"/></svg>
+            <span class="nav-label" data-i18n="tabModels">模型</span>
+          </button>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="strategy" onclick="switchTab('strategy')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="7" x2="14" y2="7"/><line x1="18" y1="7" x2="20" y2="7"/><circle cx="16" cy="7" r="2"/><line x1="4" y1="17" x2="6" y2="17"/><line x1="10" y1="17" x2="20" y2="17"/><circle cx="8" cy="17" r="2"/></svg>
+            <span class="nav-label" data-i18n="tabStrategy">决策</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label" data-i18n="navGroupSystem">系统</div>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="settings" onclick="switchTab('settings')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="nav-label" data-i18n="tabSettings">设置</span>
+          </button>
+        </div>
       </nav>
 
-      <div class="sidebar-footer">
-        <div class="sidebar-meta">
-          <span id="hdrVersion" class="badge">v__CMCP_VERSION__</span>
-          <span id="hdrIl" class="badge">IL</span>
+      <div class="rail-footer">
+        <div class="rail-meta">
+          <span id="hdrVersion" class="mono-pill">v__CMCP_VERSION__</span>
+          <span id="hdrIl" class="mono-pill ok">IL</span>
+        </div>
+        <div class="rail-footer-actions">
+          <button id="btnLang" type="button" class="rail-foot-btn" onclick="toggleLang()" aria-label="Switch language">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18"/><path d="M12 3a14.5 14.5 0 0 1 0 18"/></svg>
+            <span class="btn-label">EN</span>
+          </button>
+          <button id="btnAdminAuth" type="button" class="rail-foot-btn accent hide" onclick="checkAdminAuth(true)" aria-label="Admin authentication">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/></svg>
+            <span class="btn-label" data-i18n="btnInitAdminShort">初始化账号</span>
+          </button>
+          <button id="btnLogout" type="button" class="rail-foot-btn hide" onclick="doLogout()" aria-label="Logout">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span class="btn-label" data-i18n="btnLogout">退出</span>
+          </button>
         </div>
       </div>
     </aside>
 
-    <div class="app-workspace">
+    <!-- Main Workspace Column -->
+    <div class="workspace">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btnMobileMenu" type="button" class="mobile-menu-btn" onclick="openMobileSidebar()" aria-label="Open navigation" aria-controls="appSidebar" aria-expanded="false">
-            <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg>
+          <button id="btnMobileMenu" type="button" class="mobile-menu-btn" onclick="openMobileRail()" aria-label="Open navigation" aria-controls="appRail" aria-expanded="false">
+            <svg class="icon icon-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
           </button>
           <h1 id="topbarTitle" class="topbar-title" data-i18n="tabOverview">概览</h1>
-          <span id="hdrState" class="badge ok" data-i18n="stateRunning">运行中</span>
+          <span id="hdrState" class="status-pill ok" data-i18n="stateRunning">运行中</span>
+          <span id="topbarSync" class="topbar-sync mono"></span>
         </div>
         <div class="topbar-actions">
-          <button id="btnLang" type="button" class="btn small" onclick="toggleLang()" aria-label="Switch language">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18"/><path d="M12 3a14.5 14.5 0 0 1 0 18"/></svg>
-            <span class="btn-label">EN</span>
-          </button>
-          <button id="btnAdminAuth" type="button" class="btn primary small hide" onclick="checkAdminAuth(true)" aria-label="Admin authentication">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/></svg>
-            <span class="btn-label" data-i18n="btnInitAdminShort">初始化管理员</span>
-          </button>
-          <button id="btnLogout" type="button" class="btn small hide" onclick="doLogout()" aria-label="Logout">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-            <span class="btn-label" data-i18n="btnLogout">退出登录</span>
-          </button>
           <button id="btnPause" type="button" class="btn warn small" onclick="togglePause()" aria-label="Pause or resume execution">
             <span id="btnPauseIcon" class="btn-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></span>
-            <span class="btn-label" data-i18n="btnPause">暂停执行</span>
+            <span class="btn-label" data-i18n="btnPause">暂停</span>
           </button>
-          <button id="btnRefresh" type="button" class="btn small" onclick="refreshAll()" aria-label="Refresh status">
+          <button id="btnRefresh" type="button" class="btn small icon-only-mobile" onclick="refreshAll()" aria-label="Refresh status">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
-            <span class="btn-label" data-i18n="btnRefresh">刷新状态</span>
+            <span class="btn-label" data-i18n="btnRefresh">刷新</span>
           </button>
         </div>
       </header>
 
-      <main class="app-main">
-        <!-- ==================== TAB 1: Overview ==================== -->
-        <div id="pane-overview" class="tab-pane active">
-          <section class="card approvals-card approvals-empty" id="approvalsCard">
-            <div id="approvalsEmptyBar" class="approvals-empty-bar">
-              <div class="approvals-empty-info">
+      <!-- Conditional Safety-Guard Strip -->
+      <div id="globalGuardStrip" class="guard-strip hide" role="status">
+        <div class="guard-strip-main">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span id="globalGuardStripText" data-i18n="safetyGuardStripText">安全护栏已关闭</span>
+          <span id="globalGuardStripPaths" class="guard-strip-paths mono"></span>
+        </div>
+        <button type="button" class="btn small danger" onclick="switchTab('groups')" data-i18n="btnInspectGroups">检查分组</button>
+      </div>
+
+      <main class="main-canvas">
+        <!-- ==================== VIEW 1: Overview (Bento Telemetry Cockpit) ==================== -->
+        <section id="pane-overview" class="view-pane active" role="tabpanel" aria-label="Overview">
+          <!-- Collapsible Priority Approval Interrupt Strip -->
+          <div id="approvalsCard" class="approval-strip is-empty">
+            <div id="approvalsEmptyBar" class="approval-idle-bar">
+              <div class="approval-idle-left">
                 <span class="status-dot ok" aria-hidden="true"></span>
-                <span class="approvals-empty-title" data-i18n="secApprovalsTitle">待审批</span>
-                <span class="approvals-empty-sep" aria-hidden="true">/</span>
-                <span class="approvals-empty-text" data-i18n="noPendingApprovals">暂无待审批</span>
+                <span class="approval-idle-text" data-i18n="approvalIdleText">当前无待审批请求 · 护栏运行正常</span>
               </div>
-              <button type="button" class="btn small ghost" onclick="loadApprovals()" aria-label="Refresh approvals">
+              <button type="button" class="btn ghost small" onclick="loadApprovals()" aria-label="Refresh approvals">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
                 <span data-i18n="btnRefresh">刷新</span>
               </button>
             </div>
-            <div id="approvalsActiveWrap" class="hide">
-              <div class="card-head">
-                <div>
-                  <h2>
-                    <span class="status-dot warn" aria-hidden="true"></span>
-                    <span data-i18n="secApprovalsTitle">待审批</span>
-                    <span id="approvalPendingCount" class="badge">0</span>
-                  </h2>
-                  <div class="sub" data-i18n="secApprovalsSub">高危操作确认队列，单次有效</div>
+            <div id="approvalsActiveWrap" class="approval-active-wrap hide">
+              <div class="approval-active-head">
+                <div class="approval-active-title">
+                  <span class="status-dot warn" aria-hidden="true"></span>
+                  <span data-i18n="secApprovalsTitle">待审批</span>
+                  <span id="approvalPendingCount" class="count-pill warn">0</span>
+                  <span class="approval-active-sub" data-i18n="secApprovalsSub">高危操作确认队列，单次有效</span>
                 </div>
-                <button type="button" class="btn small" onclick="loadApprovals()">
+                <button type="button" class="btn ghost small" onclick="loadApprovals()" aria-label="Refresh approvals">
                   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
                   <span data-i18n="btnRefresh">刷新</span>
                 </button>
               </div>
-              <div class="kv-table-scroll">
-                <table id="approvalsTable" class="data-table">
-                  <thead>
-                    <tr>
-                      <th data-i18n="thApprovalId">ID</th>
-                      <th data-i18n="thSource">来源</th>
-                      <th data-i18n="thRisk">风险标签</th>
-                      <th data-i18n="thTool">工具</th>
-                      <th data-i18n="thTarget">目标预览</th>
-                      <th data-i18n="thExpires">过期时间</th>
-                      <th data-i18n="thActions">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody><tr><td colspan="7" class="muted" data-i18n="noPendingApprovals">暂无待审批</td></tr></tbody>
-                </table>
+              <div id="approvalsList" class="approval-card-list"></div>
+            </div>
+          </div>
+
+          <!-- Unified 5-Metric Segmented Telemetry Strip -->
+          <div class="telemetry-strip" aria-label="Telemetry metrics">
+            <div class="metric-seg">
+              <div class="metric-label" data-i18n="kpiCalls">累计调用</div>
+              <div id="kpiCalls" class="metric-value mono">0</div>
+              <div class="metric-meta mono" id="kpiCallsMeta">-</div>
+            </div>
+            <div class="metric-seg">
+              <div class="metric-label" data-i18n="kpiErrors">错误数</div>
+              <div id="kpiErrors" class="metric-value mono">0</div>
+              <div class="metric-meta mono" id="kpiErrorsMeta">0%</div>
+            </div>
+            <div class="metric-seg">
+              <div class="metric-label" data-i18n="kpiTotalTok">估算 Token</div>
+              <div id="kpiTotalTok" class="metric-value mono">0</div>
+              <div class="metric-meta mono" id="kpiTotalTokMeta">-</div>
+            </div>
+            <div class="metric-seg metric-hero">
+              <div class="metric-label-row">
+                <span class="metric-label" data-i18n="kpiSavedTok">省下图像 Token</span>
+                <span id="kpiSavedPct" class="metric-accent-pct mono">0%</span>
+              </div>
+              <div id="kpiSavedTok" class="metric-value mono is-accent">0</div>
+              <div class="savings-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="kpiSavedTrack">
+                <div class="savings-fill" id="kpiSavedBar" style="width: 0%"></div>
               </div>
             </div>
-          </section>
-
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secMetricsTitle">运行指标</h2>
-                <div class="sub" data-i18n="secMetricsSub">调用量与 Token 估算</div>
-              </div>
-              <span id="metricsUpdated" class="meta-stamp mono"></span>
+            <div class="metric-seg">
+              <div class="metric-label" data-i18n="kpiSchemaTok">Schema 开销</div>
+              <div id="kpiSchemaTok" class="metric-value mono">0</div>
+              <div class="metric-meta mono" id="kpiSchemaPct">0% of 200k</div>
             </div>
-            <div class="kpi-grid">
-              <div class="kpi">
-                <div class="label" data-i18n="kpiCalls">累计调用</div>
-                <div id="kpiCalls" class="val">0</div>
-              </div>
-              <div class="kpi">
-                <div class="label" data-i18n="kpiErrors">错误数</div>
-                <div id="kpiErrors" class="val">0</div>
-              </div>
-              <div class="kpi">
-                <div class="label" data-i18n="kpiTotalTok">估算 Token</div>
-                <div id="kpiTotalTok" class="val">0</div>
-              </div>
-              <div class="kpi">
-                <div class="label" data-i18n="kpiSavedTok">省下图像 Token</div>
-                <div id="kpiSavedTok" class="val ok">0</div>
-              </div>
-              <div class="kpi kpi-wide-mobile">
-                <div class="label" data-i18n="kpiSchemaTok">Schema 开销</div>
-                <div id="kpiSchemaTok" class="val">0</div>
-              </div>
-            </div>
-          </section>
+          </div>
 
-          <div class="grid-2">
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2 data-i18n="secActiveGroupsTitle">活跃端点分组</h2>
-                  <div class="sub" data-i18n="secActiveGroupsSub">点击复制地址</div>
+          <!-- 60/40 Asymmetric Workbench -->
+          <div class="overview-split">
+            <div class="overview-col-main">
+              <!-- Active Endpoints Interactive Rows -->
+              <div class="surface-panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title" data-i18n="secActiveGroupsTitle">端点分组</h2>
+                    <span id="ovRoutesCount" class="mono-meta">0</span>
+                  </div>
+                  <button type="button" class="btn ghost small" onclick="switchTab('groups')">
+                    <span data-i18n="btnManageGroups">管理分组</span>
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+                  </button>
                 </div>
-                <button type="button" class="btn small" onclick="switchTab('groups')" data-i18n="btnManageGroups">管理分组</button>
+                <div id="ovEndpointRows" class="endpoint-list"></div>
               </div>
-              <div class="kv-table-scroll">
-                <table id="ovGroupsTable" class="data-table">
-                  <thead>
-                    <tr>
-                      <th data-i18n="thPath">路径</th>
-                      <th data-i18n="thName">名称</th>
-                      <th data-i18n="thModules">模块</th>
-                      <th data-i18n="thStatus">状态</th>
-                      <th class="col-act" data-i18n="thActions">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
-              </div>
-            </section>
 
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2 data-i18n="secRoutesAndWorkers">上游与 Worker</h2>
-                  <div class="sub" data-i18n="secRoutesAndWorkersSub">已挂载路由与本机 CLI</div>
-                </div>
-                <button type="button" class="btn small" onclick="switchTab('models')" data-i18n="btnManageModels">管理模型</button>
-              </div>
-              <div class="card-stack">
-                <div class="subbox">
-                  <h3 data-i18n="subWorkerStatus">Worker CLI</h3>
-                  <div id="ovWorkerBadges" class="status-strip"><span class="muted">-</span></div>
-                </div>
-                <div class="subbox">
-                  <h3 data-i18n="subRoutes">路由状态</h3>
-                  <div class="kv-table-scroll">
-                    <table id="routesTable" class="data-table compact">
-                      <thead>
-                        <tr>
-                          <th data-i18n="thPath">路径</th>
-                          <th>ID</th>
-                          <th data-i18n="thMode">模式</th>
-                          <th data-i18n="thStatus">状态</th>
-                        </tr>
-                      </thead>
-                      <tbody></tbody>
-                    </table>
+              <!-- Terminal-Style Quick Connect -->
+              <div class="surface-panel" id="quickConnectCard">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title" data-i18n="secQuickConnectTitle">快速接入</h2>
+                    <span class="panel-hint mono" id="qcEndpointHint">/computer</span>
+                  </div>
+                  <div class="panel-head-actions">
+                    <div class="segmented" role="tablist" aria-label="MCP client">
+                      <button type="button" class="seg-btn active" id="qcBtnGemini" role="tab" aria-selected="true" onclick="setQuickConnectClient('gemini')">Gemini</button>
+                      <button type="button" class="seg-btn" id="qcBtnClaude" role="tab" aria-selected="false" onclick="setQuickConnectClient('claude')">Claude</button>
+                      <button type="button" class="seg-btn" id="qcBtnCursor" role="tab" aria-selected="false" onclick="setQuickConnectClient('cursor')">Cursor</button>
+                    </div>
+                    <button type="button" id="qcCopyBtn" class="btn small" onclick="copyQuickConnect()">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      <span class="btn-label" data-i18n="btnCopySnippet">复制</span>
+                    </button>
                   </div>
                 </div>
+                <div class="terminal-box">
+                  <div class="terminal-box-bar">
+                    <span class="terminal-prompt-label mono" id="qcFileLabel">~/.gemini/settings.json</span>
+                    <span class="terminal-lang mono" id="qcLangLabel">json</span>
+                  </div>
+                  <pre id="quickConnectCode" class="terminal-pre mono"></pre>
+                </div>
               </div>
-            </section>
+            </div>
+
+            <div class="overview-col-side">
+              <!-- Live Audit Timeline -->
+              <div class="surface-panel panel-fill">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title" data-i18n="secAuditTitle">近期调用</h2>
+                    <span id="auditSummaryBadges" class="audit-inline-stats"></span>
+                  </div>
+                  <div class="panel-head-actions">
+                    <button type="button" class="btn ghost small" onclick="switchTab('logs')" data-i18n="btnViewAll">全部</button>
+                  </div>
+                </div>
+                <div id="auditTimeline" class="audit-timeline"></div>
+              </div>
+
+              <!-- Worker CLI & Upstream Mini Strip -->
+              <div class="surface-panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title" data-i18n="secRoutesAndWorkers">上游与 Worker</h2>
+                  </div>
+                  <button type="button" class="btn ghost small" onclick="switchTab('models')" data-i18n="btnManageModels">模型</button>
+                </div>
+                <div id="ovWorkerStrip" class="ov-health-strip"></div>
+                <div id="ovUpstreamStrip" class="ov-upstream-strip"></div>
+              </div>
+            </div>
           </div>
 
-          <div class="grid-2">
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2>
-                    <span data-i18n="secAuditTitle">近期调用</span>
-                    <span id="auditSummaryBadges" class="inline-meta-group"></span>
-                  </h2>
-                  <div class="sub" data-i18n="secAuditSub">最近记录</div>
-                </div>
-                <button type="button" class="btn small" onclick="loadAuditRecent()" data-i18n="btnRefresh">刷新</button>
+          <!-- Compact Horizontal Bar Chart: Route Token Breakdown -->
+          <div class="surface-panel">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <h2 class="panel-title" data-i18n="subRouteTok">路由用量</h2>
+                <span class="panel-hint" data-i18n="secRouteTokSub">按路径统计 Token 分布与图像省流</span>
               </div>
-              <div class="kv-table-scroll table-scroll-md">
-                <table id="auditTable" class="data-table compact">
-                  <thead>
-                    <tr>
-                      <th data-i18n="thTime">时间</th>
-                      <th data-i18n="thTool">工具</th>
-                      <th data-i18n="thStatus">状态</th>
-                      <th data-i18n="thDetail">耗时 / 错误</th>
-                    </tr>
-                  </thead>
-                  <tbody><tr><td colspan="4" class="muted">-</td></tr></tbody>
-                </table>
-              </div>
-            </section>
-
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2 data-i18n="subRouteTok">路由用量</h2>
-                  <div class="sub" data-i18n="secRouteTokSub">按路径统计</div>
-                </div>
-              </div>
-              <div class="kv-table-scroll table-scroll-md">
-                <table id="routeTokTable" class="data-table compact">
-                  <thead>
-                    <tr>
-                      <th data-i18n="thRoute">路由</th>
-                      <th class="num" data-i18n="thCalls">调用</th>
-                      <th class="num" data-i18n="thIoTok">入 / 出 / 图像</th>
-                      <th class="num" data-i18n="thSaved">省流</th>
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
-              </div>
-            </section>
+              <span id="metricsUpdated" class="mono-meta"></span>
+            </div>
+            <div id="routeTokBars" class="route-bar-list"></div>
           </div>
+        </section>
 
-          <section class="card" id="quickConnectCard">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secQuickConnectTitle">首次接入引导（Gemini / Claude / Cursor）</h2>
-                <div class="sub" data-i18n="secQuickConnectSub">选择客户端复制对应 MCP 配置片段</div>
-              </div>
-              <div class="actions">
-                <div class="segmented" role="tablist" aria-label="MCP client">
-                  <button type="button" class="seg-btn active" id="qcBtnGemini" role="tab" aria-selected="true" onclick="setQuickConnectClient('gemini')">Gemini</button>
-                  <button type="button" class="seg-btn" id="qcBtnClaude" role="tab" aria-selected="false" onclick="setQuickConnectClient('claude')">Claude</button>
-                  <button type="button" class="seg-btn" id="qcBtnCursor" role="tab" aria-selected="false" onclick="setQuickConnectClient('cursor')">Cursor</button>
+        <!-- ==================== VIEW 2: Groups (Master-Detail Route Workbench) ==================== -->
+        <section id="pane-groups" class="view-pane" role="tabpanel" aria-label="Groups">
+          <div class="master-detail groups-md">
+            <!-- Left Route List -->
+            <div class="md-list-pane surface-panel">
+              <div class="md-list-head">
+                <div class="panel-title-wrap">
+                  <h2 class="panel-title" data-i18n="secGroupsTitle">端点分组</h2>
+                  <span id="groupsCount" class="mono-meta">0</span>
                 </div>
-                <button type="button" id="qcCopyBtn" class="btn small" onclick="copyQuickConnect()">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  <span class="btn-label" data-i18n="btnCopySnippet">复制配置</span>
-                </button>
-              </div>
-            </div>
-            <pre id="quickConnectCode" class="code-snippet"></pre>
-          </section>
-        </div>
-
-        <!-- ==================== TAB 2: Groups ==================== -->
-        <div id="pane-groups" class="tab-pane">
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secGroupsTitle">端点分组</h2>
-                <div class="sub" data-i18n="secGroupsSub">自定义 /&lt;slug&gt; 路径，保存即生效</div>
-              </div>
-              <div class="toolbar">
-                <button type="button" class="btn primary small" onclick="openNewGroupForm()">
+                <button type="button" class="btn primary small" onclick="openNewGroupPanel()">
                   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                  <span data-i18n="btnNewGroup">新建分组</span>
+                  <span data-i18n="btnNewGroup">新建</span>
                 </button>
-                <button type="button" class="btn small" onclick="exportGroupsJson()" data-i18n="btnExportGroups">导出分组</button>
-                <button type="button" class="btn small" onclick="toggleGroupsImportBox()" data-i18n="btnImportGroups">导入分组</button>
-                <button type="button" class="btn small" onclick="loadGroups()" data-i18n="btnRefresh">刷新</button>
+              </div>
+              <div id="groupsList" class="route-nav-list"></div>
+              <div class="md-list-foot">
+                <button type="button" class="btn ghost small" onclick="exportGroupsJson()" data-i18n="btnExportJson">导出</button>
+                <button type="button" class="btn ghost small" onclick="openGroupsImportPanel()" data-i18n="btnImportJson">导入</button>
+                <button type="button" class="btn ghost small" onclick="loadGroups()" aria-label="Refresh groups">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
+                </button>
               </div>
             </div>
 
-            <div id="newGroupBox" class="inline-drawer hide">
-              <div class="drawer-head">
-                <h3 data-i18n="hdrCreateGroup">创建新分组</h3>
-                <button type="button" class="btn icon-btn small ghost" onclick="closeNewGroupForm()" aria-label="Close">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
-                </button>
-              </div>
-              <div class="field-grid">
-                <div class="field">
-                  <label for="newGrpPath" data-i18n="lblGroupPath">路径</label>
-                  <input id="newGrpPath" type="text" placeholder="/code" data-i18n-placeholder="phGroupPath" />
-                </div>
-                <div class="field">
-                  <label for="newGrpName" data-i18n="lblGroupName">名称</label>
-                  <input id="newGrpName" type="text" placeholder="代码研发端" data-i18n-placeholder="phGroupName" />
-                </div>
-                <div class="field">
-                  <label for="newGrpPreset" data-i18n="lblGroupQuick">预设</label>
-                  <select id="newGrpPreset" onchange="applyNewGroupPreset()">
-                    <option value="full" data-i18n="presetFull">全部</option>
-                    <option value="code" data-i18n="presetCode">代码</option>
-                    <option value="gui" data-i18n="presetGui">GUI</option>
-                    <option value="readonly" data-i18n="presetReadonly">只读</option>
-                  </select>
-                </div>
-              </div>
-              <div class="drawer-actions">
-                <button type="button" class="btn primary small" onclick="createGroup()" data-i18n="btnCreateAndEdit">创建并编辑</button>
-                <button type="button" class="btn small" onclick="closeNewGroupForm()" data-i18n="btnCancel">取消</button>
-              </div>
+            <!-- Right Route Inspector -->
+            <div id="groupInspector" class="md-detail-pane surface-panel">
+              <div class="empty-state" data-i18n="noGroups">暂无端点分组</div>
             </div>
+          </div>
+        </section>
 
-            <div id="groupsImportBox" class="inline-drawer hide">
-              <div class="drawer-head">
-                <h3 data-i18n="hdrImportGroups">导入分组</h3>
-                <button type="button" class="btn icon-btn small ghost" onclick="toggleGroupsImportBox()" aria-label="Close">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
-                </button>
-              </div>
-              <textarea id="groupsImportText" placeholder='[{"path":"/code","name":"代码端","enabled":true,"enabledModules":["file","search","shell"]}]' data-i18n-placeholder="phGroupsImport"></textarea>
-              <div class="drawer-actions">
-                <label class="check-pill"><input id="groupsImportReplace" type="checkbox" /><span data-i18n="lblImportGroupsReplace">替换现有分组</span></label>
-                <div class="actions">
-                  <button type="button" class="btn primary small" onclick="importGroupsJson()" data-i18n="btnDoImport">导入</button>
-                  <button type="button" class="btn small" onclick="toggleGroupsImportBox()" data-i18n="btnCancel">取消</button>
-                </div>
-              </div>
-            </div>
-
-            <div id="groupsList" class="group-grid"></div>
-          </section>
-        </div>
-
-        <!-- ==================== TAB 3: Models ==================== -->
-        <div id="pane-models" class="tab-pane">
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secPoolsTitle">模型池</h2>
-                <div class="sub" data-i18n="secPoolsSub">默认含 coding / deep / free，按列表顺序回退</div>
-              </div>
-              <div class="toolbar">
-                <button type="button" class="btn small" onclick="openNewPoolForm()">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                  <span data-i18n="btnNewPool">新建模型池</span>
-                </button>
-                <button type="button" class="btn small" onclick="exportPoolsJson()" data-i18n="btnExportJson">导出 JSON</button>
-                <button type="button" class="btn small" onclick="togglePoolsImportBox()" data-i18n="btnImportJson">导入 JSON</button>
-                <button type="button" class="btn primary small" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存策略</button>
-              </div>
-            </div>
-
-            <div id="poolsImportBox" class="inline-drawer hide">
-              <div class="drawer-head">
-                <h3 data-i18n="hdrImportPools">导入模型池</h3>
-                <button type="button" class="btn icon-btn small ghost" onclick="togglePoolsImportBox()" aria-label="Close">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
-                </button>
-              </div>
-              <textarea id="poolsImportText" placeholder='[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]' data-i18n-placeholder="phPoolsImport"></textarea>
-              <div class="drawer-actions">
-                <label class="check-pill"><input id="poolsImportReplace" type="checkbox" /><span data-i18n="lblImportPoolsReplace">替换现有模型池</span></label>
-                <div class="actions">
-                  <button type="button" class="btn primary small" onclick="importPoolsJson()" data-i18n="btnDoImport">导入</button>
-                  <button type="button" class="btn small" onclick="togglePoolsImportBox()" data-i18n="btnCancel">取消</button>
-                </div>
-              </div>
-            </div>
-
-            <div id="newPoolBox" class="inline-drawer hide">
-              <div class="drawer-head">
-                <h3 data-i18n="btnNewPool">新建模型池</h3>
-                <button type="button" class="btn icon-btn small ghost" onclick="closeNewPoolForm()" aria-label="Close">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
-                </button>
-              </div>
-              <div class="field-grid">
-                <div class="field">
-                  <label for="newPoolName" data-i18n="lblPoolName">名称</label>
-                  <input id="newPoolName" type="text" placeholder="fast-review" data-i18n-placeholder="phPoolName" />
-                </div>
-                <div class="field span-2">
-                  <label for="newPoolDesc" data-i18n="lblPoolDesc">说明</label>
-                  <input id="newPoolDesc" type="text" placeholder="快速代码评审池" data-i18n-placeholder="phPoolDesc" />
-                </div>
-              </div>
-              <div class="drawer-actions">
-                <button type="button" class="btn primary small" onclick="createPool()" data-i18n="btnCreate">创建</button>
-                <button type="button" class="btn small" onclick="closeNewPoolForm()" data-i18n="btnCancel">取消</button>
-              </div>
-            </div>
-
-            <div id="poolsList" class="pool-grid"></div>
-          </section>
-
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secWorkersTitle">CLI 与模型</h2>
-                <div class="sub" data-i18n="secWorkersSub">通道开关、禁用规则与 429 跳过</div>
+        <!-- ==================== VIEW 3: Models (Channel Strip + Fallback Pipeline) ==================== -->
+        <section id="pane-models" class="view-pane" role="tabpanel" aria-label="Models">
+          <!-- Top Horizontal Worker Channel Health Strip -->
+          <div class="section-block">
+            <div class="section-head">
+              <div class="panel-title-wrap">
+                <h2 class="panel-title" data-i18n="secWorkerHealth">通道健康状态</h2>
+                <span id="workerLastRefresh" class="mono-meta"></span>
               </div>
               <div class="toolbar">
                 <button type="button" class="btn small" id="btnRefreshAllModels" onclick="refreshWorkerModels()">
@@ -494,508 +367,601 @@
                 <button type="button" class="btn primary small" onclick="saveWorkerPolicy()" data-i18n="btnSaveWorkerPolicy">保存策略</button>
               </div>
             </div>
+            <div id="workerHealthStrip" class="channel-strip"></div>
+          </div>
 
-            <div class="grid-2 section-gap">
-              <div class="subbox">
-                <h3 data-i18n="subUpstreamApps">上游路由</h3>
-                <div id="workerUpstreamRoutes" class="status-strip"><span class="muted">-</span></div>
-                <div id="workerLastRefresh" class="helper-text mono"></div>
-              </div>
-              <div class="subbox">
-                <h3 data-i18n="subGlobalPatterns">禁用模型通配符</h3>
-                <div class="inline-input-row">
-                  <input id="optGlobalDisabledPatterns" type="text" placeholder="*claude*, *carbon*" data-i18n-placeholder="phGlobalPatterns" oninput="onGlobalPatternsInput()" />
-                  <button type="button" class="btn primary small" onclick="saveWorkerPolicy()" data-i18n="btnSave">保存</button>
+          <!-- 2-Column Split: Fallback Pipelines (60%) / Policy & Catalog (40%) -->
+          <div class="models-split">
+            <div class="models-col-main">
+              <div class="surface-panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2 class="panel-title" data-i18n="secPoolsTitle">模型池</h2>
+                    <span class="panel-hint" data-i18n="secPoolsSub">按顺序回退执行</span>
+                  </div>
+                  <div class="panel-head-actions">
+                    <button type="button" class="btn small" onclick="openNewPoolForm()">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                      <span data-i18n="btnNewPool">新建池</span>
+                    </button>
+                    <button type="button" class="btn ghost small" onclick="exportPoolsJson()" data-i18n="btnExportJson">导出</button>
+                    <button type="button" class="btn ghost small" onclick="togglePoolsImportBox()" data-i18n="btnImportJson">导入</button>
+                  </div>
                 </div>
-                <div class="helper-text" data-i18n="globalPatternsHint">逗号分隔，可用 *，命中直接拦截</div>
+
+                <div id="newPoolBox" class="inline-panel hide">
+                  <div class="inline-panel-head">
+                    <span class="inline-panel-title" data-i18n="btnNewPool">新建模型池</span>
+                    <button type="button" class="btn ghost icon-btn small" onclick="closeNewPoolForm()" aria-label="Close">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
+                    </button>
+                  </div>
+                  <div class="field-grid-2">
+                    <div class="field">
+                      <label for="newPoolName" data-i18n="lblPoolName">名称</label>
+                      <input id="newPoolName" type="text" placeholder="fast-review" data-i18n-placeholder="phPoolName" />
+                    </div>
+                    <div class="field">
+                      <label for="newPoolDesc" data-i18n="lblPoolDesc">说明</label>
+                      <input id="newPoolDesc" type="text" placeholder="快速代码评审池" data-i18n-placeholder="phPoolDesc" />
+                    </div>
+                  </div>
+                  <div class="inline-panel-actions">
+                    <button type="button" class="btn primary small" onclick="createPool()" data-i18n="btnCreate">创建</button>
+                    <button type="button" class="btn ghost small" onclick="closeNewPoolForm()" data-i18n="btnCancel">取消</button>
+                  </div>
+                </div>
+
+                <div id="poolsImportBox" class="inline-panel hide">
+                  <div class="inline-panel-head">
+                    <span class="inline-panel-title" data-i18n="hdrImportPools">导入模型池</span>
+                    <button type="button" class="btn ghost icon-btn small" onclick="togglePoolsImportBox()" aria-label="Close">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
+                    </button>
+                  </div>
+                  <textarea id="poolsImportText" class="mono-textarea" placeholder='[{"name":"fast","description":"快速池","targets":[{"channel":"dsh"}]}]' data-i18n-placeholder="phPoolsImport"></textarea>
+                  <div class="inline-panel-actions spread">
+                    <label class="switch-inline"><input id="poolsImportReplace" type="checkbox" /><span class="switch-track"></span><span data-i18n="lblImportPoolsReplace">替换现有模型池</span></label>
+                    <div class="actions">
+                      <button type="button" class="btn primary small" onclick="importPoolsJson()" data-i18n="btnDoImport">导入</button>
+                      <button type="button" class="btn ghost small" onclick="togglePoolsImportBox()" data-i18n="btnCancel">取消</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="poolsList" class="pipeline-list"></div>
               </div>
             </div>
 
-            <div id="workerChannelsGrid" class="worker-grid"></div>
-          </section>
-        </div>
-
-        <!-- ==================== TAB 4: Strategy ==================== -->
-        <div id="pane-strategy" class="tab-pane">
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2><span data-i18n="secStratTitle">策略表</span> <span id="stratCount" class="badge">0</span></h2>
-                <div class="sub" data-i18n="secStratSub">按进程、窗口类与控件记录首选操作</div>
+            <div class="models-col-side">
+              <div class="surface-panel">
+                <div class="panel-head">
+                  <h2 class="panel-title" data-i18n="subGlobalPatterns">全局禁用规则</h2>
+                  <button type="button" class="btn primary small" onclick="saveWorkerPolicy()" data-i18n="btnSave">保存</button>
+                </div>
+                <div class="field">
+                  <input id="optGlobalDisabledPatterns" type="text" class="mono-input" placeholder="*claude*, *carbon*" data-i18n-placeholder="phGlobalPatterns" oninput="onGlobalPatternsInput()" />
+                  <div class="field-hint" data-i18n="globalPatternsHint">逗号分隔，可用 *，命中直接拦截</div>
+                </div>
+                <div class="sub-divider"></div>
+                <div class="kv-inline">
+                  <span class="kv-label" data-i18n="subUpstreamApps">上游路由</span>
+                  <div id="workerUpstreamRoutes" class="pill-row"><span class="muted">-</span></div>
+                </div>
               </div>
-              <div class="toolbar">
-                <input id="stratSearch" class="toolbar-search" type="text" placeholder="搜索进程 / 窗口类 / 控件..." data-i18n-placeholder="phStratSearch" oninput="renderStrategyTable()" />
-                <button type="button" class="btn small" onclick="loadStrategy()" data-i18n="btnRefresh">刷新</button>
-                <button type="button" class="btn small" onclick="exportStrategy()" data-i18n="btnExportJson">导出 JSON</button>
-                <button type="button" class="btn small" onclick="toggleImportBox()" data-i18n="btnImportJson">导入 JSON</button>
+
+              <div class="surface-panel">
+                <div class="panel-head">
+                  <h2 class="panel-title" data-i18n="secModelCatalog">模型目录</h2>
+                  <input id="catalogFilter" type="text" class="compact-search" placeholder="筛选模型..." data-i18n-placeholder="phCatalogFilter" oninput="renderModelCatalog()" />
+                </div>
+                <div id="modelCatalogList" class="catalog-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: Strategy (Precision Hairline Data Grid) ==================== -->
+        <section id="pane-strategy" class="view-pane" role="tabpanel" aria-label="Strategy">
+          <div class="surface-panel flush">
+            <div class="grid-toolbar">
+              <div class="grid-toolbar-left">
+                <span class="mono-stat" id="stratSummaryProfiles">0 profiles</span>
+                <span class="mono-stat" id="stratSummaryPinned">0 pinned</span>
+                <span id="stratCount" class="sr-only">0</span>
+              </div>
+              <div class="grid-toolbar-right">
+                <input id="stratSearch" type="text" class="compact-search" placeholder="搜索进程 / 窗口类 / 控件..." data-i18n-placeholder="phStratSearch" oninput="renderStrategyTable()" />
+                <button type="button" class="btn small" onclick="loadStrategy()" aria-label="Refresh strategy">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
+                </button>
+                <button type="button" class="btn small" onclick="exportStrategy()" data-i18n="btnExportJson">导出</button>
+                <button type="button" class="btn small" onclick="toggleImportBox()" data-i18n="btnImportJson">导入</button>
                 <button type="button" class="btn danger small" onclick="resetAllStrategy()" data-i18n="btnClearCache">清空全部</button>
               </div>
             </div>
 
-            <div id="stratImportBox" class="inline-drawer hide">
-              <div class="drawer-head">
-                <h3 data-i18n="hdrImportStrategy">导入规则</h3>
-                <button type="button" class="btn icon-btn small ghost" onclick="toggleImportBox()" aria-label="Close">
+            <div id="stratImportBox" class="inline-panel inset hide">
+              <div class="inline-panel-head">
+                <span class="inline-panel-title" data-i18n="hdrImportStrategy">导入规则</span>
+                <button type="button" class="btn ghost icon-btn small" onclick="toggleImportBox()" aria-label="Close">
                   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
                 </button>
               </div>
-              <textarea id="stratImportText" placeholder='{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button","lockedMethod":"bg_message"}}' data-i18n-placeholder="phStratImport"></textarea>
-              <div class="drawer-actions">
-                <label class="check-pill"><input id="stratImportReplace" type="checkbox" /><span data-i18n="lblImportReplace">覆盖现有规则</span></label>
+              <textarea id="stratImportText" class="mono-textarea" placeholder='{"app.exe|MainWnd|Button":{"processName":"app.exe","windowClass":"MainWnd","controlType":"Button","lockedMethod":"bg_message"}}' data-i18n-placeholder="phStratImport"></textarea>
+              <div class="inline-panel-actions spread">
+                <label class="switch-inline"><input id="stratImportReplace" type="checkbox" /><span class="switch-track"></span><span data-i18n="lblImportReplace">覆盖现有规则</span></label>
                 <div class="actions">
                   <button type="button" class="btn primary small" onclick="importStrategy()" data-i18n="btnDoImport">导入</button>
-                  <button type="button" class="btn small" onclick="toggleImportBox()" data-i18n="btnCancel">取消</button>
+                  <button type="button" class="btn ghost small" onclick="toggleImportBox()" data-i18n="btnCancel">取消</button>
                 </div>
               </div>
             </div>
 
-            <div class="kv-table-scroll">
-              <table id="stratTable" class="data-table strat-table">
-                <thead>
-                  <tr>
-                    <th class="col-sig" data-i18n="thWinSig">进程 / 窗口类 / 控件</th>
-                    <th class="col-ranked" data-i18n="thRanked">当前排序</th>
-                    <th class="col-stats" data-i18n="thStats">执行统计</th>
-                    <th class="col-pin" data-i18n="thPin">手动锁定</th>
-                    <th class="col-act" data-i18n="thActions">操作</th>
-                  </tr>
-                </thead>
-                <tbody><tr><td colspan="5" class="muted" data-i18n="noStrategyRecords">暂无记录</td></tr></tbody>
-              </table>
+            <div class="hairline-grid-head strat-cols" role="row">
+              <span data-i18n="thWinSig">进程 / 窗口类 / 控件</span>
+              <span data-i18n="thRanked">学习排序</span>
+              <span data-i18n="thStats">成功率 / 统计</span>
+              <span data-i18n="thPin">手动锁定</span>
+              <span class="align-right" data-i18n="thActions">操作</span>
             </div>
-          </section>
-        </div>
+            <div id="stratRows" class="hairline-grid-body"></div>
+          </div>
+        </section>
 
-        <!-- ==================== TAB 5: Logs ==================== -->
-        <div id="pane-logs" class="tab-pane">
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2><span data-i18n="secLogsTitle">日志</span> <span id="logsCount" class="badge">0</span></h2>
-                <div class="sub" data-i18n="secLogsSub">审计记录与网关输出</div>
-              </div>
-              <div class="logs-toolbar">
-                <select id="logsSource" onchange="loadLogs()" aria-label="Log source">
-                  <option value="audit" data-i18n="logSourceAudit">审计日志</option>
-                  <option value="gateway" data-i18n="logSourceGateway">网关日志</option>
+        <!-- ==================== VIEW 5: Logs (Full-Bleed Dark Terminal Console) ==================== -->
+        <section id="pane-logs" class="view-pane" role="tabpanel" aria-label="Logs">
+          <div class="console-shell">
+            <div class="console-toolbar">
+              <div class="console-toolbar-left">
+                <div class="segmented" role="tablist" aria-label="Log source">
+                  <button type="button" class="seg-btn active" id="logsBtnAudit" role="tab" aria-selected="true" onclick="setLogsSource('audit')" data-i18n="logSourceAudit">审计日志</button>
+                  <button type="button" class="seg-btn" id="logsBtnGateway" role="tab" aria-selected="false" onclick="setLogsSource('gateway')" data-i18n="logSourceGateway">网关日志</button>
+                </div>
+                <select id="logsSource" class="sr-only" aria-label="Log source select" onchange="loadLogs()">
+                  <option value="audit" selected>audit</option>
+                  <option value="gateway">gateway</option>
                 </select>
-                <select id="logsLimit" onchange="loadLogs()" aria-label="Log limit">
+                <span id="logsCount" class="mono-pill">0</span>
+              </div>
+              <div class="console-toolbar-right">
+                <select id="logsLimit" class="compact-select" onchange="loadLogs()" aria-label="Log limit">
                   <option value="50">50</option>
                   <option value="100" selected>100</option>
                   <option value="200">200</option>
                 </select>
-                <input id="logsQuery" class="toolbar-search" type="text" placeholder="过滤关键字..." data-i18n-placeholder="phLogsQuery" oninput="scheduleLogsSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadLogs();}" />
-                <label class="check-pill"><input id="logsAutoRefresh" type="checkbox" /><span data-i18n="lblAutoRefresh">自动刷新</span></label>
-                <button type="button" class="btn small" onclick="loadLogs()">
+                <input id="logsQuery" type="text" class="compact-search" placeholder="过滤关键字..." data-i18n-placeholder="phLogsQuery" oninput="scheduleLogsSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadLogs();}" />
+                <label class="switch-inline compact"><input id="logsAutoRefresh" type="checkbox" /><span class="switch-track"></span><span data-i18n="lblAutoRefresh">自动刷新</span></label>
+                <button type="button" class="btn small" onclick="loadLogs()" aria-label="Refresh logs">
                   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
-                  <span data-i18n="btnRefresh">刷新</span>
                 </button>
               </div>
             </div>
+            <div id="logsError" class="warn-strip hide"></div>
+            <div id="logsStream" class="terminal-stream" role="log" aria-live="off"></div>
+          </div>
+        </section>
 
-            <div id="logsError" class="warn-box hide"></div>
-
-            <div id="logsAuditWrap" class="kv-table-scroll">
-              <table id="logsAuditTable" class="data-table compact">
-                <thead>
-                  <tr>
-                    <th data-i18n="thTime">时间</th>
-                    <th data-i18n="thTool">工具</th>
-                    <th data-i18n="thTier">层级</th>
-                    <th class="num" data-i18n="thElapsed">耗时</th>
-                    <th data-i18n="thStatus">状态</th>
-                    <th data-i18n="thOrigin">来源</th>
-                  </tr>
-                </thead>
-                <tbody><tr><td colspan="6" class="muted" data-i18n="noLogs">暂无日志</td></tr></tbody>
-              </table>
-            </div>
-
-            <div id="logsGatewayWrap" class="hide">
-              <div id="logsGatewayView" class="log-viewer log-stream" role="log" aria-live="off"></div>
-            </div>
-          </section>
-        </div>
-
-        <!-- ==================== TAB 6: Jobs ==================== -->
-        <div id="pane-jobs" class="tab-pane">
-          <div class="pane-toolbar">
+        <!-- ==================== VIEW 6: Jobs (Master-Detail Process & Terminal Output) ==================== -->
+        <section id="pane-jobs" class="view-pane" role="tabpanel" aria-label="Jobs">
+          <div class="view-toolbar">
             <div class="segmented" role="tablist" aria-label="Task views">
               <button type="button" class="seg-btn active" id="jobsSubBtnJobs" role="tab" aria-selected="true" onclick="switchJobsSub('jobs')">
-                <span data-i18n="jobsSubRunning">正在执行的任务</span>
-                <span id="jobsCountBadge" class="badge">0</span>
+                <span data-i18n="jobsSubRunning">后台任务</span>
+                <span id="jobsCountBadge" class="count-pill">0</span>
               </button>
               <button type="button" class="seg-btn" id="jobsSubBtnProcs" role="tab" aria-selected="false" onclick="switchJobsSub('procs')">
-                <span data-i18n="jobsSubProcs">已拉起的进程</span>
-                <span id="procsCountBadge" class="badge">0</span>
+                <span data-i18n="jobsSubProcs">已拉起进程</span>
+                <span id="procsCountBadge" class="count-pill">0</span>
               </button>
             </div>
             <div class="toolbar">
-              <label class="check-pill"><input id="jobsAutoRefresh" type="checkbox" checked /><span data-i18n="lblAutoRefresh">自动刷新</span></label>
-              <button type="button" class="btn small" onclick="refreshJobsPane()">
+              <div id="procsFilterBar" class="toolbar hide">
+                <input id="procsQuery" type="text" class="compact-search" placeholder="过滤进程或 PID..." data-i18n-placeholder="phProcsQuery" oninput="scheduleProcsSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadSpawnedProcs();}" />
+                <label class="switch-inline compact"><input id="procsWindowed" type="checkbox" onchange="loadSpawnedProcs()" /><span class="switch-track"></span><span data-i18n="lblWindowedOnly">仅窗口</span></label>
+              </div>
+              <label class="switch-inline compact"><input id="jobsAutoRefresh" type="checkbox" checked /><span class="switch-track"></span><span data-i18n="lblAutoRefresh">自动刷新</span></label>
+              <button type="button" class="btn small" onclick="refreshJobsPane()" aria-label="Refresh jobs">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/></svg>
-                <span data-i18n="btnRefresh">刷新</span>
               </button>
             </div>
           </div>
 
-          <div id="jobsSubRunningPane" class="pane-stack">
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2 data-i18n="secJobsTitle">正在执行的任务</h2>
-                </div>
-              </div>
-              <div id="jobsError" class="warn-box hide"></div>
-              <div class="kv-table-scroll">
-                <table id="jobsTable" class="data-table">
-                  <thead>
-                    <tr>
-                      <th data-i18n="thJobId">任务 ID</th>
-                      <th data-i18n="thJobCmd">命令</th>
-                      <th data-i18n="thStatus">状态</th>
-                      <th data-i18n="thJobCwd">目录</th>
-                      <th data-i18n="thTime">时间</th>
-                      <th class="col-act" data-i18n="thActions">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody id="jobsBody"><tr><td colspan="6" class="muted" data-i18n="noJobs">暂无任务</td></tr></tbody>
-                </table>
-              </div>
-            </section>
+          <div id="jobsError" class="warn-strip hide"></div>
+          <div id="procsError" class="warn-strip hide"></div>
 
-            <section class="card job-detail-card hide" id="jobDetailCard">
-              <div class="card-head">
-                <div>
-                  <h2>
-                    <span id="jobDetailTitle" class="mono"></span>
-                    <span id="jobDetailStatus" class="badge"></span>
-                  </h2>
-                </div>
-                <button type="button" class="btn small" onclick="closeJobDetail()">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
-                  <span data-i18n="btnClose">关闭</span>
-                </button>
+          <!-- Background Jobs Master-Detail -->
+          <div id="jobsSubRunningPane" class="jobs-md">
+            <div class="surface-panel flush jobs-list-pane">
+              <div class="panel-head inset">
+                <span class="panel-title-sm" data-i18n="secJobsTitle">任务列表</span>
               </div>
-              <div class="grid-2">
-                <div class="output-panel">
-                  <div class="output-panel-head">
-                    <span class="output-label" data-i18n="lblStdout">标准输出</span>
-                  </div>
-                  <pre id="jobStdout" class="log-viewer"></pre>
+              <div id="jobsList" class="job-row-list"></div>
+            </div>
+            <div class="terminal-pane jobs-terminal-pane">
+              <div class="terminal-pane-head">
+                <div class="terminal-pane-title-wrap">
+                  <span id="jobDetailTitle" class="terminal-pane-title mono" data-i18n="selectJobHint">选择左侧任务查看输出</span>
+                  <span id="jobDetailStatus" class="status-pill hide"></span>
                 </div>
-                <div class="output-panel">
-                  <div class="output-panel-head">
-                    <span class="output-label" data-i18n="lblStderr">标准错误</span>
+                <div class="terminal-pane-actions">
+                  <div class="segmented compact" role="tablist" aria-label="Output stream">
+                    <button type="button" class="seg-btn active" id="jobOutBtnStdout" role="tab" aria-selected="true" onclick="setJobOutputTab('stdout')" data-i18n="lblStdout">标准输出</button>
+                    <button type="button" class="seg-btn" id="jobOutBtnStderr" role="tab" aria-selected="false" onclick="setJobOutputTab('stderr')" data-i18n="lblStderr">标准错误</button>
                   </div>
-                  <pre id="jobStderr" class="log-viewer"></pre>
+                  <button type="button" class="btn danger small hide" id="jobKillHeaderBtn" onclick="killSelectedJob()" data-i18n="btnKill">终止</button>
                 </div>
               </div>
-            </section>
+              <div id="jobDetailMeta" class="terminal-pane-meta mono"></div>
+              <pre id="jobStdout" class="terminal-pane-body mono"></pre>
+              <pre id="jobStderr" class="terminal-pane-body mono hide"></pre>
+            </div>
           </div>
 
-          <div id="jobsSubProcsPane" class="hide">
-            <section class="card">
-              <div class="card-head">
-                <div>
-                  <h2 data-i18n="secProcsTitle">已拉起的进程</h2>
-                  <div class="sub" data-i18n="secProcsSub">由网关或任务拉起的子进程</div>
-                </div>
-                <div class="toolbar">
-                  <input id="procsQuery" class="toolbar-search" type="text" placeholder="过滤进程或 PID..." data-i18n-placeholder="phProcsQuery" oninput="scheduleProcsSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadSpawnedProcs();}" />
-                  <label class="check-pill"><input id="procsWindowed" type="checkbox" onchange="loadSpawnedProcs()" /><span data-i18n="lblWindowedOnly">仅窗口</span></label>
-                </div>
-              </div>
-              <div id="procsError" class="warn-box hide"></div>
-              <div class="kv-table-scroll">
-                <table id="procsTable" class="data-table">
-                  <thead>
-                    <tr>
-                      <th class="num">PID</th>
-                      <th data-i18n="thProcName">进程</th>
-                      <th data-i18n="thProcTitle">窗口标题</th>
-                      <th class="num" data-i18n="thProcMem">内存</th>
-                      <th data-i18n="thProcStarted">启动时间</th>
-                      <th class="col-act" data-i18n="thActions">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody id="procsBody"><tr><td colspan="6" class="muted" data-i18n="noProcs">暂无子进程</td></tr></tbody>
-                </table>
-              </div>
-            </section>
+          <!-- Spawned Processes Grid -->
+          <div id="jobsSubProcsPane" class="surface-panel flush hide">
+            <div class="hairline-grid-head procs-cols" role="row">
+              <span>PID</span>
+              <span data-i18n="thProcName">进程</span>
+              <span data-i18n="thProcTitle">窗口标题</span>
+              <span class="align-right" data-i18n="thProcMem">内存</span>
+              <span data-i18n="thProcStarted">启动时间</span>
+              <span class="align-right" data-i18n="thActions">操作</span>
+            </div>
+            <div id="procsBody" class="hairline-grid-body"></div>
           </div>
-        </div>
+        </section>
 
-        <!-- ==================== TAB 7: Settings ==================== -->
-        <div id="pane-settings" class="tab-pane">
-          <!-- Domain 1: Runtime & Safety Guard -->
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secGeneralTitle">常规设置</h2>
-                <div class="sub" data-i18n="secGeneralSub">保存即生效</div>
-              </div>
-              <button type="button" class="btn primary small" onclick="saveSettings()" data-i18n="btnSaveSettings">保存</button>
-            </div>
-            <div class="grid-2">
-              <div class="subbox">
-                <h3 data-i18n="subSwitches">开关与采集参数</h3>
-                <div class="switch-row">
-                  <label for="optHighRisk" data-i18n="lblHighRisk">高危操作确认</label>
-                  <input id="optHighRisk" type="checkbox" />
-                </div>
-                <div class="switch-row">
-                  <label for="optDoubleEsc" data-i18n="lblDoubleEsc">双击 Esc 急停</label>
-                  <input id="optDoubleEsc" type="checkbox" />
-                </div>
-                <div class="switch-row">
-                  <label for="optEdgeGlow" data-i18n="lblEdgeGlow">边缘提示灯</label>
-                  <input id="optEdgeGlow" type="checkbox" />
-                </div>
-                <div class="switch-row">
-                  <label for="optCoachOverlay" data-i18n="lblCoachOverlay">引导标注层</label>
-                  <input id="optCoachOverlay" type="checkbox" />
-                </div>
-                <div class="switch-row">
-                  <label for="optHoldMs" data-i18n="lblHoldMs">点击驻留毫秒</label>
-                  <input id="optHoldMs" class="input-num" type="number" min="0" max="500" />
-                </div>
-                <div class="switch-row">
-                  <label for="optScreenshotFormat" data-i18n="lblScreenshotFormat">默认截图格式</label>
-                  <select id="optScreenshotFormat" class="input-num">
-                    <option value="jpeg">JPEG</option>
-                    <option value="png">PNG</option>
-                  </select>
-                </div>
-                <div class="switch-row">
-                  <label for="optScreenshotMaxWidth" data-i18n="lblScreenshotMaxWidth">默认截图最大宽 px（0=原尺寸）</label>
-                  <input id="optScreenshotMaxWidth" class="input-num" type="number" min="0" max="3840" />
-                </div>
-                <div class="switch-row">
-                  <label for="optScreenshotQuality" data-i18n="lblScreenshotQuality">JPEG 压缩质量 (30-95)</label>
-                  <input id="optScreenshotQuality" class="input-num" type="number" min="30" max="95" />
-                </div>
-              </div>
+        <!-- ==================== VIEW 7: Settings (Sub-Navigated Key-Control Workbench) ==================== -->
+        <section id="pane-settings" class="view-pane" role="tabpanel" aria-label="Settings">
+          <div class="settings-layout">
+            <nav class="settings-subnav" aria-label="Settings sections">
+              <button type="button" class="subnav-item active" data-sub="runtime" onclick="switchSettingsSub('runtime')">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/></svg>
+                <span data-i18n="setSubRuntime">运行与护栏</span>
+              </button>
+              <button type="button" class="subnav-item" data-sub="env" onclick="switchSettingsSub('env')">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span data-i18n="setSubEnv">环境探测</span>
+              </button>
+              <button type="button" class="subnav-item" data-sub="notify" onclick="switchSettingsSub('notify')">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+                <span data-i18n="setSubNotify">通知与推送</span>
+              </button>
+              <button type="button" class="subnav-item" data-sub="icons" onclick="switchSettingsSub('icons')">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                <span data-i18n="setSubIcons">图标库</span>
+              </button>
+              <button type="button" class="subnav-item" data-sub="security" onclick="switchSettingsSub('security')">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+                <span data-i18n="setSubSecurity">安全与账号</span>
+              </button>
+            </nav>
 
-              <div class="subbox">
-                <h3 data-i18n="subTimeoutsRules">超时与规则文件</h3>
-                <div class="switch-row">
-                  <label for="optRunCmdTimeout" data-i18n="lblRunCmdTimeout">命令同步超时（毫秒）</label>
-                  <input id="optRunCmdTimeout" class="input-num" type="number" min="1000" max="300000" step="1000" />
-                </div>
-                <div class="switch-row">
-                  <label for="optWorkerTimeout" data-i18n="lblWorkerTimeout">Worker 同步超时（毫秒）</label>
-                  <input id="optWorkerTimeout" class="input-num" type="number" min="1000" max="300000" step="1000" />
-                </div>
-                <div class="switch-row">
-                  <label for="optWorkerBindingIdleTtl" data-i18n="lblWorkerBindingIdleTtl">Worker 会话绑定空闲 TTL（分钟）</label>
-                  <input id="optWorkerBindingIdleTtl" class="input-num" type="number" min="1" max="1440" step="1" />
-                </div>
-                <div class="field field-gap">
-                  <label for="optGlobalRuleFiles" data-i18n="lblGlobalRuleFiles">全局规则文件</label>
-                  <input id="optGlobalRuleFiles" type="text" placeholder="GEMINI.md, AGENTS.md" data-i18n-placeholder="phGlobalRuleFiles" />
-                </div>
-                <div class="field field-gap">
-                  <label for="optProtectedDirs" data-i18n="lblProtectedDirs">受保护目录</label>
-                  <textarea id="optProtectedDirs" placeholder="e.g. C:\Data\Important" data-i18n-placeholder="phProtectedDirs"></textarea>
-                </div>
-              </div>
-            </div>
-          </section>
+            <div class="settings-content">
+              <!-- Sub 1: Runtime & Guardrails -->
+              <div id="set-runtime" class="settings-pane active">
+                <div class="surface-panel">
+                  <div class="panel-head">
+                    <div>
+                      <h2 class="panel-title" data-i18n="secGeneralTitle">运行与护栏</h2>
+                      <p class="panel-sub" data-i18n="secGeneralSub">保存后写入 runtime-settings.json 并即时生效</p>
+                    </div>
+                    <button type="button" class="btn primary small" onclick="saveSettings()" data-i18n="btnSaveSettings">保存设置</button>
+                  </div>
 
-          <!-- Domain 2: Shell & Environment Probe -->
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secEnvTitle">环境探测</h2>
-                <div id="envSummary" class="sub mono" data-i18n="loadingProbe">加载中...</div>
-              </div>
-              <button type="button" class="btn primary small" onclick="refreshEnv()" data-i18n="btnReprobe">重新探测</button>
-            </div>
-            <div class="grid-3">
-              <div class="subbox">
-                <h3 data-i18n="subShell">默认 Shell</h3>
-                <div id="shellRadios" class="radio-list"></div>
-                <h3 class="sub-heading-gap" data-i18n="subRuntime">脚本运行时</h3>
-                <div id="runtimeRadios" class="radio-list"></div>
-              </div>
-              <div class="subbox">
-                <h3 data-i18n="subCli">CLI 工具</h3>
-                <div id="workerPools" class="helper-text section-gap-sm"></div>
-                <div class="kv-table-scroll">
-                  <table id="cliTable" class="data-table compact">
-                    <thead>
-                      <tr>
-                        <th data-i18n="thName">名称</th>
-                        <th data-i18n="thStatus">状态</th>
-                        <th data-i18n="thVersion">版本</th>
-                      </tr>
-                    </thead>
-                    <tbody></tbody>
-                  </table>
-                </div>
-              </div>
-              <div class="subbox">
-                <h3 data-i18n="subTools">加速工具</h3>
-                <div class="kv-table-scroll">
-                  <table id="toolsTable" class="data-table compact">
-                    <thead>
-                      <tr>
-                        <th data-i18n="thTool">工具</th>
-                        <th data-i18n="thStatus">状态</th>
-                        <th data-i18n="thImpact">缺失影响</th>
-                      </tr>
-                    </thead>
-                    <tbody></tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          </section>
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="subSwitches">安全与视觉开关</div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optHighRisk" data-i18n="lblHighRisk">高危操作确认</label>
+                        <span class="setting-hint" data-i18n="hintHighRisk">危险命令与敏感操作先进入待审批队列</span>
+                      </div>
+                      <label class="switch-ctl"><input id="optHighRisk" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optDoubleEsc" data-i18n="lblDoubleEsc">双击 Esc 急停</label>
+                        <span class="setting-hint" data-i18n="hintDoubleEsc">GUI 执行过程中连续两次按 Esc 立即中止</span>
+                      </div>
+                      <label class="switch-ctl"><input id="optDoubleEsc" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optEdgeGlow" data-i18n="lblEdgeGlow">边缘提示灯</label>
+                        <span class="setting-hint" data-i18n="hintEdgeGlow">受控操作期间在屏幕边缘显示微弱指示</span>
+                      </div>
+                      <label class="switch-ctl"><input id="optEdgeGlow" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optCoachOverlay" data-i18n="lblCoachOverlay">引导标注层</label>
+                        <span class="setting-hint" data-i18n="hintCoachOverlay">在 UI 元素操作时叠加目标轮廓标注</span>
+                      </div>
+                      <label class="switch-ctl"><input id="optCoachOverlay" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                  </div>
 
-          <!-- Domain 3: WebPush & Notification Channels -->
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secNotifyTitle">通知</h2>
-                <div class="sub" data-i18n="secNotifySub">凭据填写环境变量名</div>
-              </div>
-              <div class="toolbar">
-                <button type="button" class="btn small" onclick="addNotifyChannel()">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                  <span data-i18n="btnAddChannel">添加通道</span>
-                </button>
-                <button type="button" class="btn small" onclick="sendTestNotifyAll()" data-i18n="btnTestAll">测试全部</button>
-                <button type="button" class="btn primary small" onclick="saveNotifySettings()" data-i18n="btnSaveNotify">保存</button>
-              </div>
-            </div>
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="subCapture">截图与输入参数</div>
+                    <div class="setting-row">
+                      <div class="setting-info"><label for="optHoldMs" data-i18n="lblHoldMs">点击驻留毫秒</label></div>
+                      <input id="optHoldMs" class="input-compact mono" type="number" min="0" max="500" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info"><label for="optScreenshotFormat" data-i18n="lblScreenshotFormat">默认截图格式</label></div>
+                      <select id="optScreenshotFormat" class="input-compact">
+                        <option value="jpeg">JPEG</option>
+                        <option value="png">PNG</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optScreenshotMaxWidth" data-i18n="lblScreenshotMaxWidth">最大宽度 (px)</label>
+                        <span class="setting-hint" data-i18n="hintMaxWidth">设为 0 保留原始分辨率</span>
+                      </div>
+                      <input id="optScreenshotMaxWidth" class="input-compact mono" type="number" min="0" max="3840" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info"><label for="optScreenshotQuality" data-i18n="lblScreenshotQuality">JPEG 质量 (30-95)</label></div>
+                      <input id="optScreenshotQuality" class="input-compact mono" type="number" min="30" max="95" />
+                    </div>
+                  </div>
 
-            <div class="grid-2 section-gap">
-              <div class="subbox">
-                <div class="switch-row">
-                  <label for="optNotifyEnabled" data-i18n="lblNotifyEnabled">启用通知</label>
-                  <input id="optNotifyEnabled" type="checkbox" />
-                </div>
-                <div class="switch-row">
-                  <label for="optNotifyMinSec" data-i18n="lblNotifyMinSec">最小耗时（秒）</label>
-                  <input id="optNotifyMinSec" class="input-num" type="number" min="0" max="86400" />
-                </div>
-              </div>
-              <div class="subbox">
-                <h3 data-i18n="subEvents">触发事件</h3>
-                <div class="event-checks">
-                  <label class="check-pill"><input id="evtJobCompleted" type="checkbox" value="job_completed" /><span data-i18n="evtCompleted">任务完成</span></label>
-                  <label class="check-pill"><input id="evtJobFailed" type="checkbox" value="job_failed" /><span data-i18n="evtFailed">任务失败或终止</span></label>
-                </div>
-              </div>
-            </div>
-
-            <div class="subbox webpush-box" id="webPushBox">
-              <div class="webpush-head">
-                <div>
-                  <h3 data-i18n="subWebPush">浏览器离线推送（Web Push）</h3>
-                  <div id="webPushStatus" class="helper-text" data-i18n="wpChecking">正在检查浏览器推送状态...</div>
-                </div>
-                <div class="actions">
-                  <button type="button" class="btn primary small" id="btnWpSubscribe" onclick="subscribeWebPush()" data-i18n="btnWpSubscribe">开启浏览器推送</button>
-                  <button type="button" class="btn small hide" id="btnWpUnsubscribe" onclick="unsubscribeWebPush()" data-i18n="btnWpUnsubscribe">取消订阅</button>
-                  <button type="button" class="btn small" id="btnWpTest" onclick="testWebPush()" data-i18n="btnWpTest">测试浏览器推送</button>
-                </div>
-              </div>
-              <div class="helper-text" data-i18n="wpHint">需通过 HTTPS 打开控制台（或本机 localhost）；支持高危审批直达与后台任务完成提醒。Chrome 离线推送走 FCM（需代理），Edge / Firefox 通常直连可用，iOS Safari 需先添加到主屏幕。</div>
-            </div>
-
-            <div id="notifyChannels" class="channel-list"></div>
-          </section>
-
-          <!-- Domain 4: Icon Template Library -->
-          <section class="card" id="iconLibraryCard">
-            <div class="card-head">
-              <div>
-                <h2><span data-i18n="secIconsTitle">图标库</span> <span id="iconsCount" class="badge">0</span></h2>
-                <div class="sub" data-i18n="secIconsSub">find_icon 用的 PNG 模板</div>
-              </div>
-              <button type="button" class="btn small" onclick="loadIcons()" data-i18n="btnRefresh">刷新</button>
-            </div>
-            <form id="iconUploadForm" class="icon-upload-form" onsubmit="uploadIcon(event)">
-              <div class="field icon-upload-name">
-                <label for="iconUploadName" data-i18n="lblIconName">图标名称</label>
-                <input id="iconUploadName" type="text" maxlength="64" pattern="[a-z0-9_-]{1,64}" placeholder="my_button" data-i18n-placeholder="phIconName" required />
-              </div>
-              <div class="field icon-upload-file">
-                <label for="iconUploadFile" data-i18n="lblIconFile">PNG 图标文件</label>
-                <input id="iconUploadFile" type="file" accept="image/png" required />
-              </div>
-              <button id="btnUploadIcon" type="submit" class="btn primary small" data-i18n="btnUploadIcon">上传图标</button>
-            </form>
-            <div id="iconsError" class="warn-box hide"></div>
-            <div id="iconsGrid" class="icon-grid">
-              <div class="muted" data-i18n="noIcons">暂无图标</div>
-            </div>
-          </section>
-
-          <!-- Domain 5: Admin Password, Security & Gateway Access -->
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 data-i18n="secSecurityTitle">安全</h2>
-                <div class="sub" data-i18n="secSecuritySub">管理员账号与目录白名单</div>
-              </div>
-              <button type="button" class="btn primary small" onclick="saveSecuritySettings()" data-i18n="btnSaveSecurity">保存安全设置</button>
-            </div>
-            <div class="grid-2">
-              <div class="subbox">
-                <h3 data-i18n="subAccessControl">访问控制</h3>
-                <div class="switch-row">
-                  <label for="optRequireLoginOnLoopback" data-i18n="lblRequireLoopbackLogin">本机访问也需要登录</label>
-                  <input id="optRequireLoginOnLoopback" type="checkbox" />
-                </div>
-                <div class="field field-gap">
-                  <label for="optTrustedWorkspaceRoots" data-i18n="lblTrustedRoots">信任目录</label>
-                  <textarea id="optTrustedWorkspaceRoots" placeholder="e.g. ~/Projects" data-i18n-placeholder="phTrustedRoots"></textarea>
-                </div>
-                <div class="switch-row switch-row-top">
-                  <label for="optEgressDlpEnabled" data-i18n="lblEgressDlp">启用敏感读取拦截与出站脱敏</label>
-                  <input id="optEgressDlpEnabled" type="checkbox" />
-                </div>
-                <div class="field field-gap">
-                  <label for="optSensitiveReadDenyPaths" data-i18n="lblDenyReadPaths">不可读取目录 / 路径规则</label>
-                  <textarea id="optSensitiveReadDenyPaths" placeholder="~/.ssh&#10;*.vault" data-i18n-placeholder="phDenyReadPaths"></textarea>
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="subTimeoutsRules">超时与规则文件</div>
+                    <div class="setting-row">
+                      <div class="setting-info"><label for="optRunCmdTimeout" data-i18n="lblRunCmdTimeout">命令同步超时 (ms)</label></div>
+                      <input id="optRunCmdTimeout" class="input-compact mono" type="number" min="1000" max="300000" step="1000" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info"><label for="optWorkerTimeout" data-i18n="lblWorkerTimeout">Worker 同步超时 (ms)</label></div>
+                      <input id="optWorkerTimeout" class="input-compact mono" type="number" min="1000" max="300000" step="1000" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info"><label for="optWorkerBindingIdleTtl" data-i18n="lblWorkerBindingIdleTtl">Worker 会话空闲 TTL (min)</label></div>
+                      <input id="optWorkerBindingIdleTtl" class="input-compact mono" type="number" min="1" max="1440" step="1" />
+                    </div>
+                    <div class="setting-row align-start">
+                      <div class="setting-info">
+                        <label for="optGlobalRuleFiles" data-i18n="lblGlobalRuleFiles">全局规则文件</label>
+                        <span class="setting-hint" data-i18n="hintRuleFiles">逗号分隔的文件名列表</span>
+                      </div>
+                      <input id="optGlobalRuleFiles" class="input-wide mono" type="text" placeholder="GEMINI.md, AGENTS.md" data-i18n-placeholder="phGlobalRuleFiles" />
+                    </div>
+                    <div class="setting-row align-start">
+                      <div class="setting-info">
+                        <label for="optProtectedDirs" data-i18n="lblProtectedDirs">受保护目录</label>
+                        <span class="setting-hint" data-i18n="hintProtectedDirs">每行一个目录路径</span>
+                      </div>
+                      <textarea id="optProtectedDirs" class="input-wide mono-textarea" placeholder="e.g. C:\Data\Important" data-i18n-placeholder="phProtectedDirs"></textarea>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              <div class="card-stack">
-                <div class="subbox">
-                  <h3 id="adminAccountHeading" data-i18n="subAdminAccount">管理员账号</h3>
-                  <div id="adminSetupBox" class="form-stack hide">
-                    <div class="helper-text" data-i18n="adminSetupHint">创建本地管理员账号，密码至少 8 位</div>
-                    <div class="actions">
+              <!-- Sub 2: Environment Probe -->
+              <div id="set-env" class="settings-pane">
+                <div class="surface-panel">
+                  <div class="panel-head">
+                    <div>
+                      <h2 class="panel-title" data-i18n="secEnvTitle">环境探测</h2>
+                      <p id="envSummary" class="panel-sub mono" data-i18n="loadingProbe">加载中...</p>
+                    </div>
+                    <button type="button" class="btn primary small" onclick="refreshEnv()" data-i18n="btnReprobe">重新探测</button>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <span class="setting-label" data-i18n="subShell">默认 Shell</span>
+                        <span class="setting-hint" data-i18n="hintShell">run_cmd 未指定时使用的解释器</span>
+                      </div>
+                      <div id="shellRadios" class="pill-choice-row"></div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <span class="setting-label" data-i18n="subRuntime">脚本运行时</span>
+                        <span class="setting-hint" data-i18n="hintRuntime">首选脚本执行环境</span>
+                      </div>
+                      <div id="runtimeRadios" class="pill-choice-row"></div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <span class="setting-label" data-i18n="lblAvailablePoolsShort">可用模型池</span>
+                      </div>
+                      <div id="workerPools" class="pill-row"></div>
+                    </div>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="subCli">CLI 工具</div>
+                    <div id="cliPillGrid" class="probe-pill-grid"></div>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="subTools">加速工具</div>
+                    <div id="toolsPillGrid" class="probe-pill-grid"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub 3: Notifications & WebPush -->
+              <div id="set-notify" class="settings-pane">
+                <div class="surface-panel">
+                  <div class="panel-head">
+                    <div>
+                      <h2 class="panel-title" data-i18n="secNotifyTitle">通知与推送</h2>
+                      <p class="panel-sub" data-i18n="secNotifySub">凭据仅填写环境变量名</p>
+                    </div>
+                    <div class="panel-head-actions">
+                      <button type="button" class="btn small" onclick="sendTestNotifyAll()" data-i18n="btnTestAll">测试全部</button>
+                      <button type="button" class="btn primary small" onclick="saveNotifySettings()" data-i18n="btnSaveNotify">保存通知</button>
+                    </div>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optNotifyEnabled" data-i18n="lblNotifyEnabled">启用通知</label>
+                      </div>
+                      <label class="switch-ctl"><input id="optNotifyEnabled" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optNotifyMinSec" data-i18n="lblNotifyMinSec">最小耗时阈值 (秒)</label>
+                      </div>
+                      <input id="optNotifyMinSec" class="input-compact mono" type="number" min="0" max="86400" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <span class="setting-label" data-i18n="subEvents">触发事件</span>
+                      </div>
+                      <div class="pill-choice-row">
+                        <label class="chip-check"><input id="evtJobCompleted" type="checkbox" value="job_completed" /><span data-i18n="evtCompleted">任务完成</span></label>
+                        <label class="chip-check"><input id="evtJobFailed" type="checkbox" value="job_failed" /><span data-i18n="evtFailed">任务失败或终止</span></label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="kv-group" id="webPushBox">
+                    <div class="kv-group-title" data-i18n="subWebPush">浏览器离线推送</div>
+                    <div class="webpush-strip">
+                      <div class="webpush-info">
+                        <div id="webPushStatus" class="webpush-status" data-i18n="wpChecking">正在检查浏览器推送状态...</div>
+                        <div class="setting-hint" data-i18n="wpHint">需通过 HTTPS 或本机 localhost 打开控制台。支持高危审批直达与后台任务完成提醒。</div>
+                      </div>
+                      <div class="actions">
+                        <button type="button" class="btn primary small" id="btnWpSubscribe" onclick="subscribeWebPush()" data-i18n="btnWpSubscribe">开启推送</button>
+                        <button type="button" class="btn small hide" id="btnWpUnsubscribe" onclick="unsubscribeWebPush()" data-i18n="btnWpUnsubscribe">取消订阅</button>
+                        <button type="button" class="btn small" id="btnWpTest" onclick="testWebPush()" data-i18n="btnWpTest">发送测试</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="kv-group-head">
+                      <span class="kv-group-title" data-i18n="subNotifyChannels">通知通道</span>
+                      <button type="button" class="btn small" onclick="addNotifyChannel()">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                        <span data-i18n="btnAddChannel">添加通道</span>
+                      </button>
+                    </div>
+                    <div id="notifyChannels" class="channel-list"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub 4: Icon Library -->
+              <div id="set-icons" class="settings-pane">
+                <div class="surface-panel">
+                  <div class="panel-head">
+                    <div>
+                      <h2 class="panel-title"><span data-i18n="secIconsTitle">图标库</span> <span id="iconsCount" class="mono-pill">0</span></h2>
+                      <p class="panel-sub" data-i18n="secIconsSub">find_icon 使用的 PNG 模板</p>
+                    </div>
+                    <button type="button" class="btn small" onclick="loadIcons()" data-i18n="btnRefresh">刷新</button>
+                  </div>
+
+                  <form id="iconUploadForm" class="icon-dropzone" onsubmit="uploadIcon(event)">
+                    <div class="dropzone-left">
+                      <div class="dropzone-icon" aria-hidden="true">
+                        <svg class="icon icon-md" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                      </div>
+                      <div class="dropzone-copy">
+                        <div class="dropzone-title" data-i18n="dropzoneTitle">拖入或选择 PNG 模板上传</div>
+                        <div class="setting-hint" id="iconFileLabel" data-i18n="dropzoneHint">支持 PNG 格式，最大 256 KB</div>
+                      </div>
+                    </div>
+                    <div class="dropzone-controls">
+                      <input id="iconUploadName" type="text" class="input-compact mono" maxlength="64" pattern="[a-z0-9_-]{1,64}" placeholder="my_button" data-i18n-placeholder="phIconName" required />
+                      <label class="btn small file-pick-btn">
+                        <span data-i18n="lblPickPng">选择文件</span>
+                        <input id="iconUploadFile" type="file" accept="image/png" class="sr-only" onchange="onIconFilePicked(this)" required />
+                      </label>
+                      <button id="btnUploadIcon" type="submit" class="btn primary small" data-i18n="btnUploadIcon">上传</button>
+                    </div>
+                  </form>
+
+                  <div id="iconsError" class="warn-strip hide"></div>
+                  <div id="iconsGrid" class="icon-library-grid"></div>
+                </div>
+              </div>
+
+              <!-- Sub 5: Admin Security -->
+              <div id="set-security" class="settings-pane">
+                <div class="surface-panel">
+                  <div class="panel-head">
+                    <div>
+                      <h2 class="panel-title" data-i18n="secSecurityTitle">安全与账号</h2>
+                      <p class="panel-sub" data-i18n="secSecuritySub">访问控制、目录白名单与管理员密码</p>
+                    </div>
+                    <button type="button" class="btn primary small" onclick="saveSecuritySettings()" data-i18n="btnSaveSecurity">保存安全设置</button>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="subAccessControl">访问控制</div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optRequireLoginOnLoopback" data-i18n="lblRequireLoopbackLogin">本机访问也需要登录</label>
+                      </div>
+                      <label class="switch-ctl"><input id="optRequireLoginOnLoopback" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row align-start">
+                      <div class="setting-info">
+                        <label for="optTrustedWorkspaceRoots" data-i18n="lblTrustedRoots">信任工作区目录</label>
+                        <span class="setting-hint" data-i18n="hintProtectedDirs">每行一个目录路径</span>
+                      </div>
+                      <textarea id="optTrustedWorkspaceRoots" class="input-wide mono-textarea" placeholder="e.g. ~/Projects" data-i18n-placeholder="phTrustedRoots"></textarea>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <label for="optEgressDlpEnabled" data-i18n="lblEgressDlp">启用敏感读取拦截与出站脱敏</label>
+                      </div>
+                      <label class="switch-ctl"><input id="optEgressDlpEnabled" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row align-start">
+                      <div class="setting-info">
+                        <label for="optSensitiveReadDenyPaths" data-i18n="lblDenyReadPaths">不可读取路径规则</label>
+                        <span class="setting-hint" data-i18n="hintDenyPaths">支持目录或通配符，每行一条</span>
+                      </div>
+                      <textarea id="optSensitiveReadDenyPaths" class="input-wide mono-textarea" placeholder="~/.ssh&#10;*.vault" data-i18n-placeholder="phDenyReadPaths"></textarea>
+                    </div>
+                  </div>
+
+                  <div class="kv-group">
+                    <div class="kv-group-title" id="adminAccountHeading" data-i18n="subAdminAccount">管理员账号</div>
+                    <div id="adminSetupBox" class="setting-row hide">
+                      <div class="setting-info">
+                        <span class="setting-hint" data-i18n="adminSetupHint">创建本地管理员账号，密码至少 8 位</span>
+                      </div>
                       <button type="button" class="btn primary small" onclick="checkAdminAuth(true)" data-i18n="btnInitAdmin">创建管理员</button>
                     </div>
+                    <div id="adminPasswordBox">
+                      <div class="setting-row">
+                        <div class="setting-info"><label for="pwCurrent" data-i18n="lblCurrentPassword">当前密码</label></div>
+                        <input id="pwCurrent" class="input-wide" type="password" autocomplete="current-password" />
+                      </div>
+                      <div class="setting-row">
+                        <div class="setting-info"><label for="pwNew" data-i18n="lblNewPassword">新密码</label></div>
+                        <input id="pwNew" class="input-wide" type="password" autocomplete="new-password" />
+                      </div>
+                      <div class="setting-row">
+                        <div class="setting-info"><span class="setting-hint" data-i18n="hintPwRotate">更新后其他已登录会话将自动失效</span></div>
+                        <button type="button" class="btn small" onclick="changeAdminPassword()" data-i18n="btnUpdatePassword">更新密码</button>
+                      </div>
+                    </div>
                   </div>
-                  <div id="adminPasswordBox" class="form-stack">
-                    <div class="field">
-                      <label for="pwCurrent" data-i18n="lblCurrentPassword">当前密码</label>
-                      <input id="pwCurrent" type="password" autocomplete="current-password" />
-                    </div>
-                    <div class="field">
-                      <label for="pwNew" data-i18n="lblNewPassword">新密码</label>
-                      <input id="pwNew" type="password" autocomplete="new-password" />
-                    </div>
-                    <div class="actions">
-                      <button type="button" class="btn small" onclick="changeAdminPassword()" data-i18n="btnUpdatePassword">更新密码</button>
-                    </div>
-                  </div>
-                </div>
 
-                <div class="subbox">
-                  <h3 data-i18n="secAuthNetTitle">鉴权与网络</h3>
-                  <div id="authNetInfo" class="kv-list"></div>
+                  <div class="kv-group">
+                    <div class="kv-group-title" data-i18n="secAuthNetTitle">网关与鉴权状态</div>
+                    <div id="authNetInfo" class="kv-telemetry-list"></div>
+                  </div>
                 </div>
               </div>
             </div>
-          </section>
-        </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>

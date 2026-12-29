@@ -1,44 +1,35 @@
-/* ComputerMcp WebUI — Graphite Instrument Console Design Tokens
+/* ComputerMcp WebUI v2 — Precision Mission-Control Design Tokens
  * Strict 3-layer architecture: Primitive -> Semantic -> Component
+ * Graphite neutral ramp, one cyan instrument accent, zero hue gradients.
  */
 
 :root {
   /* Layer 1: Primitive */
-  /* Neutral graphite ramp */
+  --gray-975: #07090d;
   --gray-950: #090b0f;
-  --gray-900: #0f1318;
-  --gray-850: #131820;
-  --gray-800: #161b22;
-  --gray-750: #1d242e;
-  --gray-700: #252e3a;
-  --gray-600: #364152;
-  --gray-500: #4c5869;
-  --gray-400: #8490a2;
-  --gray-300: #9aa5b4;
+  --gray-925: #0d1117;
+  --gray-900: #11161f;
+  --gray-850: #141922;
+  --gray-800: #1b222d;
+  --gray-750: #222b38;
+  --gray-700: #2b3545;
+  --gray-600: #3d4a5d;
+  --gray-500: #5b697c;
+  --gray-400: #8a98ab;
+  --gray-300: #aab6c6;
   --gray-100: #e8edf3;
   --gray-50: #f4f7fa;
 
-  /* Accent & semantic hues (restrained instrument palette) */
+  /* Single instrument accent + muted semantic hues */
   --cyan-300: #7dd3fc;
   --cyan-400: #38bdf8;
   --cyan-500: #0ea5e9;
-  --cyan-900: #0c2636;
 
   --emerald-400: #34d399;
-  --emerald-500: #10b981;
-  --emerald-700: #15803d;
-  --emerald-900: #0d2a22;
-
   --amber-400: #f5b942;
-  --amber-500: #d99b26;
-  --amber-900: #2c220e;
-
   --red-400: #f87171;
-  --red-500: #dc4c46;
-  --red-700: #b91c1c;
-  --red-900: #2e1416;
 
-  /* 4px spacing scale */
+  /* Strict 4px spacing scale */
   --space-0: 0px;
   --space-1: 4px;
   --space-2: 8px;
@@ -51,16 +42,15 @@
   --space-10: 40px;
   --space-12: 48px;
 
-  /* Radius scale */
+  /* Nested radius scale */
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
-  --radius-xl: 14px;
   --radius-full: 9999px;
 
   /* Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
   --text-xs: 11px;
@@ -69,46 +59,48 @@
   --text-md: 14px;
   --text-lg: 16px;
   --text-xl: 20px;
+  --text-2xl: 24px;
 
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
 
-  /* Motion */
+  /* Single motion curve & durations */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --dur-fast: 140ms;
-  --dur-base: 180ms;
+  --dur-fast: 120ms;
+  --dur-base: 170ms;
   --dur-slow: 220ms;
 
   /* Layer 2: Semantic */
-  /* Surfaces */
+  --bg-terminal: var(--gray-975);
   --bg-canvas: var(--gray-950);
-  --bg-surface: var(--gray-900);
+  --bg-rail: var(--gray-925);
+  --bg-surface: var(--gray-850);
   --bg-elevated: var(--gray-800);
   --bg-subtle: var(--gray-750);
-  --bg-hover: rgba(255, 255, 255, 0.04);
-  --bg-active: rgba(255, 255, 255, 0.07);
-  --bg-backdrop: rgba(9, 11, 15, 0.84);
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.08);
+  --bg-backdrop: rgba(7, 9, 13, 0.82);
 
-  /* Borders */
-  --border-subtle: rgba(255, 255, 255, 0.04);
+  /* Quiet hairline borders */
+  --border-subtle: rgba(255, 255, 255, 0.05);
   --border-hairline: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
   --border-focus: var(--cyan-400);
 
-  /* Text roles */
+  /* Three WCAG >= 4.5:1 text roles against #090b0f .. #1b222d */
   --text-primary: var(--gray-100);
   --text-secondary: var(--gray-300);
   --text-muted: var(--gray-400);
-  --text-on-accent: var(--gray-950);
+  --text-on-accent: var(--gray-975);
 
   /* Accent */
   --accent: var(--cyan-400);
   --accent-hover: var(--cyan-300);
   --accent-surface: rgba(56, 189, 248, 0.10);
-  --accent-border: rgba(56, 189, 248, 0.32);
+  --accent-border: rgba(56, 189, 248, 0.34);
 
-  /* Status semantics */
+  /* Semantic states */
   --status-ok: var(--emerald-400);
   --status-ok-bg: rgba(52, 211, 153, 0.10);
   --status-ok-border: rgba(52, 211, 153, 0.28);
@@ -123,47 +115,25 @@
   --status-bad-bg-hover: rgba(248, 113, 113, 0.16);
   --status-bad-border: rgba(248, 113, 113, 0.30);
 
-  /* Compatibility aliases for inner tab panes */
-  --bg: var(--bg-canvas);
-  --panel: var(--bg-surface);
-  --panel-2: var(--bg-elevated);
-  --panel-3: var(--bg-subtle);
-  --border: var(--border-hairline);
-  --border-hi: var(--border-strong);
-  --text: var(--text-primary);
-  --muted: var(--text-secondary);
-  --accent-dim: var(--accent-surface);
-  --ok: var(--status-ok);
-  --warn: var(--status-warn);
-  --bad: var(--status-bad);
-  --radius: var(--radius-lg);
-  --mono: var(--font-mono);
-
   /* Layer 3: Component */
-  --sidebar-w: 220px;
-  --sidebar-w-collapsed: 60px;
+  --rail-w: 232px;
+  --rail-w-collapsed: 64px;
   --topbar-h: 52px;
-  --content-max-w: 1280px;
-
-  --card-bg: var(--bg-surface);
-  --card-border: var(--border-hairline);
-  --card-pad: var(--space-5);
-  --card-radius: var(--radius-lg);
+  --content-max-w: 1440px;
 
   --btn-h: 32px;
   --btn-h-sm: 28px;
-  --btn-h-touch: 44px;
+  --touch-min: 44px;
   --btn-radius: var(--radius-md);
 
   --input-h: 32px;
   --input-radius: var(--radius-sm);
 
-  --nav-item-h: 36px;
-  --nav-item-radius: var(--radius-md);
+  --nav-item-h: 34px;
+  --nav-item-radius: var(--radius-sm);
 
-  --table-row-h: 36px;
-  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--border-focus);
-  --shadow-toast: 0 12px 28px rgba(0, 0, 0, 0.45);
+  --shadow-overlay: 0 20px 48px rgba(0, 0, 0, 0.56);
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.50);
 }
 
 @media (prefers-reduced-motion: reduce) {
