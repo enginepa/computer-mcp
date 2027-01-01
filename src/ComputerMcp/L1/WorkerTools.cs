@@ -202,6 +202,12 @@ public static class WorkerTools
 
         var fullSpec = new StringBuilder();
         fullSpec.AppendLine(taskSpec.Trim());
+        string? ancestorHints = BuildAncestorWorkspaceHints(fullWorkDir);
+        if (!string.IsNullOrWhiteSpace(ancestorHints))
+        {
+            fullSpec.AppendLine();
+            fullSpec.AppendLine(ancestorHints);
+        }
         fullSpec.AppendLine();
         fullSpec.AppendLine("## Hard Constraints (Enforced by ComputerMcp)");
         fullSpec.AppendLine("- Do NOT run `git commit`, `git push`, or modify `.local/` or `.env` files.");
@@ -1022,6 +1028,120 @@ public static class WorkerTools
             try { first.Dispose(); } catch { }
             try { second.Dispose(); } catch { }
         }
+    }
+
+    internal static string? BuildAncestorWorkspaceHints(string workDir)
+    {
+        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir)) return null;
+
+        try
+        {
+            var cur = new DirectoryInfo(Path.GetFullPath(workDir));
+            DirectoryInfo? gitRoot = null;
+            int depth = 0;
+            while (cur is not null && depth < 10)
+            {
+                string dotGit = Path.Combine(cur.FullName, ".git");
+                if (Directory.Exists(dotGit) || File.Exists(dotGit))
+                {
+                    gitRoot = cur;
+                    break;
+                }
+                cur = cur.Parent;
+                depth++;
+            }
+
+            if (gitRoot?.Parent is null) return null;
+
+            string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var ancestorRules = new List<string>();
+            var ancestorSkills = new List<(string Name, string Desc, string SkillFile)>();
+            var seenSkillCanonical = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Seed skills already visible inside the git repository so we do not duplicate them.
+            var inRepo = new DirectoryInfo(Path.GetFullPath(workDir));
+            while (inRepo is not null)
+            {
+                string inRepoSkills = Path.Combine(inRepo.FullName, ".agents", "skills");
+                if (Directory.Exists(inRepoSkills))
+                {
+                    foreach (string sub in Directory.EnumerateDirectories(inRepoSkills))
+                    {
+                        seenSkillCanonical.Add(Path.GetFileName(sub));
+                    }
+                }
+                if (string.Equals(inRepo.FullName, gitRoot.FullName, StringComparison.OrdinalIgnoreCase)) break;
+                inRepo = inRepo.Parent;
+            }
+
+            var anc = gitRoot.Parent;
+            int ancDepth = 0;
+            while (anc is not null && ancDepth < 5)
+            {
+                if (anc.Parent is null) break;
+                if (!string.IsNullOrWhiteSpace(userHome) &&
+                    string.Equals(anc.FullName.TrimEnd('\\', '/'), userHome.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                string ancAgents = Path.Combine(anc.FullName, "AGENTS.md");
+                if (File.Exists(ancAgents)) ancestorRules.Add(ancAgents);
+                string ancGemini = Path.Combine(anc.FullName, "GEMINI.md");
+                if (File.Exists(ancGemini)) ancestorRules.Add(ancGemini);
+
+                string ancSkillsDir = Path.Combine(anc.FullName, ".agents", "skills");
+                if (Directory.Exists(ancSkillsDir))
+                {
+                    foreach (string sub in Directory.EnumerateDirectories(ancSkillsDir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+                    {
+                        string skillFile = Path.Combine(sub, "SKILL.md");
+                        if (!File.Exists(skillFile)) continue;
+                        string folderName = Path.GetFileName(sub);
+                        if (!seenSkillCanonical.Add(folderName)) continue;
+
+                        string head = ReadFirstLinesSafe(skillFile, 25);
+                        var (name, desc) = WorkspaceRulesInjector.ParseFrontmatter(head, folderName);
+                        ancestorSkills.Add((name, desc, skillFile));
+                    }
+                }
+
+                anc = anc.Parent;
+                ancDepth++;
+            }
+
+            if (ancestorRules.Count == 0 && ancestorSkills.Count == 0) return null;
+
+            var sb = new StringBuilder();
+            sb.AppendLine("## Ancestor Workspace Rules & Skills (Above .git Root)");
+            sb.AppendLine("Nested repository detected; CLI workers stop rule/skill discovery at `.git`. Read applicable files on demand:");
+            foreach (string rulePath in ancestorRules)
+            {
+                sb.AppendLine($"- Rule: `{rulePath}`");
+            }
+            foreach (var (name, desc, skillFile) in ancestorSkills)
+            {
+                sb.AppendLine($"- Skill `{name}`: {desc} (`{skillFile}`)");
+            }
+            return sb.ToString().TrimEnd();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ReadFirstLinesSafe(string path, int count)
+    {
+        var sb = new StringBuilder();
+        using var reader = new StreamReader(path, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        for (int i = 0; i < count; i++)
+        {
+            string? line = reader.ReadLine();
+            if (line is null) break;
+            sb.AppendLine(line);
+        }
+        return sb.ToString();
     }
 
     public static List<string> ParseGitStatusPaths(string gitStatusOutput)

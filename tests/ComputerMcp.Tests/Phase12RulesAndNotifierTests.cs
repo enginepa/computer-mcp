@@ -375,6 +375,154 @@ public sealed class Phase12RulesAndNotifierTests : IDisposable
         }
     }
 
+    [Fact]
+    public void WorkspaceRulesInjector_ParsesMultilineYamlFoldedDescriptionAndRespectsLengthCap()
+    {
+        string folded = """
+            ---
+            name: folded-skill
+            description: >-
+              First line of folded description
+              with second line and keywords (中文触发词, english trigger).
+              Not for unrelated tasks.
+            ---
+            # Body
+            """;
+        var (name1, desc1) = WorkspaceRulesInjector.ParseFrontmatter(folded, "fallback");
+        Assert.Equal("folded-skill", name1);
+        Assert.StartsWith("First line of folded description with second line", desc1);
+        Assert.True(desc1.Length <= 110, $"Expected <= 110 chars, got {desc1.Length}: {desc1}");
+
+        string literal = """
+            ---
+            name: "quoted-skill"
+            description: |
+              Line one
+              Line two
+            ---
+            """;
+        var (name2, desc2) = WorkspaceRulesInjector.ParseFrontmatter(literal, "fallback");
+        Assert.Equal("quoted-skill", name2);
+        Assert.Equal("Line one Line two", desc2);
+    }
+
+    [Fact]
+    public void WorkspaceRulesInjector_TruncatesChineseRuleBodiesWithinUtf8ByteBudget()
+    {
+        string projectDir = Path.Combine(_tempDir, "repo-cjk-cap");
+        Directory.CreateDirectory(projectDir);
+        // 4,000 Chinese chars = 12,000 UTF-8 bytes
+        string cjkBody = new string('中', 4000);
+        File.WriteAllText(Path.Combine(projectDir, "AGENTS.md"), cjkBody, Encoding.UTF8);
+
+        string globalFile = Path.Combine(_tempDir, "GLOBAL_CJK.md");
+        File.WriteAllText(globalFile, "GLOBAL_OK_MARKER", Encoding.UTF8);
+
+        string? prevEnv = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
+        try
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", globalFile);
+            // Total 4096B -> globalReserve = 1365B, projectRemaining = 2731B
+            var injector = new WorkspaceRulesInjector(maxBytes: 4096);
+            string? injected = injector.CollectNewRulesForPath("sess-cjk-cap", projectDir);
+
+            Assert.NotNull(injected);
+            Assert.Contains("GLOBAL_OK_MARKER", injected);
+            Assert.Contains("rule truncated due to 4KB cap", injected);
+            int totalBytes = Encoding.UTF8.GetByteCount(injected);
+            Assert.True(totalBytes <= 4300, $"UTF-8 truncated payload overshot cap: {totalBytes} bytes");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", prevEnv);
+        }
+    }
+
+    [Fact]
+    public void WorkspaceRulesInjector_RealGlobalSkillsSurviveOversizedLocalSkills()
+    {
+        string projectDir = Path.Combine(_tempDir, "repo-starve-test");
+        string skillsRoot = Path.Combine(projectDir, ".agents", "skills");
+        for (int i = 0; i < 40; i++)
+        {
+            string sDir = Path.Combine(skillsRoot, $"local-skill-{i:D2}");
+            Directory.CreateDirectory(sDir);
+            File.WriteAllText(
+                Path.Combine(sDir, "SKILL.md"),
+                $"---\nname: local-skill-{i:D2}\ndescription: \"Local filler {new string('x', 90)}\"\n---\n",
+                Encoding.UTF8);
+        }
+
+        File.WriteAllText(Path.Combine(projectDir, "AGENTS.md"), new string('A', 20_000), Encoding.UTF8);
+        string globalFile = Path.Combine(_tempDir, "GLOBAL_STARVE.md");
+        File.WriteAllText(globalFile, "GLOBAL_BODY_SURVIVED\n" + new string('G', 5000), Encoding.UTF8);
+
+        string? prevEnv = Environment.GetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES");
+        try
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", globalFile);
+            var injector = new WorkspaceRulesInjector();
+            string? injected = injector.CollectNewRulesForPath("sess-starve-test", projectDir);
+
+            Assert.NotNull(injected);
+            Assert.Contains("GLOBAL_BODY_SURVIVED", injected);
+            // If host has global skills directory, global skills must also appear despite 40 local skills
+            string hostGlobalSkills = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".gemini", "config", "skills");
+            if (Directory.Exists(hostGlobalSkills) && Directory.EnumerateDirectories(hostGlobalSkills).Any())
+            {
+                Assert.Contains($"<!-- [skills-index] {hostGlobalSkills}", injected);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("COMPUTER_MCP_GLOBAL_RULES", prevEnv);
+        }
+    }
+
+    [Fact]
+    public void WorkerTools_BuildAncestorWorkspaceHints_FindsRulesAndSkillsAboveGitRoot()
+    {
+        string ecoRoot = Path.Combine(_tempDir, "eco-root");
+        string childRepo = Path.Combine(ecoRoot, "sub-repo");
+        string nestedSub = Path.Combine(childRepo, "src");
+        Directory.CreateDirectory(nestedSub);
+        Directory.CreateDirectory(Path.Combine(childRepo, ".git"));
+
+        string ecoAgents = Path.Combine(ecoRoot, "AGENTS.md");
+        File.WriteAllText(ecoAgents, "# Eco Rules", Encoding.UTF8);
+
+        string ecoSkillDir = Path.Combine(ecoRoot, ".agents", "skills", "eco-guide");
+        Directory.CreateDirectory(ecoSkillDir);
+        string ecoSkillFile = Path.Combine(ecoSkillDir, "SKILL.md");
+        File.WriteAllText(
+            ecoSkillFile,
+            "---\nname: eco-guide\ndescription: \"Parent ecosystem guide\"\n---\n",
+            Encoding.UTF8);
+
+        // Duplicate skill inside child repo should NOT be duplicated in ancestor hints
+        string dupEcoSkill = Path.Combine(ecoRoot, ".agents", "skills", "shared-skill");
+        string dupChildSkill = Path.Combine(childRepo, ".agents", "skills", "shared-skill");
+        Directory.CreateDirectory(dupEcoSkill);
+        Directory.CreateDirectory(dupChildSkill);
+        File.WriteAllText(Path.Combine(dupEcoSkill, "SKILL.md"), "---\nname: shared-skill\ndescription: \"Parent\"\n---\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(dupChildSkill, "SKILL.md"), "---\nname: shared-skill\ndescription: \"Child\"\n---\n", Encoding.UTF8);
+
+        string? hints = ComputerMcp.L1.WorkerTools.BuildAncestorWorkspaceHints(nestedSub);
+        Assert.NotNull(hints);
+        Assert.Contains("## Ancestor Workspace Rules & Skills (Above .git Root)", hints);
+        Assert.Contains(ecoAgents, hints);
+        Assert.Contains("eco-guide", hints);
+        Assert.Contains(ecoSkillFile, hints);
+        Assert.DoesNotContain("shared-skill", hints);
+
+        // Repo without ancestor rules/skills returns null
+        string standaloneRepo = Path.Combine(_tempDir, "standalone");
+        Directory.CreateDirectory(Path.Combine(standaloneRepo, ".git"));
+        Assert.Null(ComputerMcp.L1.WorkerTools.BuildAncestorWorkspaceHints(standaloneRepo));
+    }
+
     private sealed class TransientFailHttpHandler(int failuresBeforeSuccess) : HttpMessageHandler
     {
         private int _attempts;

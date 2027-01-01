@@ -7,8 +7,10 @@ namespace ComputerMcp.Core;
 
 public sealed class WorkspaceRulesInjector
 {
-    private const int DefaultMaxBytes = 16 * 1024;
-    private const int DefaultSkillsReserveBytes = 3 * 1024;
+    private const int DefaultMaxBytes = 32 * 1024;
+    private const int DefaultSkillsReserveBytes = 8 * 1024;
+    private const int DefaultGlobalSkillsMinReserveBytes = 3584;
+    private const int DefaultSkillDescMaxChars = 110;
     public const int DefaultReminderEveryCalls = 20;
     public static readonly TimeSpan DefaultReminderIdleInterval = TimeSpan.FromMinutes(15);
 
@@ -107,10 +109,10 @@ public sealed class WorkspaceRulesInjector
         bool isWorkspaceTrusted)
     {
         var sb = new StringBuilder();
-        // Reserve dedicated budget slices for global GEMINI.md and on-demand indexes so oversized workspace
-        // or global rules can never starve global rules or silently drop the rules/skills indexes.
+        // Reserve dedicated budget slices for global rules and on-demand indexes so oversized workspace
+        // rules or local skills can never starve high-trust global GEMINI.md or global skills-index.
         int skillsReserve = _maxBytes >= 8192 ? Math.Min(DefaultSkillsReserveBytes, _maxBytes / 4) : 0;
-        int globalReserve = Math.Min(4096, (_maxBytes - skillsReserve) / 3);
+        int globalReserve = Math.Min(8192, (_maxBytes - skillsReserve) / 3);
         int projectRemaining = Math.Max(1024, _maxBytes - globalReserve - skillsReserve);
 
         // Priority order (nearest to farthest) so project-level rules are never truncated by global rules:
@@ -174,36 +176,67 @@ public sealed class WorkspaceRulesInjector
             }
         }
 
-        // 3. On-demand indexes (conditional rules + skills; guaranteed at least skillsReserve + unused budget)
-        int remaining = skillsReserve + Math.Max(0, globalRemaining);
+        // 3. On-demand indexes (conditional rules + isolated local/global skills budgets so local skills
+        //    can never starve high-trust global skills such as worker-dispatch or git-delivery-workflow).
+        int totalIndexRemaining = skillsReserve + Math.Max(0, globalRemaining);
+        int globalSkillsReserve = totalIndexRemaining >= 2048
+            ? Math.Min(DefaultGlobalSkillsMinReserveBytes, totalIndexRemaining / 2)
+            : 0;
+        int localIndexRemaining = Math.Max(0, totalIndexRemaining - globalSkillsReserve);
+
         foreach (string rulesDir in activeConditionalRuleDirs)
         {
             string canonicalRulesDir = CanonicalizeDirectoryPath(rulesDir);
-            TryAppendConditionalRulesIndex(sb, seen, rulesDir, canonicalRulesDir, ref remaining);
+            TryAppendConditionalRulesIndex(sb, seen, rulesDir, canonicalRulesDir, ref localIndexRemaining);
         }
 
-        var skillRoots = new List<string>();
-        foreach (string dir in chainNearestFirst)
-        {
-            string localSkills = Path.Combine(dir, ".agents", "skills");
-            if (Directory.Exists(localSkills)) skillRoots.Add(localSkills);
-        }
-
+        string? globalSkillsRoot = null;
+        string? canonicalGlobalSkillsRoot = null;
         string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(userHome))
         {
             string globalSkills = Path.Combine(userHome, ".gemini", "config", "skills");
-            if (Directory.Exists(globalSkills)) skillRoots.Add(globalSkills);
+            if (Directory.Exists(globalSkills))
+            {
+                globalSkillsRoot = globalSkills;
+                canonicalGlobalSkillsRoot = CanonicalizeDirectoryPath(globalSkills);
+            }
+        }
+
+        var localSkillRoots = new List<string>();
+        foreach (string dir in chainNearestFirst)
+        {
+            string localSkills = Path.Combine(dir, ".agents", "skills");
+            if (!Directory.Exists(localSkills)) continue;
+            string canonicalLocal = CanonicalizeDirectoryPath(localSkills);
+            // Never let a user-home junction (e.g. ~/.agents/skills -> ~/.gemini/config/skills)
+            // be misclassified as a local project skill root and starved by local skill budgets.
+            if (canonicalGlobalSkillsRoot is not null &&
+                string.Equals(canonicalLocal, canonicalGlobalSkillsRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            localSkillRoots.Add(localSkills);
         }
 
         var activeSkillRoots = new List<string>();
         var seenCanonicalRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string skillRoot in skillRoots)
+        foreach (string skillRoot in localSkillRoots)
         {
             string canonical = CanonicalizeDirectoryPath(skillRoot);
             if (!seenCanonicalRoots.Add(canonical)) continue;
             activeSkillRoots.Add(skillRoot);
-            TryAppendSkillsIndex(sb, seen, skillRoot, canonical, ref remaining);
+            TryAppendSkillsIndex(sb, seen, skillRoot, canonical, ref localIndexRemaining);
+        }
+
+        int globalSkillsRemaining = globalSkillsReserve + Math.Max(0, localIndexRemaining);
+        if (globalSkillsRoot is not null && canonicalGlobalSkillsRoot is not null)
+        {
+            if (seenCanonicalRoots.Add(canonicalGlobalSkillsRoot))
+            {
+                activeSkillRoots.Add(globalSkillsRoot);
+                TryAppendSkillsIndex(sb, seen, globalSkillsRoot, canonicalGlobalSkillsRoot, ref globalSkillsRemaining);
+            }
         }
 
         DateTimeOffset now = _utcNowProvider();
@@ -380,13 +413,15 @@ public sealed class WorkspaceRulesInjector
 
             string header = $"<!-- [{tag}] {filePath} -->\n";
             string body = snap.HeadContent.Trim();
-            int needed = Encoding.UTF8.GetByteCount(header) + Encoding.UTF8.GetByteCount(body) + 2;
+            int headerBytes = Encoding.UTF8.GetByteCount(header);
+            int needed = headerBytes + Encoding.UTF8.GetByteCount(body) + 2;
             if (needed > remaining)
             {
-                int allowedChars = Math.Max(120, (remaining - header.Length - 64) / 2);
-                if (body.Length > allowedChars)
+                string suffix = $"\n...[rule truncated due to {_maxBytes / 1024}KB cap]";
+                int maxBodyBytes = Math.Max(96, remaining - headerBytes - Encoding.UTF8.GetByteCount(suffix) - 2);
+                if (Encoding.UTF8.GetByteCount(body) > maxBodyBytes)
                 {
-                    body = body[..allowedChars] + $"\n...[rule truncated due to {_maxBytes / 1024}KB cap]";
+                    body = TruncateUtf8WithEllipsis(body, maxBodyBytes) + suffix;
                 }
             }
 
@@ -741,17 +776,93 @@ public sealed class WorkspaceRulesInjector
         return sb.ToString();
     }
 
-    private static (string Name, string Description) ParseFrontmatter(string text, string fallbackName)
+    internal static (string Name, string Description) ParseFrontmatter(string text, string fallbackName)
     {
         string name = fallbackName;
         string desc = "(no description)";
-        var nameMatch = Regex.Match(text, @"^name:\s*[""']?(.+?)[""']?\s*$", RegexOptions.Multiline);
-        if (nameMatch.Success) name = nameMatch.Groups[1].Value.Trim();
 
-        var descMatch = Regex.Match(text, @"^description:\s*[""']?(.+?)[""']?\s*$", RegexOptions.Multiline);
-        if (descMatch.Success) desc = descMatch.Groups[1].Value.Trim();
-        if (desc.Length > 180) desc = desc[..177] + "...";
+        string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        int start = 0;
+        while (start < lines.Length && string.IsNullOrWhiteSpace(lines[start])) start++;
+
+        int end = lines.Length;
+        if (start < lines.Length && lines[start].Trim() == "---")
+        {
+            start++;
+            for (int i = start; i < lines.Length; i++)
+            {
+                if (lines[i].Trim() == "---")
+                {
+                    end = i;
+                    break;
+                }
+            }
+        }
+
+        for (int i = start; i < end; i++)
+        {
+            string line = lines[i];
+            var nameMatch = Regex.Match(line, @"^name:\s*(.+?)\s*$");
+            if (nameMatch.Success)
+            {
+                name = TrimYamlQuotes(nameMatch.Groups[1].Value);
+                continue;
+            }
+
+            var descMatch = Regex.Match(line, @"^description:\s*(.*?)\s*$");
+            if (descMatch.Success)
+            {
+                string rawVal = descMatch.Groups[1].Value.Trim();
+                if (rawVal is ">" or ">-" or ">+" or "|" or "|-" or "|+" or "")
+                {
+                    var blockParts = new List<string>();
+                    int j = i + 1;
+                    while (j < end)
+                    {
+                        string next = lines[j];
+                        if (next.Length > 0 && (next[0] == ' ' || next[0] == '\t'))
+                        {
+                            string trimmed = next.Trim();
+                            if (trimmed.Length > 0) blockParts.Add(trimmed);
+                            j++;
+                        }
+                        else if (string.IsNullOrWhiteSpace(next))
+                        {
+                            j++;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    if (blockParts.Count > 0)
+                    {
+                        desc = string.Join(' ', blockParts);
+                    }
+                    i = j - 1;
+                }
+                else
+                {
+                    desc = TrimYamlQuotes(rawVal);
+                }
+            }
+        }
+
+        if (desc.Length > DefaultSkillDescMaxChars)
+        {
+            desc = desc[..(DefaultSkillDescMaxChars - 3)].TrimEnd() + "...";
+        }
         return (name, desc);
+    }
+
+    private static string TrimYamlQuotes(string value)
+    {
+        string v = value.Trim();
+        if (v.Length >= 2 && ((v[0] == '"' && v[^1] == '"') || (v[0] == '\'' && v[^1] == '\'')))
+        {
+            v = v[1..^1].Trim();
+        }
+        return v.Replace("\\\"", "\"");
     }
 
     private static string ComputeShortHash(string text)
